@@ -1,11 +1,25 @@
 """Private settings reads and edits from the global and workspace sections."""
 import asyncio
 import os
+import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
+
+
+def open_folder(path: str) -> None:
+    """LINUX PORT: ``os.startfile`` is Windows-only; elsewhere the file manager comes from xdg-open."""
+    if sys.platform == "win32":
+        os.startfile(path)
+        return
+    opener = shutil.which("xdg-open")
+    if opener is None:
+        raise ContractError("unavailable", t("No file manager was found to open {path}", path=path))
+    subprocess.Popen([opener, path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
 
 
 async def page_request(service, operation, args, workspace):
@@ -55,7 +69,7 @@ async def page_request(service, operation, args, workspace):
         if not workspace:
             raise ContractError("invalid_target", t("Open a workspace first"))
         folder = await service.ctx.platform.workspace_folder(workspace)
-        await asyncio.to_thread(os.startfile, folder)
+        await asyncio.to_thread(open_folder, folder)
     if operation == "unbind_folder":
         service.files.unbind(workspace, args["id"])
     if operation == "folder_access":
