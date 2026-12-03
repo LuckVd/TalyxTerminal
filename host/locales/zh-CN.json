@@ -584,6 +584,8 @@
   "Windows toasts are not available on this system": "此系统不支持 Windows 桌面通知",
   "The Windows-Toasts package is not installed": "未安装 Windows-Toasts 包",
   "Windows toasts are unavailable: {reason}": "Windows 桌面通知不可用：{reason}",
+  "Desktop notifications are not available on this system": "此系统不支持桌面通知",
+  "Desktop notifications are unavailable: {reason}": "桌面通知不可用：{reason}",
   "Downloading {percent}%": "正在下载 {percent}%",
   "Downloading {version}": "正在下载 {version}",
   "No downloaded update is ready to install.": "没有已下载好、可以安装的更新。",

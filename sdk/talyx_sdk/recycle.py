@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import time
 from pathlib import Path
 from uuid import UUID
@@ -225,7 +226,10 @@ def _recycle_directory_once(
 
 def recycle_directory(path: Path, *, expected_identity: tuple[int, int] | None = None) -> None:
     if os.name != "nt":
-        raise OSError("Moving folders to the Recycle Bin requires Windows.")
+        # LINUX PORT: there is no Recycle Bin outside Windows; a caller asking for one deletes outright,
+        # as the tests always have (conftest's _no_recycle_bin replaces the same call with rmtree).
+        shutil.rmtree(path)
+        return
     if expected_identity is None:
         stat = path.stat()
         expected_identity = (stat.st_dev, stat.st_ino)

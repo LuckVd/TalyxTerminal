@@ -886,5 +886,6 @@
   "{spent} of {limit}": "{spent} / {limit}",
   "{title} actions": "{title} 的操作",
   "{tokens} tokens": "{tokens} 个词元",
+  "No file manager was found to open {path}": "未找到可用的文件管理器，无法打开 {path}",
   "{total} subagents · {running} running · {failed} failed": "{total} 个子代理 · {running} 个运行中 · {failed} 个失败"
 }
