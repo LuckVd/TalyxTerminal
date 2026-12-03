@@ -16,6 +16,7 @@ export interface Pickable { id: string; label: string; detail: string; count: nu
 /** Indexes whose historical members Market holds (the members are fetched first, delisted ones included). */
 export const starters: Pickable[] = [
   { id: "spx-members", label: t("S&P 500 members"), detail: t("Index members since 1996, delisted included"), count: 500, market: "us", target: { index: "^GSPC" } },
+  { id: "all-a", label: t("All A shares"), detail: "ALL.SH", count: 5000, market: "cn", target: { index: "CN:ALL.SH" } },
   { id: "csi300", label: t("CSI 300 members"), detail: "000300.SH", count: 300, market: "cn", target: { index: "CN:000300.SH" } },
   { id: "csi500", label: t("CSI 500 members"), detail: "000905.SH", count: 500, market: "cn", target: { index: "CN:000905.SH" } },
   { id: "sse50", label: t("SSE 50 members"), detail: "000016.SH", count: 50, market: "cn", target: { index: "CN:000016.SH" } },

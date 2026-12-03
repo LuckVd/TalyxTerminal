@@ -15,18 +15,26 @@ date in one query; share counts come only per stock and quarter (``query_profit_
 After an A-share code change both codes carry the full history and the new code's
 ipoDate is the old one's (000043 → 001914): ``after_catalog`` finds such pairs and has
 Market merge them.
+
+The service caps each IP per day (undisclosed size, enforced by a public blacklist for
+hours): requests are serial, paced by the declared rate, charged against a daily
+budget that refuses until the next Beijing day, and a session that worked and then
+refuses repeatedly waits out a suspected ban instead of reconnecting into it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import sys
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from pathlib import Path
 
 import numpy as np
-from talyx_sdk.i18n import t
+from talyx_sdk.i18n import mark, t
 
 from vocabulary.identity import timeframe_nanoseconds
 
@@ -34,8 +42,8 @@ from .. import bars, calendars, network
 from ..codes import baostock_code
 from ..common import DAY_NS, NS, MarketError, now_ns
 from ..routing import in_worker
-from .base import History, Source, coverage, empty_history, row
-from .indices import CN_INDICES, cn_indices
+from .base import RPM_SETTING, History, Source, coverage, empty_history, row
+from .indices import ALL_SHARES, CN_INDICES, cn_indices
 
 CALENDAR = "XSHG"
 SCOPE = {"markets": ["CN"]}
@@ -48,6 +56,17 @@ _TYPES = {"1": ("equity", "common_stock"), "2": ("index", "index"), "5": ("fund"
 CODE_CHANGE = "code_change"
 # Daily rows compared on both codes of a candidate code change: the weeks before the old code ended.
 _CHECK_DAYS = 20
+# Baostock's cap is per IP, undisclosed in size, and enforced by blacklisting the IP for hours: so budget
+# wire requests per Beijing day (each page of at most 2000 rows is one), pace them, and when the session
+# that worked starts refusing, wait out a ban instead of reconnecting into it.
+DEFAULT_RPM = 30
+DEFAULT_DAILY_REQUESTS = 20000
+_FLUSH_EVERY = 50
+_BAN_AFTER = 3
+_BAN_RETRY_NS = 6 * 3600 * NS
+_BAN_CODES = {"source_unavailable", "forbidden"}
+DAILY_REQUESTS_SETTING = {"name": "dailyRequests", "label": mark("Daily request budget"), "type": "integer",
+                          "secret": False, "required": False}
 
 
 class _Lost(Exception):
@@ -78,16 +97,88 @@ def _quiet(*_args, **_kwargs) -> None:
     return None
 
 
+class Quota:
+    """Wire requests sent per Beijing day, kept in a small file so a restart does not forget the spend."""
+
+    def __init__(self, path: Path | None, budget):
+        self.path, self._budget = path, budget  # budget(): the configured daily request budget
+        self.day, self.count, self._flushed = 0, 0, 0
+
+    def charge(self) -> None:
+        """One more wire request; once the budget is spent, refuse until the next Beijing midnight."""
+        if self.day != (now_ns() + 8 * 3600 * NS) // DAY_NS:
+            self._load()
+        limit = self._budget() if self._budget is not None else 0
+        if limit and self.count >= limit:
+            if self._flushed != self.count:
+                self._persist()
+            raise MarketError("rate_limited",
+                              t("Baostock: the daily request budget is used up; waiting for the next Beijing day"),
+                              source_id="baostock", retry_at=_next_midnight())
+        self.count += 1
+        if self.count - self._flushed >= _FLUSH_EVERY:
+            self._persist()
+
+    def _load(self) -> None:
+        self.day, self.count, self._flushed = (now_ns() + 8 * 3600 * NS) // DAY_NS, 0, 0
+        if self.path is None:
+            return
+        try:
+            state = json.loads(self.path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return
+        if state.get("day") == self.day:
+            self.count = self._flushed = int(state.get("count") or 0)
+
+    def _persist(self) -> None:
+        self._flushed = self.count
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix(".json.tmp")
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump({"day": self.day, "count": self.count}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, self.path)
+
+
 class BaostockClient:
     """One Baostock session for the process: one login, one query at a time, on one thread."""
 
-    def __init__(self):
+    def __init__(self, quota: Quota | None = None):
         self._executor = ThreadPoolExecutor(1, thread_name_prefix="talyx-baostock")
         self._logged_in = False
+        self.quota = quota if quota is not None else Quota(None, None)
+        self._ok_at: int | None = None  # when a query last got through
+        self._refused = 0
 
     async def query(self, name: str, *args) -> tuple[list[str], list[list[str]]]:
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._executor, self._run, name, args)
+        try:
+            return await loop.run_in_executor(self._executor, self._run, name, args)
+        except MarketError as exc:
+            refusal = self._refusal(exc)
+            raise refusal from exc
+
+    def _refusal(self, exc: MarketError) -> MarketError:
+        """A session that worked and now refuses repeatedly is banned, not down: wait instead of reconnecting."""
+        if exc.code in _BAN_CODES:
+            self._refused += 1
+        else:
+            self._refused = 0  # an answer at all: the service is up
+        if self._refused >= _BAN_AFTER and self._ok_at is not None:
+            self._refused = 0
+            return MarketError("rate_limited",
+                               t("Baostock refused {count} requests in a row, likely its daily limit; trying again later",
+                                 count=_BAN_AFTER),
+                               source_id="baostock", retry_at=now_ns() + _BAN_RETRY_NS)
+        return exc
+
+    def _charge(self, message: str) -> str:
+        """The wire boundary the library calls itself: every page of every query is charged to the day's budget."""
+        self.quota.charge()
+        return _send_message(message)
 
     def _prepare(self):
         import baostock
@@ -97,7 +188,7 @@ class BaostockClient:
         for name, module in list(sys.modules.items()):
             if name.startswith("baostock") and module is not None:
                 module.print = _quiet  # the library prints progress and errors to stdout
-        socketutil.send_msg = _send_message
+        socketutil.send_msg = self._charge
         return baostock
 
     def _run(self, name: str, args: tuple):
@@ -155,6 +246,12 @@ def _date_text(moment: int) -> str:
     return str((np.datetime64(moment + 8 * 3600 * NS, "ns")).astype("datetime64[D]"))
 
 
+def _next_midnight() -> int:
+    """The next Beijing midnight after now: when the daily budget starts again."""
+    day = date.fromisoformat(_date_text(now_ns())) + timedelta(days=1)
+    return day_ns(day.isoformat())
+
+
 def _float(values: list[str]) -> np.ndarray:
     return np.asarray([np.nan if v in ("", None) else float(v) for v in values], dtype=np.float64)
 
@@ -164,11 +261,13 @@ class BaostockSource(Source):
     descriptor = {"name": "Baostock", "sourceIds": ["baostock"],
                   "kinds": ["listings", "bars", "actions", "classification", "shares", "members"],
                   "assetClasses": ["equity", "fund", "index"], "credentials": "none", "paid": False,
-                  "supports": ["catalog", "history", "research"]}
+                  "supports": ["catalog", "history", "research"],
+                  "settings": [RPM_SETTING, DAILY_REQUESTS_SETTING]}
 
     def __init__(self, market):
         super().__init__(market)
-        self.client = BaostockClient()
+        self.client = BaostockClient(Quota(market.root / "baostock-quota.json",
+                                           lambda: self.settings.get("dailyRequests") or DEFAULT_DAILY_REQUESTS))
         self._basic: list[list[str]] | None = None
 
     async def describe(self, source_id: str) -> dict:
@@ -180,7 +279,7 @@ class BaostockSource(Source):
             row(SCOPE, "classification", delisted=True),
             row({"markets": ["CN"], "assetClasses": ["index"]}, "members", point_in_time=True),
             row(SCOPE, "shares", [("1d", "2007-03-31", 1)], delisted=True),
-        ], concurrency=1, rpm=None)
+        ], concurrency=1, rpm=self.settings.get("requestsPerMinute") or DEFAULT_RPM)
 
     async def close(self) -> None:
         self.client.close()
@@ -376,11 +475,31 @@ class BaostockSource(Source):
         raise MarketError("unsupported", t("Baostock gives {kind} only in parts", kind=kind), source_id=source_id)
 
     def indices(self, source_id: str) -> list[dict]:
-        return cn_indices(self.market.identity)
+        identity = self.market.identity
+        result = cn_indices(identity)
+        listing_id = identity.find_code("CN", ALL_SHARES)
+        if listing_id is None:
+            # The whole-market tag needs an instrument to hang on; seed it once from Baostock's own listing shape.
+            ids = self.market.instruments.ingest(
+                [{"type": "listing", "market": "CN", "code": ALL_SHARES, "name": "全部A股", "assetClass": "index",
+                  "securityType": "index", "currency": "CNY", "mic": "XSHG", "calendarId": CALENDAR,
+                  "sourceKey": "all_a", "codeFrom": None, "codeUntil": None,
+                  "listedFrom": str(day_ns("1990-12-19")), "delistedAt": None}], self.id)
+            listing_id = ids[0] if ids else None
+        listing = identity.record(listing_id) if listing_id else None
+        if listing is not None:
+            result.append({"index": listing, "start": None, "end": None, "pointInTime": True,
+                           "survivorshipBias": False,
+                           "note": mark("All A shares: the whole market built from Baostock's listing table "
+                                        "(query_stock_basic); each stock from its listing day to its delisting "
+                                        "day, delisted stocks included, no survivorship bias")})
+        return result
 
     def research_parts(self, source_id: str, target, kind: str, start: int | None, end: int | None) -> list[str] | None:
         """Share counts come per quarter: one part (and one request) per quarter in [start, end)."""
         if kind == "members":
+            if target.code_at() == ALL_SHARES:
+                return ["all"]
             if target.code_at() not in CN_INDICES:
                 raise MarketError("unsupported", t("No member history for {symbol}", symbol=target.code_at()))
             stop = date.fromisoformat(_date_text(min(end or now_ns(), now_ns()) - 1))
@@ -424,6 +543,14 @@ class BaostockSource(Source):
     async def research_part(self, source_id: str, target, kind: str, part: str) -> list[dict]:
         code = baostock_code(target.code_at())
         if kind == "members":
+            if target.code_at() == ALL_SHARES:
+                # One listing table answers everything: a stock is a member from its listing day to its
+                # delisting day (empty until while listed), so the rows are periods already, not snapshots.
+                _fields, rows = await self.client.query("query_stock_basic")
+                return [{"code": market_code(bcode), "from": str(day_ns(ipo)),
+                         "until": str(day_ns(out)) if out else None, "knownAt": str(day_ns(ipo))}
+                        for bcode, _name, ipo, out, kind_type, _status in (r[:6] for r in rows)
+                        if kind_type == "1" and ipo]
             query, _ = CN_INDICES[target.code_at()]
             day_text, _, span_text = part.partition(":")
             span_days = int(span_text) if span_text else 7
