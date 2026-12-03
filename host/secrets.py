@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import os
 import sys
 from pathlib import Path
+
+import orjson
 
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
@@ -82,11 +85,46 @@ class CredentialSecrets:
             raise ContractError("secret_store_failed", t("Windows Credential Manager could not store the key"))
 
 
+class FileSecrets:
+    """LINUX PORT: without Credential Manager the fallback above forgets every key on restart, so keep
+    them in one 0600 file under the data root instead. Same trust boundary as the data dir itself."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._values: dict[str, str] | None = None
+
+    def _load(self) -> dict[str, str]:
+        if self._values is None:
+            try:
+                self._values = orjson.loads(self.path.read_bytes())
+            except FileNotFoundError:
+                self._values = {}
+        return self._values
+
+    def read(self, target: str) -> str | None:
+        return self._load().get(target)
+
+    def write(self, target: str, value: str | None) -> None:
+        values = self._load()
+        if value is None:
+            values.pop(target, None)
+        else:
+            values[target] = value
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix(".json.tmp")
+        with open(temporary, "wb") as handle:
+            handle.write(orjson.dumps(values))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, self.path)
+
+
 class Secrets:
     def __init__(self, data_root: Path, store=None):
         self.prefix = "TALYX/" + hashlib.sha256(str(data_root.resolve()).lower().encode()).hexdigest()[:12]
         self.store = store if store is not None else CredentialSecrets() if sys.platform == "win32" \
-            else MemorySecrets()
+            else FileSecrets(data_root / "platform" / "secrets.json")
 
     def target(self, module: str, key: str) -> str:
         return f"{self.prefix}/{module}/{key}"

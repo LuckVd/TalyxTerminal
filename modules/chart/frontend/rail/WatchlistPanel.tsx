@@ -130,12 +130,16 @@ export function WatchlistPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: 
   </div>;
 }
 
-/** A row: tiny prices in compact notation (0.0₅38766) so they fit the rail; the details card shows them in full. */
+/** A row: name over code (crypto has no name, its base does), tiny prices in compact notation (0.0₅38766) so they fit the rail; the details card shows them in full. */
 function Row({ instrument, row, columns, current, onPick, onRemove }: { instrument: Instrument; row: QuoteRow | undefined; columns: Column[]; current: boolean; onPick(): void; onRemove(): void }) {
   const cells = cellsOf(row);
+  const name = instrument.name ?? instrument.base ?? instrument.displaySymbol;
   return <div className="chart-watch-item" role="listitem" data-current={current || undefined}>
     <TxButton variant="row" size="sm" className="chart-watch-row" onClick={onPick} title={row?.problem?.message}>
-      <span className="chart-watch-symbol" title={instrument.displaySymbol}>{instrument.displaySymbol}</span>
+      <span className="chart-watch-symbol" title={`${name} (${instrument.displaySymbol})`}>
+        <span className="chart-watch-name">{name}</span>
+        <span className="chart-watch-code">{instrument.displaySymbol}</span>
+      </span>
       {COLUMNS.filter(column => columns.includes(column.id)).map(column => <span key={column.id} className="chart-watch-value" data-direction={column.id === "last" ? undefined : direction(row)}>{compactZeros(cells[column.id])}</span>)}
     </TxButton>
     <TxIconButton size="sm" icon="close" label={t("Remove {displaySymbol}", { displaySymbol: instrument.displaySymbol })} onClick={onRemove} />

@@ -1,15 +1,30 @@
 {
   "manifestVersion": 5,
   "id": "developer",
-  "ai": {"guide": "GUIDE.md", "docs": [{"topic": "module", "title": "Write a TALYX module: template, declarations, the SDK references", "file": "docs/module.md"}]},
-  "requires": {"agent": {"optional": true}},
-  "locales": {"zh-CN": "locales/zh-CN.json"},
+  "ai": {
+    "guide": "GUIDE.md",
+    "docs": [
+      {
+        "topic": "module",
+        "title": "Write a TALYX module: template, declarations, the SDK references",
+        "file": "docs/module.md"
+      }
+    ]
+  },
+  "requires": {
+    "agent": {
+      "optional": true
+    }
+  },
+  "locales": {
+    "zh-CN": "locales/zh-CN.json"
+  },
   "name": "Developer",
   "version": "2.0.0",
   "description": "Source projects, shared documents and writing TALYX modules.",
   "entries": {
     "backend": "backend.entry",
-    "frontend": "frontend/module.tsx"
+    "frontend": "frontend/installed.js"
   },
   "panels": {
     "main": {
@@ -597,7 +612,12 @@
     }
   },
   "provides": {
-    "agent.open_file": [{"id": "editor", "descriptor": {}}],
+    "agent.open_file": [
+      {
+        "id": "editor",
+        "descriptor": {}
+      }
+    ],
     "developer.document_source": [
       {
         "id": "talyx-sdk",

@@ -1,14 +1,25 @@
 {
   "manifestVersion": 5,
   "id": "agent",
-  "locales": {"zh-CN": "locales/zh-CN.json"},
+  "locales": {
+    "zh-CN": "locales/zh-CN.json"
+  },
   "name": "Agent",
   "version": "2.0.0",
-  "ai": {"guide": "GUIDE.md", "docs": [{"topic": "skills", "title": "Write an Agent skill (SKILL.md) or workspace instructions (AGENTS.md)", "file": "docs/skills.md"}]},
+  "ai": {
+    "guide": "GUIDE.md",
+    "docs": [
+      {
+        "topic": "skills",
+        "title": "Write an Agent skill (SKILL.md) or workspace instructions (AGENTS.md)",
+        "file": "docs/skills.md"
+      }
+    ]
+  },
   "description": "Workspace conversations and tool-capable AI assistance.",
   "entries": {
     "backend": "backend.entry",
-    "frontend": "frontend/module.ts"
+    "frontend": "frontend/installed.js"
   },
   "panels": {
     "chat": {
