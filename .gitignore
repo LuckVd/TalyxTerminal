@@ -45,3 +45,6 @@ modules/quant/runtime/wheels/riskfolio_lib-7.4.0+talyx.1-cp312-cp312-win_amd64.w
 modules/quant/runtime/wheels/nautilus_trader-*.whl
 modules/quant/runtime/upstream/nautilus-trader-*.tar.gz
 web/vite.config.ts.timestamp-*
+
+# The frontend build (installer/frontend.mjs) generates the per-module entry stubs.
+modules/*/frontend/installed.js
