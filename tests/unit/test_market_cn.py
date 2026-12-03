@@ -58,6 +58,44 @@ def row_of(page, day):
 # ── 22. A-share code change ────────────────────────────────────────────────
 
 
+def test_all_a_shares_tag_lists_the_whole_market_from_the_listing_table(tmp_path, monkeypatch):
+    async def scenario():
+        market = Market(None, tmp_path, egress=ReplayEgress())
+        await market.start(load_catalogs=False)
+        try:
+            listing = {"type": "listing", "market": "CN", "codeFrom": str(day_ns("1991-01-01"))}
+            market.instruments.ingest([{**listing, "code": "600000.SH", "assetClass": "equity"},
+                                       {**listing, "code": "600066.SH", "assetClass": "equity"}], "baostock")
+
+            async def query(name, *args):
+                assert name == "query_stock_basic"
+                return [], [["sh.600000", "浦发银行", "1999-11-10", "", "1", "1"],
+                            ["sh.600066", "东风科技", "1999-04-01", "2021-05-11", "1", "0"],
+                            ["sh.000300", "沪深300", "2005-04-08", "", "2", "1"]]
+
+            monkeypatch.setattr(market.registry.entry("baostock").source.client, "query", query)
+
+            tags = await market.public.coverage({"data": "members"})
+            cols = [c["name"] for c in tags["columns"]]
+            name_col, pit_col = cols.index("name"), cols.index("pointInTime")
+            all_row = next(row for row in tags["rows"] if row[name_col] == "全部A股")
+            assert all_row[pit_col] is True
+            all_row = next(row for row in tags["rows"] if row[name_col] == "全部A股")
+            assert all_row[pit_col] is True
+
+            page = await market.public.research({"data": "members", "index": {"symbol": "CN:ALL.SH"},
+                                                 "at": "2020-06-01"})
+            col = [c["name"] for c in page["columns"]].index("code")
+            assert {r[col] for r in page["rows"]} == {"600000.SH", "600066.SH"}  # the index row itself is not a member
+            assert page["unmapped"] == 0
+            page = await market.public.research({"data": "members", "index": {"symbol": "CN:ALL.SH"},
+                                                 "at": "2022-06-01"})
+            assert {r[col] for r in page["rows"]} == {"600000.SH"}  # the delisted one left on its delisting day
+        finally:
+            await market.close()
+    run(scenario())
+
+
 def test_existing_member_caches_keep_trading_dates_and_separate_monthly_weights(tmp_path):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -569,5 +607,82 @@ def test_baostock_eof_leaves_the_read_loop_and_reconnects(monkeypatch):
     try:
         assert client._run("query_stock_basic", ()) == (["code"], [])
         assert len(logins) == 2 and len(reads) == 1
+    finally:
+        client.close()
+
+
+def test_baostock_daily_budget_refuses_until_the_next_beijing_day(tmp_path, monkeypatch):
+    import json
+
+    from modules.market.backend import common
+    from modules.market.backend.common import MarketError
+    from modules.market.backend.sources import baostock as baostock_source
+    from modules.market.backend.sources.baostock import BaostockClient, Quota
+
+    sent = []
+    monkeypatch.setattr(baostock_source, "_send_message", lambda message: sent.append(message) or "ok")
+    now = day_ns("2026-06-15") + 12 * 3600 * 10**9
+    common.set_clock(lambda: now)
+    try:
+        quota_file = tmp_path / "baostock-quota.json"
+        client = BaostockClient(Quota(quota_file, lambda: 3))
+        try:
+            for _ in range(3):
+                assert client._charge("request") == "ok"
+            assert len(sent) == 3
+            with pytest.raises(MarketError) as exc_info:
+                client._charge("request")
+            assert exc_info.value.code == "rate_limited"
+            assert int(exc_info.value.retry_at) == day_ns("2026-06-16")
+            assert len(sent) == 3
+            # The spend survives a restart: the reloaded quota refuses without asking the server again.
+            beijing_day = (now + 8 * 3600 * 10**9) // (86_400 * 10**9)
+            assert json.loads(quota_file.read_text()) == {"day": beijing_day, "count": 3}
+            reloaded = BaostockClient(Quota(quota_file, lambda: 3))
+            try:
+                with pytest.raises(MarketError):
+                    reloaded._charge("request")
+                assert len(sent) == 3
+            finally:
+                reloaded.close()
+            # The next Beijing day starts fresh.
+            common.set_clock(lambda: day_ns("2026-06-16") + 10**9)
+            assert client._charge("request") == "ok"
+            assert len(sent) == 4
+        finally:
+            client.close()
+    finally:
+        common.set_clock(None)
+
+
+def test_baostock_repeated_refusals_after_work_wait_out_a_ban(monkeypatch):
+    from modules.market.backend.common import MarketError
+    from modules.market.backend.sources.baostock import BaostockClient
+
+    client = BaostockClient()
+    try:
+        client._ok_at = 1  # the session worked once, so refusals now are a ban, not downtime
+        refused = MarketError("source_unavailable", "Can't reach Baostock", source_id="baostock")
+
+        def failing_run(name, args):
+            raise refused
+
+        monkeypatch.setattr(client, "_run", failing_run)
+        for _ in range(2):
+            with pytest.raises(MarketError) as exc_info:
+                run(client.query("query_stock_basic", ()))
+            assert exc_info.value.code == "source_unavailable"
+        with pytest.raises(MarketError) as exc_info:
+            run(client.query("query_stock_basic", ()))
+        assert exc_info.value.code == "rate_limited" and exc_info.value.retry_at is not None
+        # An answer of any kind resets the streak: the service is up again.
+        client._ok_at = None
+
+        def answered_run(name, args):
+            return ["fields"], []
+
+        monkeypatch.setattr(client, "_run", answered_run)
+        assert run(client.query("query_stock_basic", ())) == (["fields"], [])
+        assert client._refused == 0
     finally:
         client.close()

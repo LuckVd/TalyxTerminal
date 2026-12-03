@@ -30,6 +30,10 @@ CN_INDICES = {"000300.SH": ("query_hs300_stocks", "399300.SZ"),
               "000905.SH": ("query_zz500_stocks", "000905.SH"),
               "000016.SH": ("query_sz50_stocks", "000016.SH")}
 
+# A synthetic index standing for the whole A-share market: its members come from Baostock's listing
+# table (each stock from its listing day to its delisting day), not from any real index's rules.
+ALL_SHARES = "ALL.SH"
+
 
 def cn_indices(identity):
     result = []
