@@ -2827,8 +2827,10 @@ pyparsing==3.3.3 \
     --hash=sha256:928ae7e20211f3b6f3915a72f06a0cfd29ab9d24279dd6346b6b1a7146397d36 \
     --hash=sha256:ece8c00a69cf01b45d0b1dedabb469c90d8caf996d4fda40f147627a122849a4
     # via -r modules/quant/runtime/research.pins.txt
-pyqlib @ file:./modules/quant/runtime/wheels/pyqlib-0.9.8-1talyx-cp312-cp312-win_amd64.whl \
+pyqlib @ file:./modules/quant/runtime/wheels/pyqlib-0.9.8-1talyx-cp312-cp312-win_amd64.whl ; sys_platform == 'win32' \
     --hash=sha256:2264af80cc08a419ea5ee89ab4bd07e3334cbd03ee42c8674d434cb1df48d475
+pyqlib @ file:./modules/quant/runtime/wheels/pyqlib-0.9.8-cp312-cp312-linux_x86_64.whl ; sys_platform == 'linux' \
+    --hash=sha256:d20de37c8433914c63230c6fd0199c09c2d57a48aad249c9ddfe69956a4b9ea7
     # via -r modules/quant/runtime/research.pins.txt
 pyscipopt==6.3.0 \
     --hash=sha256:0761e4cda7a0a94c75e6faaefe0b921a117c4cfd7dbd8b7e9bc9665f6c68ef3b \
@@ -2898,7 +2900,7 @@ pytz==2026.5 \
     --hash=sha256:e658af3757f9e26a9d25dd2aff38335acd92bc9104f890a894b2c1ba28311b03 \
     --hash=sha256:fa23724b9c486543b9ff54a327ee7569ac83ade54bb9afd0fc18676620401c86
     # via -r modules/quant/runtime/research.pins.txt
-pywin32==312 \
+pywin32==312 ; sys_platform == 'win32' \
     --hash=sha256:02ebca0f0242b75292e218065004310d6a477407c09fa449bfe4f6022bc0c0fc \
     --hash=sha256:17948aeadbdb091f0ced6ef0841620794e68327b94ee415571c1203594b7215c \
     --hash=sha256:3020656e34f1cf7faeb7bccd2b84653a607c6ff0c55ada85e6487d61716deabd \
@@ -2921,7 +2923,7 @@ pywin32==312 \
     --hash=sha256:dab4f65ac9c4e48400a2a0530c46c3c579cd5905ecd11b80692373915269208b \
     --hash=sha256:dc90147579a905b8635e1b0ec6514967dcb07e6e0d9c42f1477feef14cac23bb
     # via -r modules/quant/runtime/research.pins.txt
-pywinpty==3.0.5 \
+pywinpty==3.0.5 ; sys_platform == 'win32' \
     --hash=sha256:03bb3c16d691d9242267201830bcd0e64a9b663170e9042bc84b210da9de15ac \
     --hash=sha256:22ce1b780d89821cc52daf6eac0708af22d93d000ce9c7c07e37489db8594598 \
     --hash=sha256:24366280a8aa677323da87bec729cb3ea3b35367386cece0978bdc6e4695c690 \
@@ -3818,7 +3820,7 @@ widgetsnbextension==4.0.16 \
     --hash=sha256:a31a8774885b96fe825462f5d6496166f0c7cae111195b6465c801d230eb5a4e \
     --hash=sha256:adeea0ae78f0856ee4945f413299801b82a0a01416303301f39a704282a37b73
     # via -r modules/quant/runtime/research.pins.txt
-win32-setctime==1.2.0 \
+win32-setctime==1.2.0 ; sys_platform == 'win32' \
     --hash=sha256:95d644c4e708aba81dc3704a116d8cbc974d70b3bdb8be1d150e36be6e9d1390 \
     --hash=sha256:ae1fdf948f5640aae05c511ade119313fb6a30d7eabe25fef9764dca5873c4c0
     # via -r modules/quant/runtime/research.pins.txt

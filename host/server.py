@@ -422,9 +422,11 @@ def run(host: Host, port: int, *, stop_on_stdin_close: bool = False) -> None:
 
 
 def server_options(port: int) -> dict:
-    """Loopback only. No per-message compression: deflating a page of bars costs more than sending it."""
+    """Loopback only. No per-message compression: deflating a page of bars costs more than sending it.
+    Keep-alive expiry exceeds a reverse proxy's idle reuse window (Caddy: 2m); otherwise a proxy can
+    reuse a connection this server has just closed and answer the request with an empty 502."""
     return {"host": "127.0.0.1", "port": port, "log_level": "warning", "ws": "websockets-sansio",
-            "ws_per_message_deflate": False}
+            "ws_per_message_deflate": False, "timeout_keep_alive": 180}
 
 
 __all__ = ["create_app", "run", "wire", "Path"]

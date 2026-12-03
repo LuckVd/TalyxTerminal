@@ -1,18 +1,36 @@
 {
   "manifestVersion": 5,
   "id": "quant",
-  "ai": {"guide": "GUIDE.md", "docs": [{"topic": "strategy", "title": "Write a backtest strategy in code (q.Strategy), save, check and run it", "file": "docs/strategy.md"}, {"topic": "research", "title": "Write factor, model or allocation code, or notebook cells (talyx_quant)", "file": "docs/research.md"}]},
+  "ai": {
+    "guide": "GUIDE.md",
+    "docs": [
+      {
+        "topic": "strategy",
+        "title": "Write a backtest strategy in code (q.Strategy), save, check and run it",
+        "file": "docs/strategy.md"
+      },
+      {
+        "topic": "research",
+        "title": "Write factor, model or allocation code, or notebook cells (talyx_quant)",
+        "file": "docs/research.md"
+      }
+    ]
+  },
   "name": "Quant",
   "version": "1.1.0",
   "description": "Write, run and compare strategies and research.",
-  "locales": {"zh-CN": "locales/zh-CN.json"},
+  "locales": {
+    "zh-CN": "locales/zh-CN.json"
+  },
   "entries": {
     "backend": "backend.entry",
-    "frontend": "frontend/module.tsx"
+    "frontend": "frontend/installed.js"
   },
   "requires": {
     "market": {},
-    "chart": {"optional": true},
+    "chart": {
+      "optional": true
+    },
     "developer": {
       "optional": true
     }

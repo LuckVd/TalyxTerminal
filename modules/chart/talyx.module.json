@@ -1,22 +1,41 @@
 {
   "manifestVersion": 5,
   "id": "chart",
-  "locales": {"zh-CN": "locales/zh-CN.json"},
+  "locales": {
+    "zh-CN": "locales/zh-CN.json"
+  },
   "name": "Chart",
   "version": "0.3.0",
-  "ai": {"guide": "GUIDE.md", "docs": [
-    {"topic": "indicators", "title": "Write a chart indicator: the Pine-style API, where it goes, saving and checking", "file": "backend/authoring.md"},
-    {"topic": "editing", "title": "Chart editing commands, templates, history, replay and file export", "file": "backend/editing.md"},
-    {"topic": "pine", "title": "Bring over a TradingView Pine script: how to turn it into a Chart indicator", "file": "backend/pine.md"}
-  ]},
+  "ai": {
+    "guide": "GUIDE.md",
+    "docs": [
+      {
+        "topic": "indicators",
+        "title": "Write a chart indicator: the Pine-style API, where it goes, saving and checking",
+        "file": "backend/authoring.md"
+      },
+      {
+        "topic": "editing",
+        "title": "Chart editing commands, templates, history, replay and file export",
+        "file": "backend/editing.md"
+      },
+      {
+        "topic": "pine",
+        "title": "Bring over a TradingView Pine script: how to turn it into a Chart indicator",
+        "file": "backend/pine.md"
+      }
+    ]
+  },
   "description": "Charts, indicators, drawings, alerts, watchlists and screens. Charts by TradingView Lightweight Charts™ (Apache-2.0), https://www.tradingview.com/",
   "entries": {
     "backend": "backend.entry",
-    "frontend": "frontend/module.tsx"
+    "frontend": "frontend/installed.js"
   },
   "requires": {
     "market": {},
-    "developer": {"optional": true}
+    "developer": {
+      "optional": true
+    }
   },
   "panels": {
     "main": {
@@ -31,10 +50,24 @@
       "props": {
         "type": "object",
         "properties": {
-          "layer": {"anyOf": [{"$ref": "#/$defs/ResearchLayer"}, {"$ref": "#/$defs/FileRef"}]},
-          "focusTime": {"type": "string", "description": "ISO-8601 time of the bar to center and highlight."}
+          "layer": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ResearchLayer"
+              },
+              {
+                "$ref": "#/$defs/FileRef"
+              }
+            ]
+          },
+          "focusTime": {
+            "type": "string",
+            "description": "ISO-8601 time of the bar to center and highlight."
+          }
         },
-        "required": ["layer"],
+        "required": [
+          "layer"
+        ],
         "additionalProperties": false
       },
       "emits": {}

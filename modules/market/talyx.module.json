@@ -1,14 +1,18 @@
 {
   "manifestVersion": 5,
   "id": "market",
-  "ai": {"guide": "GUIDE.md"},
+  "ai": {
+    "guide": "GUIDE.md"
+  },
   "name": "Market",
   "version": "2.1.0",
   "description": "Market data: instruments, local history, live data and sources",
-  "locales": {"zh-CN": "locales/zh-CN.json"},
+  "locales": {
+    "zh-CN": "locales/zh-CN.json"
+  },
   "entries": {
     "backend": "backend.entry",
-    "frontend": "frontend/module.tsx"
+    "frontend": "frontend/installed.js"
   },
   "requires": {},
   "panels": {
@@ -45,7 +49,12 @@
             }
           },
           "environment": {
-            "type": "string", "enum": ["production", "testnet", "demo"]
+            "type": "string",
+            "enum": [
+              "production",
+              "testnet",
+              "demo"
+            ]
           },
           "constraint": {
             "$ref": "#/$defs/TradeSearchConstraint"
@@ -357,6 +366,22 @@
             "catalog",
             "history",
             "research"
+          ],
+          "settings": [
+            {
+              "name": "requestsPerMinute",
+              "label": "Requests per minute",
+              "type": "integer",
+              "secret": false,
+              "required": false
+            },
+            {
+              "name": "dailyRequests",
+              "label": "Daily request budget",
+              "type": "integer",
+              "secret": false,
+              "required": false
+            }
           ]
         }
       },
