@@ -26,7 +26,7 @@ Normal operation consumes the provided wheels and locks and needs no compilation
 
 ## Nautilus runtime
 
-The wheel is built from the official Nautilus sdist (2.0.0rc8) with dYdX removed and with fee fixes, generic instrument trading conditions, reference-price trigger conditions and build support added. It is a complete high-precision Windows cp313 runtime, version `2.0.0rc8+talyx.20`, used by the strategy lock `strategy.lock` (identity `strategy.identity.json`). The wheel goes in `wheels/` and the full source used for the build in `upstream/`; patches and build records are in `patches/`. The wheel and the source archive are build artifacts and are not tracked in the repository.
+The wheel is built from the official Nautilus sdist (2.0.0rc8) with dYdX removed and with fee fixes, generic instrument trading conditions, reference-price trigger conditions and build support added. The runtime is version `2.0.0rc8+talyx.21`: the release machine ships a complete high-precision Windows cp313 wheel, and a Linux host compiles the same base plus patches into a cp313 `linux_x86_64` wheel with its own pinned tools (`build/tools.json` entries with `"platform": "linux"`); the strategy lock `strategy.lock` picks the platform wheel through environment markers (identity `strategy.identity.json` records both). Each wheel goes in `wheels/` and the full source used for the build in `upstream/`; patches and build records are in `patches/`, the Linux one as `nautilus-trader-2.0.0rc8+talyx.21-linux-build.json`. The wheels and the source archive are build artifacts and are not tracked in the repository.
 
 Changes from the official rc8:
 

@@ -49,5 +49,19 @@
     "referenceAndCallbackChecks": 8,
     "coverage": "MARK/INDEX backtest, live Sandbox and downtime matching; preserved protection and author callback boundaries; stock execution, US/HK margin shorting with CN T+1 restriction, priceScale lot/per-share commission alignment, STAR odd-lot sell-all, and cash fee regressions"
   },
-  "baseVersion": "2.0.0rc8+talyx.20"
+  "baseVersion": "2.0.0rc8+talyx.20",
+  "platformWheels": {
+    "linux": {
+      "filename": "nautilus_trader-2.0.0rc8+talyx.21-cp313-cp313-linux_x86_64.whl",
+      "sha256": "d3a1fc7604ccf18a84dd3fed2cecda3b61302f792cfbbdc7f7bab52a9c5af391",
+      "byteSize": 85816364,
+      "nativeBinary": {
+        "nautilus_trader/_libnautilus.cpython-313-x86_64-linux-gnu.so": "35e0fcfd7986a9364db8a2ac1902e531a8b8a4458f76ebb801c53fbbc2834b01"
+      },
+      "buildRecord": "patches/nautilus-trader-2.0.0rc8+talyx.21-linux-build.json",
+      "validationPending": [
+        "acceptance of the Linux wheel"
+      ]
+    }
+  }
 }

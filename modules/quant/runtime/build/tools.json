@@ -95,6 +95,47 @@
       "filename": "Microsoft.VC.14.44.17.14.CRT.x64.Store.base.vsix",
       "url": "https://download.visualstudio.microsoft.com/download/pr/67cf767c-5e71-47c2-a54a-cd5631e28942/9135b03c0df53c7a0aa9bef7230a1c2ff4263a0ee7baa7e419d034f484f6bb56/Microsoft.VC.14.44.17.14.CRT.x64.Store.base.vsix",
       "digest": "9135b03c0df53c7a0aa9bef7230a1c2ff4263a0ee7baa7e419d034f484f6bb56"
+    },
+    {
+      "id": "rustc",
+      "platform": "linux",
+      "version": "1.99.1",
+      "filename": "rustc-1.99.1-x86_64-unknown-linux-gnu.tar.gz",
+      "url": "https://static.rust-lang.org/dist/2026-10-15/rustc-1.99.1-x86_64-unknown-linux-gnu.tar.gz",
+      "digest": "85e7c0e6f21636f714e2a42966011364a6cc56b6548126d32144d6ba90904966"
+    },
+    {
+      "id": "cargo",
+      "platform": "linux",
+      "version": "1.99.1",
+      "filename": "cargo-1.99.1-x86_64-unknown-linux-gnu.tar.gz",
+      "url": "https://static.rust-lang.org/dist/2026-10-15/cargo-1.99.1-x86_64-unknown-linux-gnu.tar.gz",
+      "digest": "47babc028247e26577f8a1bf390b11f447ad9b7ab93f5c9a0dda078935fc149b"
+    },
+    {
+      "id": "rust-std",
+      "platform": "linux",
+      "version": "1.99.1",
+      "filename": "rust-std-1.99.1-x86_64-unknown-linux-gnu.tar.gz",
+      "url": "https://static.rust-lang.org/dist/2026-10-15/rust-std-1.99.1-x86_64-unknown-linux-gnu.tar.gz",
+      "digest": "d1290c05994a59c029e562cb75be1bddc6fb11a4c501e1b7b0f61d119c6cbb12"
+    },
+    {
+      "id": "cmake",
+      "platform": "linux",
+      "version": "3.31.9",
+      "filename": "cmake-3.31.9-linux-x86_64.tar.gz",
+      "url": "https://github.com/Kitware/CMake/releases/download/v3.31.9/cmake-3.31.9-linux-x86_64.tar.gz",
+      "digest": "312d78e0b7c5c9b4a97a87a46c3e525aa84895fe8135c238c4616bba73dc9518",
+      "hashProvenance": "SHA256 of the fixed vendor release download; Kitware does not publish a separate checksum file"
+    },
+    {
+      "id": "maturin",
+      "platform": "linux",
+      "version": "1.15.0",
+      "filename": "maturin-1.15.0-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/fe/91/b495e19e2f5c503b540452b2039115e7b2363867e8c5ad4179eb752fa92c/maturin-1.15.0-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl",
+      "digest": "653020a63525bb224e5ab0adf02e17a2e08bc86dbea7fc1399c9a56d7529b99e"
     }
   ],
   "metadataSources": {
