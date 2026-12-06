@@ -12,7 +12,6 @@ import sys
 from pathlib import Path
 
 import orjson
-
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
 
