@@ -95,6 +95,20 @@ class AgentService:
         self.rates_task = asyncio.create_task(self.usage.rates.keep_fresh(), context=contextvars.Context())
         for row in self.store.db.execute("SELECT value FROM turns WHERE state='waiting_business'").fetchall():
             await self.refresh_business(json.loads(row[0]))
+        # A stop that outlived its own answer, or a crash, can leave an accepted task's card running on a
+        # turn that is already over. Settle each such call now: a task the host still knows is cancelled
+        # or read, one it has forgotten answers unknown.
+        for row in self.store.db.execute(
+                "SELECT value FROM turns WHERE state IN ('stopping','cancelled','interrupted','failed','budget_exceeded','completed') AND id IN "
+                "(SELECT turn_id FROM calls WHERE json_extract(value,'$.response.status')='accepted' "
+                "AND NOT EXISTS (SELECT 1 FROM completion_inbox WHERE call_id=json_extract(calls.value,'$.callId')))").fetchall():
+            turn = json.loads(row[0])
+            for call in self.store.calls(turn["id"]):
+                if call["response"] is None or call["response"]["status"] != "accepted":
+                    continue
+                if self.store.db.execute("SELECT 1 FROM completion_inbox WHERE call_id=?", (call["callId"],)).fetchone():
+                    continue
+                await self.cancel_business(turn, call)
         for row in self.store.db.execute("SELECT value FROM turns WHERE state IN ('waiting_approval','running')"):
             turn = json.loads(row[0])
             if Reviews.decisions(self.store, turn):
@@ -703,10 +717,29 @@ class AgentService:
         """Cancel the long task a tool call started, if it still runs, and show how it ended."""
         if call["response"] is None or call["response"]["status"] != "accepted":
             return
-        task = await self.ctx.call("platform.tasks.get", {"taskId": call["response"]["taskId"]})
-        if task["state"] == "running":
-            await self.ctx.call("platform.tasks.cancel", {"taskId": task["taskId"]})
-        await self.watch_business(turn, call["callId"])
+        task_id = call["response"]["taskId"]
+        try:
+            task = await self.ctx.call("platform.tasks.get", {"taskId": task_id})
+        except ContractError as error:
+            if error.code != "not_found":
+                raise
+            await self.watch_business(turn, call["callId"])
+            return
+        if task["state"] != "running":
+            await self.watch_business(turn, call["callId"])
+            return
+        await self.ctx.call("platform.tasks.cancel", {"taskId": task_id})
+        # The follow-up watcher would be work of this very stop and die with it; wait out the answer here,
+        # so the card cannot stay running after everything around it has ended. One that never answers
+        # stays as the turn's ending left it, and the next start settles it from the host.
+        for _ in range(20):
+            await asyncio.sleep(0.5)
+            task = await self.ctx.call("platform.tasks.get", {"taskId": task_id})
+            if task["state"] != "running":
+                break
+        else:
+            return
+        await self.project_business(self.call_turn(turn, call), call["callId"], observed_task(task))
 
     async def refresh_business(self, turn):
         for call in self.store.calls(turn["id"]):
@@ -715,6 +748,37 @@ class AgentService:
                 if seen is None:
                     await self.watch_business(turn, call["callId"])
 
+    async def project_business(self, turn, call_id, observed):
+        """Show the long task's latest state on the turn and, once it is over, continue the conversation with it."""
+        business = observed["business"]
+        runtime_id = turn["childRunId"] if "childRunId" in turn else turn["id"]
+        steps = self.run_steps(turn)
+        failure = observed["result"].get("error") if isinstance(observed["result"], dict) else None
+        step = next((item for item in steps.values() if item.get('callId') == call_id), None)
+        if step is not None:
+            step.update(state=business["status"], error=failure)
+            if business["terminal"] and step["finishedAt"] is None:
+                step["finishedAt"] = observed["observedAt"]
+            self.runtime_card(turn, {"id": "process_" + runtime_id, "type": "process_group",
+                "title": t("Working"), "steps": list(steps.values())})
+        self.runtime_card(turn, {"id": "task_" + call_id, "type": "result" if business["terminal"] else "task",
+            "callId": call_id, "state": business["status"], "action": business["action"], "op": None,
+            "task": observed["task"],
+            "title": step["title"] if step is not None else business["action"].split('.')[-1].replace('_', ' ').capitalize(),
+            "result": observed["result"],
+            "summary": observed["result"].get("summary") if isinstance(observed["result"], dict) else None,
+            "error": failure, "openTarget": None})
+        if business["terminal"]:
+            profile = await self.profiles.read(turn)
+            action = next((item for item in profile["tools"] if item["action"] == business["action"]), {})
+            self.result_summary(turn, observed["result"], action.get("summaryPaths", []))
+            if business["status"] == "completed":
+                try:
+                    await self.changes.collect(turn, business["action"], call_id, record_empty=False)
+                except Exception:
+                    pass
+            self.completions.put(turn, call_id, observed)
+
     async def watch_business(self, turn, call_id):
         """Follow the long task a tool call started until it ends; the conversation continues with its result."""
         if call_id in self.observers:
@@ -722,36 +786,6 @@ class AgentService:
         original = next(item for item in self.store.calls(turn["id"]) if item["callId"] == call_id)
         turn = self.call_turn(turn, original)
         task_id = original["response"]["taskId"]
-
-        async def project(observed):
-            business = observed["business"]
-            runtime_id = turn["childRunId"] if "childRunId" in turn else turn["id"]
-            steps = self.run_steps(turn)
-            failure = observed["result"].get("error") if isinstance(observed["result"], dict) else None
-            step = next((item for item in steps.values() if item.get('callId') == call_id), None)
-            if step is not None:
-                step.update(state=business["status"], error=failure)
-                if business["terminal"] and step["finishedAt"] is None:
-                    step["finishedAt"] = observed["observedAt"]
-                self.runtime_card(turn, {"id": "process_" + runtime_id, "type": "process_group",
-                    "title": t("Working"), "steps": list(steps.values())})
-            self.runtime_card(turn, {"id": "task_" + call_id, "type": "result" if business["terminal"] else "task",
-                "callId": call_id, "state": business["status"], "action": business["action"], "op": None,
-                "task": observed["task"],
-                "title": step["title"] if step is not None else business["action"].split('.')[-1].replace('_', ' ').capitalize(),
-                "result": observed["result"],
-                "summary": observed["result"].get("summary") if isinstance(observed["result"], dict) else None,
-                "error": failure, "openTarget": None})
-            if business["terminal"]:
-                profile = await self.profiles.read(turn)
-                action = next((item for item in profile["tools"] if item["action"] == business["action"]), {})
-                self.result_summary(turn, observed["result"], action.get("summaryPaths", []))
-                if business["status"] == "completed":
-                    try:
-                        await self.changes.collect(turn, business["action"], call_id, record_empty=False)
-                    except Exception:
-                        pass
-                self.completions.put(turn, call_id, observed)
 
         async def read_original():
             try:
@@ -764,7 +798,7 @@ class AgentService:
                         "task":{"taskId":task_id,"progress":None},"observedAt":time.time()}
 
         initial = await read_original()
-        await project(initial)
+        await self.project_business(turn, call_id, initial)
         if initial["business"]["terminal"]:
             return
 
@@ -773,7 +807,7 @@ class AgentService:
                 await asyncio.sleep(TASK_POLL_SECONDS)
                 observed = await read_original()
                 if observed["business"]["terminal"] or observed["task"] != initial["task"]:
-                    await project(observed)
+                    await self.project_business(turn, call_id, observed)
                 if observed["business"]["terminal"]:
                     return
         task = self.background(turn["workspaceId"], self.store.conversation(turn["conversationId"])["title"], observe())

@@ -878,3 +878,106 @@ def test_reading_stdin_uses_the_original_user_input(tmp_path):
             for item in tool_results:
                 assert json.loads(item.content)["stdout"].strip() == source.strip()
     asyncio.run(scenario())
+
+
+class TaskPlatform(Platform):
+    """platform.tasks with one long task: it runs until cancelled, and can forget the task entirely."""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.cancelled = asyncio.Event()
+        self.gone = False
+
+    @staticmethod
+    def task(task_id, state):
+        return {"taskId": task_id, "action": "market.fetch", "state": state, "progress": None,
+                "result": None, "error": {"code": "cancelled", "message": "Cancelled"} if state != "completed" else None}
+
+    async def call(self, name, value, *, workspace=None):
+        if name == "platform.tasks.get":
+            if self.gone:
+                raise ContractError("not_found", f"No task {value['taskId']}")
+            if self.cancelled.is_set():
+                return self.task(value["taskId"], "cancelled")
+            return {**self.task(value["taskId"], "running"), "progress": {"done": 0, "total": 331}}
+        if name == "platform.tasks.cancel":
+            self.cancelled.set()
+            return self.task(value["taskId"], "cancelled")
+        return await super().call(name, value, workspace=workspace)
+
+
+def accepted_call(service, turn, call_id="call_1", task_id="t_1"):
+    """A tool call the module accepted as a long task, the shape tools.py leaves behind."""
+    service.store.call(turn["id"], "tc_" + call_id, call_id, "market.fetch", {})
+    service.store.finish_call(call_id, host_id=call_id, result={"taskId": task_id},
+                              response={"status": "accepted", "callId": call_id, "taskId": task_id,
+                                        "task": {"taskId": task_id, "progress": None}, "result": None})
+    return next(item for item in service.store.calls(turn["id"]) if item["callId"] == call_id)
+
+
+def task_card(service, conversation, turn, call_id="call_1"):
+    return next(item for item in service.store.read(conversation, WORKSPACE)["cards"] if item["id"] == "task_" + call_id)
+
+
+def test_stopping_a_running_task_settles_its_card_without_a_watcher(tmp_path):
+    """The stop kills its own follow-up watcher, so cancel_business waits out the answer here and now."""
+    async def scenario():
+        platform = TaskPlatform(tmp_path)
+        service = AgentService(context(platform), {"dataDir": tmp_path / "data", "userDir": tmp_path / "user"})
+        await service.start()
+        try:
+            conversation = service.store.create(WORKSPACE, model="model")["id"]
+            turn = service.store.new_turn(conversation, WORKSPACE, "Fetch the members")
+            call = accepted_call(service, turn)
+            await service.cancel_business(turn, call)
+            card = task_card(service, conversation, turn)
+            assert card["type"] == "result" and card["state"] == "cancelled"
+            assert service.observers == {}
+            assert service.store.db.execute("SELECT 1 FROM completion_inbox WHERE call_id='call_1'").fetchone()
+        finally:
+            await service.checkpoint_connection.close()
+    asyncio.run(scenario())
+
+
+def test_a_turn_ending_marks_its_running_task_card_over(tmp_path):
+    async def scenario():
+        async with agent(tmp_path, [AIMessage(content="ok")]) as (service, _):
+            conversation = service.store.create(WORKSPACE, model="model")["id"]
+            turn = service.store.new_turn(conversation, WORKSPACE, "Fetch the members")
+            accepted_call(service, turn)
+            service.store.card(conversation, turn["id"], {"id": "task_call_1", "type": "task", "state": "running",
+                "callId": "call_1", "action": "market.fetch", "op": None, "task": {"taskId": "t_1", "progress": None},
+                "title": "Fetch", "result": None, "summary": None, "error": None, "openTarget": None})
+            service.store.state(turn["id"], "cancelled")
+            card = task_card(service, conversation, turn)
+            assert card["type"] == "result" and card["state"] == "cancelled"
+    asyncio.run(scenario())
+
+
+def test_a_start_settles_a_task_card_a_stop_left_running(tmp_path):
+    """Reloading agent over the incident answers the forgotten task as unknown instead of running forever."""
+    async def scenario():
+        platform = TaskPlatform(tmp_path)
+        service = AgentService(context(platform), {"dataDir": tmp_path / "data", "userDir": tmp_path / "user"})
+        await service.start()
+        conversation = service.store.create(WORKSPACE, model="model")["id"]
+        turn = service.store.new_turn(conversation, WORKSPACE, "Fetch the members")
+        accepted_call(service, turn)
+        service.store.state(turn["id"], "cancelled")
+        # The freeze as it happened: the card stays running although the turn is already over.
+        service.store.card(conversation, turn["id"], {"id": "task_call_1", "type": "task", "state": "running",
+            "callId": "call_1", "action": "market.fetch", "op": None, "task": {"taskId": "t_1", "progress": None},
+            "title": "Fetch", "result": None, "summary": None, "error": None, "openTarget": None})
+        await service.checkpoint_connection.close()
+        service.store.db.close()
+        restart = TaskPlatform(tmp_path)
+        restart.gone = True
+        second = AgentService(context(restart), {"dataDir": tmp_path / "data", "userDir": tmp_path / "user"})
+        try:
+            await second.start()
+            card = task_card(second, conversation, turn)
+            assert card["type"] == "result" and card["state"] == "unknown"
+            assert second.observers == {}
+        finally:
+            await second.checkpoint_connection.close()
+    asyncio.run(scenario())
