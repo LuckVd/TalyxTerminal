@@ -5624,6 +5624,32 @@
    "title": "RejectedRow",
    "type": "object"
   },
+  "RequestUsage": {
+   "additionalProperties": false,
+   "properties": {
+    "used": {
+     "minimum": 0,
+     "title": "Used",
+     "type": "integer"
+    },
+    "limit": {
+     "minimum": 1,
+     "title": "Limit",
+     "type": "integer"
+    },
+    "day": {
+     "title": "Day",
+     "type": "string"
+    }
+   },
+   "required": [
+    "used",
+    "limit",
+    "day"
+   ],
+   "title": "RequestUsage",
+   "type": "object"
+  },
   "Research-Input": {
    "additionalProperties": false,
    "properties": {
@@ -7302,6 +7328,18 @@
      "description": "objectId for the Market panel: source:<sourceId>.",
      "title": "Opentarget",
      "type": "string"
+    },
+    "requestUsage": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/RequestUsage"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Current upstream request usage for a source with a local daily budget."
     }
    },
    "required": [

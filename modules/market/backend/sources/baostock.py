@@ -28,6 +28,7 @@ import asyncio
 import json
 import os
 import sys
+import threading
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
@@ -60,7 +61,7 @@ _CHECK_DAYS = 20
 # wire requests per Beijing day (each page of at most 2000 rows is one), pace them, and when the session
 # that worked starts refusing, wait out a ban instead of reconnecting into it.
 DEFAULT_RPM = 30
-DEFAULT_DAILY_REQUESTS = 20000
+DEFAULT_DAILY_REQUESTS = 45000
 _FLUSH_EVERY = 50
 _BAN_AFTER = 3
 _BAN_RETRY_NS = 6 * 3600 * NS
@@ -103,21 +104,32 @@ class Quota:
     def __init__(self, path: Path | None, budget):
         self.path, self._budget = path, budget  # budget(): the configured daily request budget
         self.day, self.count, self._flushed = 0, 0, 0
+        self._lock = threading.Lock()
+
+    def usage(self) -> dict:
+        """A consistent snapshot for the current Beijing day."""
+        moment = now_ns()
+        with self._lock:
+            if self.day != (moment + 8 * 3600 * NS) // DAY_NS:
+                self._load()
+            limit = self._budget() if self._budget is not None else None
+            return {"used": self.count, "limit": limit, "day": _date_text(moment)}
 
     def charge(self) -> None:
         """One more wire request; once the budget is spent, refuse until the next Beijing midnight."""
-        if self.day != (now_ns() + 8 * 3600 * NS) // DAY_NS:
-            self._load()
-        limit = self._budget() if self._budget is not None else 0
-        if limit and self.count >= limit:
-            if self._flushed != self.count:
+        with self._lock:
+            if self.day != (now_ns() + 8 * 3600 * NS) // DAY_NS:
+                self._load()
+            limit = self._budget() if self._budget is not None else 0
+            if limit and self.count >= limit:
+                if self._flushed != self.count:
+                    self._persist()
+                raise MarketError("rate_limited",
+                                  t("Baostock: the daily request budget is used up; waiting for the next Beijing day"),
+                                  source_id="baostock", retry_at=_next_midnight())
+            self.count += 1
+            if self.count - self._flushed >= _FLUSH_EVERY:
                 self._persist()
-            raise MarketError("rate_limited",
-                              t("Baostock: the daily request budget is used up; waiting for the next Beijing day"),
-                              source_id="baostock", retry_at=_next_midnight())
-        self.count += 1
-        if self.count - self._flushed >= _FLUSH_EVERY:
-            self._persist()
 
     def _load(self) -> None:
         self.day, self.count, self._flushed = (now_ns() + 8 * 3600 * NS) // DAY_NS, 0, 0
@@ -269,6 +281,9 @@ class BaostockSource(Source):
         self.client = BaostockClient(Quota(market.root / "baostock-quota.json",
                                            lambda: self.settings.get("dailyRequests") or DEFAULT_DAILY_REQUESTS))
         self._basic: list[list[str]] | None = None
+
+    def request_usage(self) -> dict:
+        return self.client.quota.usage()
 
     async def describe(self, source_id: str) -> dict:
         minutes = [(tf, _MINUTES_FROM, 12000) for tf in ("5m", "15m", "30m", "1h")]

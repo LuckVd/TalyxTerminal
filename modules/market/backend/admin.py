@@ -148,7 +148,8 @@ class SourceAdmin:
         key = entry.source.key_configured if entry.descriptor["credentials"] != "none" else None
         return {"source": self.market.source_ref(source_id), "state": state, "problem": problem,
                 "keyConfigured": key, "paid": bool(entry.descriptor.get("paid")),
-                "enabled": self.registry.enabled(source_id), "openTarget": f"source:{source_id}"}
+                "enabled": self.registry.enabled(source_id), "openTarget": f"source:{source_id}",
+                "requestUsage": entry.source.request_usage()}
 
     def selection(self, market: str | None = None) -> list[dict]:
         markets = [market] if market else ["US", "CN", "HK"]

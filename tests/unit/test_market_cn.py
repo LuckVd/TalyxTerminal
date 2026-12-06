@@ -611,6 +611,23 @@ def test_baostock_eof_leaves_the_read_loop_and_reconnects(monkeypatch):
         client.close()
 
 
+def test_baostock_usage_is_reported_with_the_effective_budget(tmp_path):
+    async def scenario():
+        market = Market(None, tmp_path, egress=ReplayEgress())
+        await market.start(load_catalogs=False)
+        try:
+            quota = market.registry.entry("baostock").source.client.quota
+            quota.charge()
+            quota.charge()
+            usage = market.admin.row("baostock")["requestUsage"]
+            assert usage["used"] == 2
+            assert usage["limit"] == 45000
+            assert len(usage["day"]) == 10
+        finally:
+            await market.close()
+    run(scenario())
+
+
 def test_baostock_daily_budget_refuses_until_the_next_beijing_day(tmp_path, monkeypatch):
     import json
 
@@ -630,6 +647,7 @@ def test_baostock_daily_budget_refuses_until_the_next_beijing_day(tmp_path, monk
             for _ in range(3):
                 assert client._charge("request") == "ok"
             assert len(sent) == 3
+            assert client.quota.usage() == {"used": 3, "limit": 3, "day": "2026-06-15"}
             with pytest.raises(MarketError) as exc_info:
                 client._charge("request")
             assert exc_info.value.code == "rate_limited"
@@ -648,6 +666,7 @@ def test_baostock_daily_budget_refuses_until_the_next_beijing_day(tmp_path, monk
             # The next Beijing day starts fresh.
             common.set_clock(lambda: day_ns("2026-06-16") + 10**9)
             assert client._charge("request") == "ok"
+            assert client.quota.usage() == {"used": 1, "limit": 3, "day": "2026-06-16"}
             assert len(sent) == 4
         finally:
             client.close()

@@ -210,10 +210,11 @@ export function datasetFacts(set: Dataset): { adjustment?: string; bias?: string
 
 export type SourceStatus = "ok" | "untested" | "cooling" | "unreachable" | "needs-key" | "key-rejected" | "app-off" | "ended";
 
+export interface RequestUsage { used: number; limit: number; day: string }
 export interface Source {
   id: string; name: string; status: SourceStatus; statusText: string; retrying?: boolean; needsAction?: boolean; key: "none" | "optional" | "required" | "local";
   keySet?: boolean; enabled: boolean; paid: boolean; coverage: CoverageRow[]; settings: { schema: SettingSpec[]; values: Record<string, Json> };
-  lastTest: SourceTest | null;
+  lastTest: SourceTest | null; requestUsage?: RequestUsage;
 }
 export interface CoverageRow { scope: { markets?: string[]; venues?: string[]; assetClasses?: string[]; marketTypes?: string[] }; kind: string;
   periods?: { timeframe: string; depth: string }[]; live: string; historyRole?: string; delisted?: boolean }
@@ -222,7 +223,7 @@ export interface SettingSpec { name: string; label: string; type: string; secret
 export interface SourceRow {
   source: { sourceId: string; name: string }; state: string; problem: { code: string; message: string; status?: number | null; retryAt?: string | null } | null;
   keyConfigured: boolean | null; paid: boolean; enabled: boolean; credentials: "none" | "optional" | "required"; localGateway: boolean;
-  coverage: CoverageRow[]; settings: Source["settings"];
+  coverage: CoverageRow[]; settings: Source["settings"]; requestUsage?: RequestUsage | null;
   /** The last test, as write_source answered it. */
   lastTest: { tests: SourceTest[]; changed: boolean } | null;
 }
@@ -244,7 +245,8 @@ export function sourceOf(row: SourceRow): Source {
       : row.problem?.message ?? t("Unreachable");
   return { id: row.source.sourceId, name: t(row.source.name), status, statusText, retrying: Boolean(row.problem?.retryAt && status === "unreachable"),
     needsAction: status === "key-rejected" || status === "ended" || row.problem?.status === 403 || row.problem?.status === 451, key, keySet: row.keyConfigured ?? undefined, enabled: row.enabled,
-    paid: row.paid, coverage: row.coverage, settings: row.settings, lastTest: row.lastTest?.tests[0] ?? null };
+    paid: row.paid, coverage: row.coverage, settings: row.settings, lastTest: row.lastTest?.tests[0] ?? null,
+    requestUsage: row.requestUsage ?? undefined };
 }
 
 /** What a test answers: the round trip in milliseconds, or why it did not get through. */

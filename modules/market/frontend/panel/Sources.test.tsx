@@ -10,4 +10,11 @@ describe("Market's source detail", () => {
     expect(panel).toMatch(/<TxDialog open=\{deleting\}[\s\S]*onClick=\{\(\) => \{ setDeleting\(false\); onDelete\(\); \}\}/);
     expect(panel.match(/onDelete\(\)/g)).toHaveLength(1);
   });
+  it("shows Baostock request usage below its row and refreshes source data while the tab is open", () => {
+    expect(panel).toContain('source.id === "baostock" ? source.requestUsage : undefined');
+    expect(panel).toContain("market-source-usage-row");
+    expect(panel).toContain("<TxProgress");
+    expect(panel).toContain("onRefreshSources");
+    expect(panel).toContain("ctx.setInterval");
+  });
 });

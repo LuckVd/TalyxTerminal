@@ -1210,6 +1210,15 @@ enabled: boolean
  * objectId for the Market panel: source:<sourceId>.
  */
 openTarget: string
+/**
+ * Current upstream request usage for a source with a local daily budget.
+ */
+requestUsage?: (RequestUsage | null)
+}
+export interface RequestUsage {
+used: number
+limit: number
+day: string
 }
 export interface SelectionItem {
 market: string

@@ -94,8 +94,12 @@ tr[data-selected="true"] .market-bar-fill:not([data-status="delisted"]):not([dat
 .market-source-status { display: flex; align-items: center; gap: var(--tx-space-2); min-width: 0; }
 .market-sources-view > .tx-split > .tx-split-main > .tx-toolbar { flex: none; } .market-col-local { width: 84px; } .market-col-key { width: 92px; }
 .market-source-name { display: flex; align-items: center; gap: var(--tx-space-2); min-width: 0; }
-.market-source-row { cursor: pointer; }
-.market-source-row[data-off="true"] td { color: var(--tx-text-3); }
+.market-source-row, .market-source-usage-row { cursor: pointer; }
+.market-source-row[data-off="true"] td, .market-source-usage-row[data-off="true"] td { color: var(--tx-text-3); }
+.market-source-usage-row > td { padding-top: 0; padding-bottom: var(--tx-space-2); }
+.market-source-usage { max-width: 480px; margin-left: 68px; }
+.market-source-usage-progress { width: min(100%, 420px); }
+.market-source-usage-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--tx-space-2); margin-top: var(--tx-space-1); }
 .market-sheet { display: flex; flex-direction: column; gap: var(--tx-space-3); }
 .market-sheet-pair { display: grid; grid-template-columns: minmax(0, 1fr) 120px; gap: var(--tx-space-3); }
 .market-key-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--tx-space-2); align-items: end; }
