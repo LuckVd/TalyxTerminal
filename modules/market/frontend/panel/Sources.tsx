@@ -1,6 +1,6 @@
 import { t } from "../i18n";
-import { Fragment, useMemo, useState } from "react";
-import { TxButton, TxDialog, TxField, TxIcon, TxIconButton, TxInput, TxInspector, TxSection, TxSelect, TxSplit, TxStatus, TxSwitch, TxTable, TxTag, TxTd, TxTh, TxToolbar } from "@talyx/sdk";
+import { Fragment, useEffect, useMemo, useState } from "react";
+import { TxButton, TxDialog, TxField, TxIcon, TxIconButton, TxInput, TxInspector, TxProgress, TxSection, TxSelect, TxSplit, TxStatus, TxSwitch, TxTable, TxTag, TxTd, TxTh, TxToolbar } from "@talyx/sdk";
 import {
   errorText, formatBytes, groupOf, heldBySource, kindLabel, listOf, marketCall, panelCall, testResultOf,
   type CoverageRow, type Library, type SelectionRow, type Source, type SourceTest, type TestResult,
@@ -86,7 +86,9 @@ const kindText = (row: CoverageRow) => row.kind === "bars"
   ? (row.periods ?? []).map(period => kindLabel("ohlcv", period.timeframe)).join(", ") || t("Bars") : coverageLabels[row.kind] ?? row.kind.replaceAll("_", " ");
 const usedFor = (items: SelectionRow[]) => items.map(item => `${item.market} ${coverageLabels[item.timeframes ?? item.kind] ?? item.timeframes ?? item.kind}`).join(" · ");
 
-export function Sources({ sources, selection, library, onChanged }: { sources: Source[]; selection: SelectionRow[]; library: Library | null; onChanged: () => Promise<void> }) {
+export function Sources({ sources, selection, library, onChanged, onRefreshSources }: {
+  sources: Source[]; selection: SelectionRow[]; library: Library | null; onChanged: () => Promise<void>; onRefreshSources: () => Promise<void>;
+}) {
   const ctx = usePanelContext();
   const [local, held] = useMemo(() => {
     const sets: Record<string, Held[]> = library ? heldBySource(library) : {};
@@ -100,6 +102,12 @@ export function Sources({ sources, selection, library, onChanged }: { sources: S
   const [problem, setProblem] = useState<string | null>(null);
   const current = sources.find(source => source.id === open);
   const uses = (id: string) => selection.filter(item => item.source?.sourceId === id);
+  useEffect(() => {
+    void onRefreshSources();
+    return ctx.setInterval(() => {
+      if (ctx.visible.get()) void onRefreshSources();
+    }, 2000);
+  }, [ctx, onRefreshSources]);
 
   const finish = (ids: string[], tests: SourceTest[]) => {
     setResults(previous => ({ ...previous, ...Object.fromEntries(tests.map(test => [test.source, testResultOf(test)])) }));
@@ -163,14 +171,34 @@ export function Sources({ sources, selection, library, onChanged }: { sources: S
               <tr className="market-group"><TxTd colSpan={6}>{band.label}<span className="tx-muted tx-num market-group-count">{rows.length}</span></TxTd></tr>
               {rows.map(source => {
                 const bytes = local[source.id] ?? 0;
-                return <tr key={source.id} className="market-source-row" data-off={!source.enabled} data-selected={open === source.id} onClick={() => setOpen(source.id)}>
-                  <TxTd onClick={event => event.stopPropagation()}><TxSwitch hideLabel label={t("Use {name}", { name: source.name })} checked={source.enabled} onCheckedChange={on => use(source.id, on)} /></TxTd>
-                  <TxTd><span className="market-source-name"><span className="tx-cell-name market-clip">{source.name}</span>{source.paid && <TxTag tone="muted">{t("Paid")}</TxTag>}</span></TxTd>
-                  <TxTd><StatusCell source={source} result={results[source.id]} testing={testing.has(source.id)} /></TxTd>
-                  <TxTd className="market-clip tx-secondary" title={usedFor(uses(source.id))}>{!source.enabled || source.status === "ended" ? "" : usedFor(uses(source.id))}</TxTd>
-                  <TxTd numeric className="tx-secondary">{bytes ? formatBytes(bytes) : <span className="tx-muted">—</span>}</TxTd>
-                  <TxTd className="tx-secondary">{source.keySet ? t("Set") : keyText[source.key]}</TxTd>
-                </tr>;
+                const usage = source.id === "baostock" ? source.requestUsage : undefined;
+                const used = usage?.used.toLocaleString();
+                const count = usage?.limit ? `${used} / ${usage.limit.toLocaleString()}` : used;
+                return <Fragment key={source.id}>
+                  <tr className="market-source-row" data-off={!source.enabled} data-selected={open === source.id} onClick={() => setOpen(source.id)}>
+                    <TxTd onClick={event => event.stopPropagation()}><TxSwitch hideLabel label={t("Use {name}", { name: source.name })} checked={source.enabled} onCheckedChange={on => use(source.id, on)} /></TxTd>
+                    <TxTd><span className="market-source-name"><span className="tx-cell-name market-clip">{source.name}</span>{source.paid && <TxTag tone="muted">{t("Paid")}</TxTag>}</span></TxTd>
+                    <TxTd><StatusCell source={source} result={results[source.id]} testing={testing.has(source.id)} /></TxTd>
+                    <TxTd className="market-clip tx-secondary" title={usedFor(uses(source.id))}>{!source.enabled || source.status === "ended" ? "" : usedFor(uses(source.id))}</TxTd>
+                    <TxTd numeric className="tx-secondary">{bytes ? formatBytes(bytes) : <span className="tx-muted">—</span>}</TxTd>
+                    <TxTd className="tx-secondary">{source.keySet ? t("Set") : keyText[source.key]}</TxTd>
+                  </tr>
+                  {usage && <tr className="market-source-usage-row" data-off={!source.enabled} onClick={() => setOpen(source.id)}>
+                    <TxTd colSpan={6} className="market-source-usage-cell">
+                      <div className="market-source-usage">
+                        <TxProgress value={usage.limit ? usage.used / usage.limit * 100 : null}
+                          label={`${t("API requests today")} · ${count}`} className="market-source-usage-progress" />
+                        <div className="market-source-usage-meta">
+                          <span className="tx-secondary">{t("Beijing day {day} · resets at midnight", { day: usage.day })}</span>
+                          {usage.limit && usage.used / usage.limit >= 0.9 &&
+                            (usage.used >= usage.limit
+                              ? <TxStatus tone="failed" label={t("Daily request limit reached")} />
+                              : <TxStatus tone="review" label={t("Approaching daily request limit")} />)}
+                        </div>
+                      </div>
+                    </TxTd>
+                  </tr>}
+                </Fragment>;
               })}
             </Fragment>;
           })}</tbody>

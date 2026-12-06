@@ -789,6 +789,15 @@ class ReadSourceInput3(Model):
     source: Annotated[str, Field(max_length=64, min_length=1)]
 
 
+class RequestUsage(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    used: Annotated[int, Field(ge=0)]
+    limit: Annotated[int, Field(ge=1)]
+    day: str
+
+
 class Source(Model):
     model_config = ConfigDict(
         extra="forbid",
@@ -805,6 +814,10 @@ class Source(Model):
     openTarget: str
     """
     objectId for the Market panel: source:<sourceId>.
+    """
+    requestUsage: RequestUsage | None = None
+    """
+    Current upstream request usage for a source with a local daily budget.
     """
 
 

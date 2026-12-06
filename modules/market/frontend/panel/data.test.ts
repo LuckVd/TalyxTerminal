@@ -94,6 +94,8 @@ describe("the Market panel's rows from Market's library", () => {
     const row: SourceRow = { source: { sourceId: "bybit", name: "Bybit" }, state: "working", problem: null, keyConfigured: null, paid: false,
       enabled: true, credentials: "none", localGateway: false, coverage: [], settings: { schema: [], values: {} }, lastTest: { tests: [test], changed: false } };
     expect(sourceOf(row).lastTest).toEqual(test);
+    expect(sourceOf({ ...row, requestUsage: { used: 123, limit: 45000, day: "2026-12-03" } }).requestUsage)
+      .toEqual({ used: 123, limit: 45000, day: "2026-12-03" });
     expect(testResultOf(sourceOf(row).lastTest!).fail).toBe("Blocked in your region");
     expect(sourceOf({ ...row, lastTest: null }).lastTest).toBeNull();
   });

@@ -37,6 +37,13 @@ function usePanelData(ctx: ModuleContext) {
     working.current += 1;
     return work.finally(() => { working.current -= 1; });
   }, []);
+  const reloadSources = useCallback(async () => {
+    try {
+      const list = await panelCall<SourcesAnswer>(ctx, "sources");
+      setSources(list.sources.map(sourceOf)); setSelection(list.selection);
+      setProblem(null);
+    } catch (error) { setProblem(errorText(error)); }
+  }, [ctx]);
   const reload = useCallback(async () => {
     try {
       const [lib, jobList, list] = await Promise.all([
@@ -71,7 +78,7 @@ function usePanelData(ctx: ModuleContext) {
     });
     return () => { stopInterval(); stopWatch(); };
   }, [ctx, reload, reloadJobs]);
-  return { library, jobs, sources, selection, problem, reload, track };
+  return { library, jobs, sources, selection, problem, reload, reloadSources, track };
 }
 
 export function MarketPanel() {
@@ -86,7 +93,7 @@ export function MarketPanel() {
         { value: "sources", label: t("Sources"), marked: attention ? t("{count} need attention", { count: attention }) : undefined },
       ]} />
     </div>
-    {tab === "library" ? <Library data={data} /> : <Sources sources={data.sources} selection={data.selection} library={data.library} onChanged={data.reload} />}
+    {tab === "library" ? <Library data={data} /> : <Sources sources={data.sources} selection={data.selection} library={data.library} onChanged={data.reload} onRefreshSources={data.reloadSources} />}
   </div>;
 }
 

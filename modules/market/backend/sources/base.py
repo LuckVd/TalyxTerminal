@@ -191,6 +191,10 @@ class Source:
         """Current quotes by instrument id: {"quote": Quote} or {"problem": Problem}."""
         raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.market.source_ref(source_id)["name"], kind=t("quotes")), source_id=source_id)
 
+    def request_usage(self) -> dict | None:
+        """Current upstream request usage, if this source tracks a budget."""
+        return None
+
     async def close(self) -> None:
         pass
 
