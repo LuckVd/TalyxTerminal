@@ -13,8 +13,9 @@
         },
         "overlay": {
           "files": 49,
-          "sha256": "cc38922d78fe80cb32dd0f923e5fb673722144435f49e34fb023c36221b85b00"
-        }
+          "sha256": "75cb634b9d0c3e616256ec9a432f61b699a3fb2df949bdfca9457680e8263cd3"
+        },
+        "overlayProvenance": "Digest of the release tag's overlay as the pinned commit's own blob bytes (verified file-by-file against git cat-file); the previous digest came from an older git's sparse-checkout state and is not reproducible with current git."
       }
     }
   },

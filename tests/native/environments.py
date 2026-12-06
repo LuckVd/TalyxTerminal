@@ -22,7 +22,7 @@ def environment(lock_name, python):
     lock = bundled_wheels((QUANT / "runtime" / lock_name).read_text(encoding="utf-8"), QUANT / "runtime")
     key = hashlib.sha256((python + lock).encode()).hexdigest()[:16]
     target = SMOKE / f"{Path(lock_name).stem}-{key}"
-    interpreter = target / "Scripts" / "python.exe"
+    interpreter = target / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if not (target / "ready").is_file():
         shutil.rmtree(target, ignore_errors=True)
         uv = shutil.which("uv")

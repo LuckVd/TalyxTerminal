@@ -1,0 +1,83 @@
+{
+  "version": "2.0.0rc8+talyx.21",
+  "platform": "linux",
+  "base": {
+    "version": "official:2.0.0rc8",
+    "sha256": "b5a1caffbb3a2e1a4a1259a33ca2f058d2e703f6efe06780e63fd48b1a79e973"
+  },
+  "patches": [
+    {
+      "file": "modules/quant/runtime/patches/nautilus-trader-2.0.0rc8+talyx.18-official-base.patch",
+      "sha256": "5c6f03e92bde07192035bcd120ddd61a32bacb3ec3edaadb3c81757adb62a594"
+    },
+    {
+      "file": "modules/quant/runtime/patches/nautilus-trader-2.0.0rc8+talyx.18-cash-fees.patch",
+      "sha256": "98436155c44ac174dd64e79cc6e1c7b5f88f987d1e206ac923496686e993453c"
+    },
+    {
+      "file": "modules/quant/runtime/patches/nautilus-trader-2.0.0rc8+talyx.20-stock-conditions.patch",
+      "sha256": "fda7483f0b54ac3566545ad688e19d69e61c000932308c8b8ab21df0560ef442"
+    },
+    {
+      "file": "modules/quant/runtime/patches/nautilus-trader-2.0.0rc8+talyx.20-reference-prices.patch",
+      "sha256": "1f10bbb6d53b996c4cd99047cf380b32e8e9fa8285c1a0369fe9a59f2995de17"
+    },
+    {
+      "file": "modules/quant/runtime/patches/nautilus-trader-2.0.0rc8+talyx.21-stock-short-scale.patch",
+      "sha256": "6e2b8367b7be4ac42af0ca412f2ab199d3c0f8e177e3a6769dc850e96a948e4f"
+    }
+  ],
+  "tree": {
+    "files": 4201,
+    "sha256": "20245a01290d59acebabfbcd6c8d94f3a5d156e42470222df9920ea4930b0871"
+  },
+  "tools": {
+    "tool_lock_sha256": "7acb664fe0190768e872db3eda6fb5aae8d74a9884a8c299aac0f747bb64ca93",
+    "rustc": "1.99.1 (build/tools.json)",
+    "compiler": "cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 (system toolchain)",
+    "maturin": "1.15.0 (build/tools.json)",
+    "jobs": 20,
+    "profile": {
+      "name": "release",
+      "lto": false,
+      "codegen_units": 16
+    }
+  },
+  "features": [
+    "extension-module",
+    "arrow",
+    "betfair",
+    "high-precision",
+    "mimalloc",
+    "redis",
+    "postgres",
+    "defi",
+    "hypersync",
+    "tracing-bridge"
+  ],
+  "command": [
+    "maturin",
+    "build",
+    "--release",
+    "--locked",
+    "--interpreter",
+    "<CPython 3.13>",
+    "--out",
+    "<wheels>",
+    "--features",
+    "extension-module,arrow,betfair,high-precision,mimalloc,redis,postgres,defi,hypersync,tracing-bridge",
+    "--compatibility",
+    "linux"
+  ],
+  "typing": {
+    "generated_typing_files": 38,
+    "native_binaries_sha256": {
+      "nautilus_trader/_libnautilus.cpython-313-x86_64-linux-gnu.so": "35e0fcfd7986a9364db8a2ac1902e531a8b8a4458f76ebb801c53fbbc2834b01"
+    },
+    "packaging": "Maturin compiled wheel plus same-DLL Rust inventory typing; wheel RECORD regenerated"
+  },
+  "native_sha256": "35e0fcfd7986a9364db8a2ac1902e531a8b8a4458f76ebb801c53fbbc2834b01",
+  "wheel": "nautilus_trader-2.0.0rc8+talyx.21-cp313-cp313-linux_x86_64.whl",
+  "sha256": "d3a1fc7604ccf18a84dd3fed2cecda3b61302f792cfbbdc7f7bab52a9c5af391",
+  "note": "The Linux wheel compiles the same base + patches as the published Windows wheel (tree digest verified equal, 4201 files); no new version is registered in build/sources.json."
+}

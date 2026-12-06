@@ -3,6 +3,9 @@
 Normal use never compiles: Quant installs the published wheels in ../wheels.
 This entry is only for producing the next patched version.
 
+Each wheel is built natively on its host platform (Windows on the release
+machine, Linux elsewhere); build/tools.json pins each platform's tools.
+
   prepare  unpack the starting source into the fixed source tree, apply patch
            files and set the wheel version. The start is either a published
            version of this runtime, or "official:<version>": the official sdist
@@ -70,6 +73,11 @@ FEATURES = [
 ]
 PROFILE = {"name": "release", "lto": False, "codegen_units": 16}
 
+# tools.json entries without a "platform" are the Windows release toolchain; the
+# "linux" ones pin the same versions for a Linux build host.
+PLATFORM = "windows" if sys.platform == "win32" else "linux"
+WHEEL_TAG = "win_amd64" if PLATFORM == "windows" else "linux_x86_64"
+
 
 def digest(path, algorithm="sha256"):
     with Path(path).open("rb") as stream:
@@ -121,8 +129,9 @@ def microsoft_asset(asset):
 
 
 def prepare_tools():
-    """Unpack the pinned Rust, CMake, NASM and maturin; MSVC/SDK come from tools/native-build."""
-    assets = json.loads(TOOL_LOCK.read_text(encoding="utf-8"))["archives"]
+    """Unpack this platform's pinned Rust, CMake, NASM and maturin; MSVC/SDK come from tools/native-build (Windows only)."""
+    assets = [asset for asset in json.loads(TOOL_LOCK.read_text(encoding="utf-8"))["archives"]
+              if asset.get("platform", "windows") == PLATFORM]
     tools = CACHE / "tools"
     tools.mkdir(parents=True, exist_ok=True)
     for asset in assets:
@@ -144,7 +153,8 @@ def prepare_tools():
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with package.extractfile(entry) as source, target.open("wb") as output:
                         shutil.copyfileobj(source, output)
-        else:
+                    target.chmod(entry.mode & 0o777)
+        elif archive.name.endswith((".whl", ".zip")):
             destination = tools / asset["id"]
             with zipfile.ZipFile(archive) as package:
                 for entry in package.infolist():
@@ -156,7 +166,23 @@ def prepare_tools():
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with package.open(entry) as source, target.open("wb") as output:
                         shutil.copyfileobj(source, output)
+                    target.chmod((entry.external_attr >> 16) & 0o777)
+        else:
+            destination = tools / asset["id"]
+            with tarfile.open(archive) as package:
+                for entry in package:
+                    if not entry.isfile():
+                        continue
+                    target = (destination / PurePosixPath(entry.name)).resolve()
+                    if not target.is_relative_to(destination.resolve()):
+                        raise RuntimeError("Tool archive path escaped the fixed tools")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with package.extractfile(entry) as source, target.open("wb") as output:
+                        shutil.copyfileobj(source, output)
+                    target.chmod(entry.mode & 0o777)
         write_json(mark, asset)
+    if PLATFORM != "windows":
+        return tools, None, {asset["id"]: asset["version"] for asset in assets}
     spec = importlib.util.spec_from_file_location("talyx_microsoft_tools", REPO / "tools/native-build/prepare.py")
     microsoft = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(microsoft)
@@ -174,22 +200,40 @@ def prepare_tools():
 
 def environment(python, jobs):
     tools, microsoft, versions = prepare_tools()
-    msvc = next((microsoft / "msvc/VC/Tools/MSVC").iterdir())
-    sdk = microsoft / "microsoft.windows.sdk.cpp/c"
-    sdk_lib = microsoft / "microsoft.windows.sdk.cpp.x64/c"
-    compiler = msvc / "bin/Hostx64/x64"
-    cmake = next((tools / "cmake").glob("*/bin/cmake.exe"))
-    nasm = next((tools / "nasm").rglob("nasm.exe"))
-    cargo = tools / "rust/bin/cargo.exe"
-    maturin = next((tools / "maturin").rglob("maturin.exe"))
-    # The stub generator is a native executable and must find this interpreter's
-    # python313.dll, which is outside .venv on a uv-managed Windows install.
-    python_base = Path(subprocess.check_output([str(python), "-c", "import sys; print(sys.base_prefix)"], text=True).strip())
     env = os.environ.copy()
+    if PLATFORM == "windows":
+        msvc = next((microsoft / "msvc/VC/Tools/MSVC").iterdir())
+        sdk = microsoft / "microsoft.windows.sdk.cpp/c"
+        sdk_lib = microsoft / "microsoft.windows.sdk.cpp.x64/c"
+        compiler = msvc / "bin/Hostx64/x64"
+        cmake = next((tools / "cmake").glob("*/bin/cmake.exe"))
+        nasm = next((tools / "nasm").rglob("nasm.exe"))
+        cargo = tools / "rust/bin/cargo.exe"
+        maturin = next((tools / "maturin").rglob("maturin.exe"))
+        # The stub generator is a native executable and must find this interpreter's
+        # python313.dll, which is outside .venv on a uv-managed Windows install.
+        python_base = Path(subprocess.check_output([str(python), "-c", "import sys; print(sys.base_prefix)"], text=True).strip())
+        env.update({
+            "PATH": os.pathsep.join(map(str, [compiler, tools / "rust/bin", cmake.parent, nasm.parent, sdk / "bin/10.0.26100.0/x64", Path(python).parent, python_base, env["PATH"]])),
+            "INCLUDE": os.pathsep.join(map(str, [msvc / "include", *[sdk / "Include/10.0.26100.0" / name for name in ("ucrt", "shared", "um", "winrt")]])),
+            "LIB": os.pathsep.join(map(str, [msvc / "lib/x64", sdk_lib / "ucrt/x64", sdk_lib / "um/x64"])),
+        })
+        # MSVC drops the absolute PDB path from the linker; cc-rs trims __FILE__ with /d1trimfile.
+        remaps = ["-C", "link-arg=/PDBALTPATH:%_PDB%"]
+        c_trim = "/d1trimfile:{path}="
+        compiler_note = f"MSVC {msvc.name} Hostx64/x64 (tools/native-build/assets.lock.json)"
+    else:
+        cmake = next((tools / "cmake").glob("*/bin/cmake"))
+        cargo = tools / "rust/bin/cargo"
+        maturin = next(path for path in (tools / "maturin").rglob("maturin") if path.is_file())
+        env.update({
+            "PATH": os.pathsep.join(map(str, [tools / "rust/bin", cmake.parent, Path(python).parent, env["PATH"]])),
+        })
+        # The GNU linker embeds no PDB path; cc-rs trims __FILE__ with -ffile-prefix-map.
+        remaps = []
+        c_trim = "-ffile-prefix-map={path}="
+        compiler_note = subprocess.check_output(["cc", "--version"], text=True).splitlines()[0].strip() + " (system toolchain)"
     env.update({
-        "PATH": os.pathsep.join(map(str, [compiler, tools / "rust/bin", cmake.parent, nasm.parent, sdk / "bin/10.0.26100.0/x64", Path(python).parent, python_base, env["PATH"]])),
-        "INCLUDE": os.pathsep.join(map(str, [msvc / "include", *[sdk / "Include/10.0.26100.0" / name for name in ("ucrt", "shared", "um", "winrt")]])),
-        "LIB": os.pathsep.join(map(str, [msvc / "lib/x64", sdk_lib / "ucrt/x64", sdk_lib / "um/x64"])),
         "CARGO_HOME": str(CACHE / "cargo-home"), "CARGO_TARGET_DIR": str(TARGET),
         "CARGO_BUILD_JOBS": str(jobs), "NUM_JOBS": str(jobs), "CMAKE_BUILD_PARALLEL_LEVEL": str(jobs),
         "PYO3_PYTHON": str(python), "PYTHON_SYS_EXECUTABLE": str(python),
@@ -202,8 +246,8 @@ def environment(python, jobs):
         "GIT_CEILING_DIRECTORIES": str(WORK),
     })
     default_work = REPO / "output/native-build/nautilus"
-    remaps = ["-C", "link-arg=/PDBALTPATH:%_PDB%"]
-    for folder, alias in ((default_work, "/build"), (CACHE, "/cache"), (REPO, "/src"), (Path(os.environ.get("USERPROFILE", "")), "/home")):
+    home = "USERPROFILE" if PLATFORM == "windows" else "HOME"
+    for folder, alias in ((default_work, "/build"), (CACHE, "/cache"), (REPO, "/src"), (Path(os.environ.get(home, "")), "/home")):
         if not str(folder):
             continue
         raw = str(folder.resolve())
@@ -211,12 +255,12 @@ def environment(python, jobs):
             remaps.append(f"--remap-path-prefix={form}={alias}")
     existing_rustflags = env.get("RUSTFLAGS", "").strip()
     env["RUSTFLAGS"] = " ".join([*([existing_rustflags] if existing_rustflags else []), *remaps])
-    # Also remap C/C++ __FILE__ macros built by cc-rs (e.g. mimalloc/ring/zstd) if MSVC supports /d1trimfile.
-    c_trims = " ".join(f"/d1trimfile:{p.resolve()}=" for p in (default_work, CACHE, REPO) if str(p))
+    # Also remap C/C++ __FILE__ macros built by cc-rs (e.g. mimalloc/ring/zstd).
+    c_trims = " ".join(c_trim.format(path=p.resolve()) for p in (default_work, CACHE, REPO))
     env["CFLAGS"] = (env.get("CFLAGS", "") + " " + c_trims).strip()
     env["CXXFLAGS"] = (env.get("CXXFLAGS", "") + " " + c_trims).strip()
     receipt = {"tool_lock_sha256": digest(TOOL_LOCK), "rustc": versions["rustc"] + " (build/tools.json)",
-               "compiler": f"MSVC {msvc.name} Hostx64/x64 (tools/native-build/assets.lock.json)",
+               "compiler": compiler_note,
                "maturin": versions["maturin"] + " (build/tools.json)", "jobs": jobs, "profile": PROFILE}
     return env, cargo, maturin, receipt
 
@@ -279,7 +323,7 @@ def pack_stubs(wheel, source):
         entries = {name: archive.read(name) for name in archive.namelist()
                    if not name.startswith("nautilus_trader/adapters/dydx/")}
     record_name = next(name for name in entries if name.endswith(".dist-info/RECORD"))
-    native = {name: hashlib.sha256(payload).hexdigest() for name, payload in entries.items() if name.endswith(".pyd")}
+    native = {name: hashlib.sha256(payload).hexdigest() for name, payload in entries.items() if name.endswith((".pyd", ".so"))}
     stubs = [path for path in (source / "nautilus_trader").rglob("*.pyi")
              if not path.relative_to(source).as_posix().startswith("nautilus_trader/adapters/dydx/")]
     if not stubs or not any("class CurrencyPair" in path.read_text(encoding="utf-8") for path in stubs):
@@ -288,7 +332,7 @@ def pack_stubs(wheel, source):
         entries[path.relative_to(source).as_posix()] = path.read_bytes()
     # Scrub local build/repository/profile paths from generated CycloneDX SBOM metadata.
     scrub_pairs = []
-    for folder, alias in ((WORK, "/build"), (CACHE, "/cache"), (REPO, "/src"), (Path(os.environ.get("USERPROFILE", "")), "/home")):
+    for folder, alias in ((WORK, "/build"), (CACHE, "/cache"), (REPO, "/src"), (Path(os.environ.get("USERPROFILE" if PLATFORM == "windows" else "HOME", "")), "/home")):
         if not str(folder):
             continue
         raw = str(folder.resolve())
@@ -518,17 +562,20 @@ def build(args):
     for old in WHEELS.glob("*.whl"):
         old.unlink()
     command = [maturin, "build", "--release", "--locked", "--interpreter", python, "--out", WHEELS, "--features", ",".join(FEATURES)]
+    if PLATFORM == "linux":
+        # A repository-local wheel keeps the plain linux_x86_64 tag; no manylinux repair pass.
+        command += ["--compatibility", "linux"]
     run(command, SOURCE, env, WORK / "compile.log")
     if tree_digest(SOURCE) != tree:
         raise RuntimeError("The source tree changed during compilation; prepare and build again")
-    wheel = WHEELS / f"nautilus_trader-{version}-cp313-cp313-win_amd64.whl"
+    wheel = WHEELS / f"nautilus_trader-{version}-cp313-cp313-{WHEEL_TAG}.whl"
     # Generate typing from this exact DLL's Rust inventory, outside the source
     # tree, so no second cargo build can alter PyO3 fingerprints.
     uv = shutil.which("uv")
     if not uv:
         raise RuntimeError("uv is required to generate the native typing files")
     stub_env = WORK / "stub-env"
-    stub_python = stub_env / "Scripts/python.exe"
+    stub_python = stub_env / ("Scripts/python.exe" if PLATFORM == "windows" else "bin/python")
     run([uv, "venv", "--allow-existing", stub_env, "--python", python], WORK, env, WORK / "stub-env.log")
     run([uv, "pip", "install", "--offline", "--no-deps", "--reinstall", "--python", stub_python, wheel], WORK, env, WORK / "stub-install.log")
     stub_source = WORK / "stub-source"
@@ -546,7 +593,7 @@ def build(args):
         WORK, {**env, "CARGO_MANIFEST_DIR": str(stub_source / "crates/pyo3")}, WORK / "stubs.log")
     receipt["typing"] = pack_stubs(wheel, stub_source)
     with zipfile.ZipFile(wheel) as package:
-        native = next(name for name in package.namelist() if name.endswith(".pyd"))
+        native = next(name for name in package.namelist() if PurePosixPath(name).name.startswith("_libnautilus."))
         receipt["native_sha256"] = hashlib.sha256(package.read(native)).hexdigest()
     shown = {str(maturin): "maturin", str(python): "<CPython 3.13>", str(WHEELS): "<wheels>"}
     receipt.update(status="built", command=[shown.get(str(part), str(part)) for part in command],
@@ -609,7 +656,8 @@ def adopt_locks(version, names):
     archive = RUNTIME / "upstream" / Path(record["source"]).name
     with tarfile.open(archive, "r:gz") as package:
         source_files = sum(member.isfile() for member in package.getmembers())
-    native = {"nautilus_trader/_libnautilus.cp313-win_amd64.pyd": record["native_sha256"]}
+    with zipfile.ZipFile(published) as archive:
+        native = {next(name for name in archive.namelist() if PurePosixPath(name).name.startswith("_libnautilus.")): record["native_sha256"]}
     for name in names:
         requirements = RUNTIME / f"{name}.in"
         lines = requirements.read_text(encoding="utf-8").splitlines()
