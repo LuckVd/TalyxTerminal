@@ -405,8 +405,13 @@ class ConversationStore:
                 value["finishedAt"] = time.time()
             result = self.save_turn(value)
             if state in TERMINAL and state != "completed":
-                for row in self.db.execute("SELECT value FROM cards WHERE turn_id=? AND json_extract(value,'$.type')='process_group'", (turn_id,)).fetchall():
+                for row in self.db.execute("SELECT value FROM cards WHERE turn_id=? AND json_extract(value,'$.type') IN ('task','process_group')", (turn_id,)).fetchall():
                     card = json.loads(row[0])
+                    if card["type"] == "task":
+                        if card["state"] == "running":
+                            card.update(type="result", state="failed" if state == "budget_exceeded" else state)
+                            self.card(value["conversationId"], turn_id, card)
+                        continue
                     running = [step for step in card["steps"] if step["state"] == "running"]
                     if running:
                         for step in running:
