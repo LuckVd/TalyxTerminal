@@ -51,7 +51,10 @@ def test_a_run_that_breaks_inside_says_what_broke_without_folders(tmp_path, monk
     run = asyncio.run(scenario())
     assert run["state"] == "failed" and run["failure"]["message"] == "The run stopped unexpectedly"
     assert run["error"]["details"]["exceptionType"] == "OSError"
-    assert str(tmp_path) not in json.dumps(run["failure"]) and "c163cf" not in run["message"]
+    # What the run shows names what broke, never a folder or an internal id; the raw reason
+    # stays in internalDetails (kept there for copying), which the shown text never repeats.
+    says = json.dumps({key: value for key, value in run["failure"].items() if key != "internalDetails"})
+    assert str(tmp_path) not in says and "c163cf" not in says and "c163cf" not in run["message"]
 
 
 
