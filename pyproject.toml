@@ -83,8 +83,8 @@ exclude-dependencies = ["black", "isort", "pip-system-certs"]
 
 [tool.uv.sources]
 pynesys-pynecore = [
-    { path = "modules/chart/backend/engine_materials/pynesys_pynecore-6.10.7-8talyx-cp313-cp313-win_amd64.whl", marker = "sys_platform == 'win32'" },
-    { path = "modules/chart/backend/engine_materials/pynesys_pynecore-6.10.7-8talyx-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", marker = "sys_platform == 'linux'" },
+    { path = "modules/chart/backend/engine_materials/pynesys_pynecore-6.10.7-9talyx-cp313-cp313-win_amd64.whl", marker = "sys_platform == 'win32'" },
+    { path = "modules/chart/backend/engine_materials/pynesys_pynecore-6.10.7-9talyx-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", marker = "sys_platform == 'linux'" },
 ]
 
 [build-system]
