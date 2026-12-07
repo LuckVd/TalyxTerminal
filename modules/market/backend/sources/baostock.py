@@ -603,6 +603,16 @@ class BaostockSource(Source):
             year, quarter = (year + 1, 1) if quarter == 4 else (year, quarter + 1)
         return parts
 
+    def share_seed_parts(self, source_id: str, target, start: int) -> list[tuple[str, int]]:
+        day = date.fromisoformat(_date_text(start))
+        first_in_window = day_ns(date(day.year, ((day.month - 1) // 3) * 3 + 1, 1).isoformat())
+        parts = self.research_parts(source_id, target, "shares", 0, first_in_window) or []
+        lookback = []
+        for part in reversed(parts):
+            year, quarter = map(int, part.split("Q"))
+            lookback.append((part, day_ns(date(year, quarter * 3 - 2, 1).isoformat())))
+        return lookback
+
     async def research_part(self, source_id: str, target, kind: str, part: str) -> list[dict]:
         code = baostock_code(target.code_at())
         if kind == "members":

@@ -399,6 +399,10 @@ end?: (string | null)
 symbols?: ([Symbol, ...(Symbol)[]] | null)
 index?: (Index | null)
 /**
+ * Shares only: also look back before start for a share count already published at start.
+ */
+includePreviousShares?: boolean
+/**
  * For modules: exact Market series instead of symbols.
  */
 series?: ([ExactSeries, ...(ExactSeries)[]] | null)

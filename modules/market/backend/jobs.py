@@ -132,6 +132,8 @@ class Jobs:
     def key(self, value: dict) -> str:
         wanted = {name: value.get(name) for name in ("targets", "kinds", "start", "end")}
         wanted["environment"] = value.get("environment", "production")
+        if value.get("includePreviousShares"):
+            wanted["includePreviousShares"] = True
         return hashlib.sha256(canonical(wanted).encode()).hexdigest()
 
     async def fetch(self, value: dict, *, workspace_id: str | None, progress=None) -> dict:
@@ -442,8 +444,10 @@ class Jobs:
                 await data.fill_actions(plan, start, end, None, job.record["environment"])
             pointer = await in_worker(data.store.pointer, plan.key)
             return int(pointer["rows"]) if pointer and pointer.get("rows") is not None else 0
-        return await self.market.research.fetch(item["instrument"], item["kind"], job.record["start"],
-                                                job.record["end"], job.record["environment"])
+        return await self.market.research.fetch(
+            item["instrument"], item["kind"], job.record["start"], job.record["end"], job.record["environment"],
+            include_previous_shares=(job.record.get("request") or {}).get("includePreviousShares", False),
+        )
 
     async def wait_out(self, job: Job, exc: MarketError) -> bool:
         """Wait out a rate limit or a lost network; True when the item should be tried again."""

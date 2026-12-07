@@ -289,7 +289,8 @@ class FactorData:
             # One Market fetch for every name: Market keeps what it has (fetches only facts it lacks up to this end) and
             # limits the requests to its sources itself.
             result = await run_task(self.ctx, "market.fetch", {"symbols": [instrument["instrumentId"] for instrument, _ in eligible],
-                "data": [{"kind": "shares"}], "start": "1970-01-01", "end": research_inputs.timestamp(until)},
+                "data": [{"kind": "shares"}], "includePreviousShares": True,
+                "start": research_inputs.timestamp(since), "end": research_inputs.timestamp(until)},
                 progress=lambda value: report(rows, "facts", 0, value))
             for failure in result["failures"]:
                 problem = failure["problem"]
