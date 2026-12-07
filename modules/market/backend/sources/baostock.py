@@ -258,6 +258,35 @@ def _date_text(moment: int) -> str:
     return str((np.datetime64(moment + 8 * 3600 * NS, "ns")).astype("datetime64[D]"))
 
 
+def _st_ranges(rows: list[list[str]], flag: int) -> list[dict]:
+    """Consecutive ST days as inclusive {"from", "until"} spans; the daily limit needs them (see market.terms)."""
+    spans, current = [], None
+    for item in rows:
+        if len(item) > flag and item[flag] == "1":
+            if current is None:
+                current = {"from": item[0], "until": item[0]}
+            else:
+                current["until"] = item[0]
+        elif current is not None:
+            spans.append(current)
+            current = None
+    if current is not None:
+        spans.append(current)
+    return spans
+
+
+def _spans_merge(old, new) -> list[dict]:
+    """The union of inclusive day spans, sorted and disjoint."""
+    out: list[dict] = []
+    for span in sorted((*old, *new), key=lambda item: item["from"]):
+        begin, until = str(span["from"]), str(span["until"])
+        if out and begin <= out[-1]["until"]:
+            out[-1]["until"] = max(out[-1]["until"], until)
+        else:
+            out.append({"from": begin, "until": until})
+    return out
+
+
 def _next_midnight() -> int:
     """The next Beijing midnight after now: when the daily budget starts again."""
     day = date.fromisoformat(_date_text(now_ns())) + timedelta(days=1)
@@ -356,7 +385,7 @@ class BaostockSource(Source):
     async def _same_rows(self, old: str, candidates: list[str], out: str) -> str | None:
         end = (date.fromisoformat(out) - timedelta(days=1)).isoformat()
         begin = (date.fromisoformat(out) - timedelta(days=_CHECK_DAYS)).isoformat()
-        fields = "date,open,high,low,close,volume,tradestatus"
+        fields = "date,open,high,low,close,volume,tradestatus,isST"
         _f, rows = await self.client.query("query_history_k_data_plus", old, fields, begin, end, "d", "3")
         reference = {r[0]: r[1:6] for r in rows if r[6] == "1"}
         if not reference:
@@ -378,6 +407,24 @@ class BaostockSource(Source):
         periods = [(market_code(old), int(value["listedFrom"]), until), (market_code(new), until, None)]
         await self.market.merge_listings(new_id, old_id, market="CN", periods=periods)
 
+    async def _save_st(self, symbol: str, rows: list[list[str]], begin: str, end: str, flag: int) -> dict:
+        """ST spans join the store the daily-limit model reads (``market.terms.cn_st``); the read-back returns the merged doc."""
+        store = self.market.terms.cn_st
+        doc = await in_worker(store.read, symbol) or {"spans": [], "st": []}
+        merged = {"spans": _spans_merge(doc.get("spans", []), [{"from": begin, "until": end}]),
+                  "st": _spans_merge(doc.get("st", []), _st_ranges(rows, flag))}
+        await in_worker(store.write, symbol, merged)
+        return await in_worker(store.read, symbol)
+
+    async def st_history(self, source_id: str, target, start: int, end: int) -> dict:
+        """Daily ST flags for a window: the backfill a terms read asks for when its stored bars predate the flag."""
+        code = baostock_code(target.code_at(start))
+        fields = "date,isST,tradestatus"
+        _f, rows = await self.client.query("query_history_k_data_plus", code, fields, _date_text(start),
+                                           _date_text(end), "d", "3")
+        trading = [r for r in rows if r[2] == "1"]
+        return await self._save_st(market_code(code), trading, _date_text(start), _date_text(end), 1)
+
     # ── history ─────────────────────────────────────────────────────────────
 
     async def history(self, source_id: str, target, kind: str, timeframe: str | None, price_basis: str,
@@ -393,10 +440,11 @@ class BaostockSource(Source):
         if timeframe == "1d":
             if stop <= start:
                 return empty_history("source_has_none")
-            fields = "date,open,high,low,close,volume,tradestatus"
+            fields = "date,open,high,low,close,volume,tradestatus,isST"
             _f, rows = await self.client.query("query_history_k_data_plus", code, fields, _date_text(start),
                                                _date_text(stop - 1), "d", "3")
             rows = [r for r in rows if r[6] == "1" and r[4]]
+            await in_worker(self._save_st, market_code(code), rows, _date_text(start), _date_text(stop - 1), 7)
             columns = self._daily(rows)
             history = History(bars.window(columns, start, end))
             if not bars.length(history.columns):
