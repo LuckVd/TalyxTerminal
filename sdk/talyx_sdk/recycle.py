@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import ctypes
 import os
-import shutil
 import time
 from pathlib import Path
 from uuid import UUID
@@ -226,9 +225,15 @@ def _recycle_directory_once(
 
 def recycle_directory(path: Path, *, expected_identity: tuple[int, int] | None = None) -> None:
     if os.name != "nt":
-        # LINUX PORT: there is no Recycle Bin outside Windows; a caller asking for one deletes outright,
-        # as the tests always have (conftest's _no_recycle_bin replaces the same call with rmtree).
-        shutil.rmtree(path)
+        # Linux has no Recycle Bin, but its desktop Trash is shown and restored by every desktop environment.
+        # A path that cannot be moved there (another filesystem, an unsafe Trash, a replaced inode) is refused
+        # and stays where it is: recycling never falls back to deleting.
+        from ._linux_trash import recycle
+
+        if expected_identity is None:
+            stat = path.lstat()  # the item itself, never what a link points at
+            expected_identity = (stat.st_dev, stat.st_ino)
+        recycle(path, expected_identity)
         return
     if expected_identity is None:
         stat = path.stat()

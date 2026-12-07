@@ -2,8 +2,23 @@
   "python": "3.12",
   "scope": "Deep learning models: the research environment's packages plus one PyTorch build, chosen from the devices the machine has.",
   "variants": {
-    "cpu": {"lock": "deep-cpu.lock", "torch": "2.15.0+cpu", "size": "about 1.5 GB"},
-    "cuda": {"lock": "deep-cuda.lock", "torch": "2.15.0+cu132", "cuda": "13.2", "size": "about 3.4 GB"}
+    "cpu": {
+      "locks": {
+        "windows": "deep-cpu.lock",
+        "linux": "deep-cpu-linux-x86_64.lock"
+      },
+      "torch": "2.15.0+cpu",
+      "size": "about 1.5 GB"
+    },
+    "cuda": {
+      "locks": {
+        "windows": "deep-cuda.lock",
+        "linux": "deep-cuda-linux-x86_64.lock"
+      },
+      "torch": "2.15.0+cu132",
+      "cuda": "13.2",
+      "size": "about 3.4 GB"
+    }
   },
-  "rule": "Each lock is research.lock's packages plus one torch build; regenerate with modules/quant/runtime/build_deep_locks.py whenever research.pins.txt changes."
+  "rule": "Each lock is research.lock's packages plus one torch build, resolved per platform (the torch wheel and the OS-specific dependencies differ): regenerate with modules/quant/runtime/build_deep_locks.py --platform windows|linux whenever research.pins.txt changes. The backend picks the lock for this machine and refuses a machine with none."
 }

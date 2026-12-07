@@ -376,7 +376,7 @@ class ProjectService:
             return {"status": "saved", "version": hashlib.sha256(data).hexdigest(), **({"historyWarning": self.history_warnings[project_id]} if project_id in self.history_warnings else {})}
 
     def recycle_file(self, path: Path) -> None:
-        """Move a single user-modified file to the Windows Recycle Bin instead of unlinking it."""
+        """Move a single user-modified file to the platform's trash instead of unlinking it."""
         target = path.resolve()
         if not target.is_file():
             return

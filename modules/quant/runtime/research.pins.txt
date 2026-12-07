@@ -157,8 +157,8 @@ python-dotenv==1.2.4
 python-json-logger==4.2.0
 python-redis-lock==4.0.1
 pytz==2026.5
-pywin32==312
-pywinpty==3.0.5
+pywin32==312 ; sys_platform == 'win32'
+pywinpty==3.0.5 ; sys_platform == 'win32'
 pyyaml==6.0.3
 pyzmq==27.2.0
 qdldl==0.1.9.post1
@@ -210,9 +210,10 @@ webencodings==0.6.1
 websocket-client==1.9.2
 werkzeug==3.1.9
 widgetsnbextension==4.0.16
-win32-setctime==1.2.0
+win32-setctime==1.2.0 ; sys_platform == 'win32'
 wrapt==2.5.0
 xgboost==3.4.1
 yarl==1.25.1
 zipp==4.1.1
-pyqlib @ file:./modules/quant/runtime/wheels/pyqlib-0.9.8-1talyx-cp312-cp312-win_amd64.whl
+pyqlib @ file:./modules/quant/runtime/wheels/pyqlib-0.9.8-1talyx-cp312-cp312-win_amd64.whl ; sys_platform == 'win32'
+pyqlib @ file:./modules/quant/runtime/wheels/pyqlib-0.9.8-cp312-cp312-linux_x86_64.whl ; sys_platform == 'linux'

@@ -3,6 +3,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+from talyx_sdk import ContractError
+
 from modules.quant.backend import model_prep as P
 from modules.quant.backend import packages
 from modules.quant.native import model_algorithms as A
@@ -68,12 +71,17 @@ def test_each_deep_lock_is_the_research_lock_plus_one_torch():
     research = packages.lock_blocks((packages.RUNTIME / "research.lock").read_text(encoding="utf-8"))
     assert not (packages.RUNTIME / "deep-xpu.lock").exists()
     for variant, extra in (("cpu", {"torch"}), ("cuda", {"torch"})):
-        text = (packages.RUNTIME / f"deep-{variant}.lock").read_text(encoding="utf-8")
+        lock_name = packages.DEEP_VARIANTS[variant]["locks"]["windows"]
+        text = (packages.RUNTIME / lock_name).read_text(encoding="utf-8")
         assert not [line for line in text.splitlines() if line.startswith("--") and "index" in line], variant
         blocks = packages.lock_blocks(text)
         added = set(blocks) - set(research)
         assert {"torch"} <= added and len(text) < 2**20
-        assert all(blocks[name][0].split(" \\")[0] == research[name][0].split(" \\")[0] for name in set(research) & set(blocks) if "@ file" not in blocks[name][0])
+        def pinned(line):
+            # The same version, whether the lock spells a platform marker or only resolves that platform.
+            return line.split(" \\")[0].split(" ;")[0]
+
+        assert all(pinned(blocks[name][0]) == pinned(research[name][0]) for name in set(research) & set(blocks) if "@ file" not in blocks[name][0])
         assert extra <= added, variant
 
 
@@ -412,3 +420,11 @@ def test_qlib_fit_networks_resume_from_the_window():
     assert shown["resumeFrom"] == 5 and shown["checkpoint"] == 4 and "epoch" not in shown and "saved" not in shown
     first = ModelRuns.failure_of(SimpleNamespace(read=lambda _id: {"windows": []}), "r1", {"window": 1, "title": "Window 1: boom"})
     assert first["resumeFrom"] is None, "nothing finished: it starts again from the first window"
+
+
+def test_a_platform_without_its_own_deep_lock_is_refused(monkeypatch):
+    monkeypatch.setattr(packages, "deep_platform", lambda: None)
+    user = object.__new__(packages.UserPackages)
+    with pytest.raises(ContractError) as error:
+        packages.UserPackages.deep_lock(user, "cpu")
+    assert error.value.code == "unavailable"

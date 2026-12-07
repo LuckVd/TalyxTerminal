@@ -30,11 +30,13 @@ import importlib.util
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.request
 import zipfile
@@ -76,7 +78,76 @@ PROFILE = {"name": "release", "lto": False, "codegen_units": 16}
 # tools.json entries without a "platform" are the Windows release toolchain; the
 # "linux" ones pin the same versions for a Linux build host.
 PLATFORM = "windows" if sys.platform == "win32" else "linux"
-WHEEL_TAG = "win_amd64" if PLATFORM == "windows" else "linux_x86_64"
+# A Linux wheel says how old the oldest glibc it loads on is. Building on a newer host and tagging the
+# result manylinux would lie about that, so the manylinux build only runs on the pinned glibc itself.
+LINUX_GLIBC = (2, 28)
+LINUX_COMPATIBILITY = "manylinux_2_28_x86_64"
+WHEEL_TAGS = {"windows": "win_amd64", "linux": LINUX_COMPATIBILITY}
+
+
+def wheel_filename(version, target):
+    return f"nautilus_trader-{version}-cp313-cp313-{WHEEL_TAGS[target]}.whl"
+
+
+def platform_key(filename):
+    """windows/linux, from a wheel name (both the Windows and the manylinux tags)."""
+    return "windows" if "win_amd64" in filename else "linux"
+
+
+def linux_baseline():
+    libc = os.confstr("CS_GNU_LIBC_VERSION")
+    expected = "glibc " + ".".join(map(str, LINUX_GLIBC))
+    if sys.platform != "linux" or platform.machine() != "x86_64" or libc != expected:
+        raise RuntimeError(f"A Linux wheel tagged {LINUX_COMPATIBILITY} must be built on x86_64 {expected} "
+                           f"(this host has {libc}); run the build inside the pinned manylinux_2_28 image")
+    return libc
+
+
+def lock_entries(text):
+    """A lock's entries keyed by their first line, with the hash and comment lines kept."""
+    entries, key = {}, None
+    for line in text.splitlines():
+        if line and not line[0].isspace() and not line.startswith("#"):
+            key = line.rstrip().removesuffix("\\").rstrip()
+            entries[key] = [key]
+        elif key is not None and line.startswith((" ", "\t")):
+            entries[key].append(line.rstrip())
+    return entries
+
+
+def merge_platform_locks(locked):
+    """One lock from per-platform compiles: shared entries stay universal, one-platform entries get that marker."""
+    markers = {"windows": "win32", "linux": "linux"}
+    entries, seen = {}, {}
+    for target, path in locked.items():
+        for key, block in lock_entries(path.read_text(encoding="utf-8")).items():
+            entries.setdefault(key, [])
+            entries[key].extend(line for line in block if line not in entries[key])
+            seen.setdefault(key, set()).add(target)
+    out = []
+    for key, block in entries.items():
+        if " ; " not in key and len(seen[key]) == 1:
+            key = f"{key} ; sys_platform == '{markers[next(iter(seen[key]))]}'"
+        rows = [key, *(line for line in block if line.strip().startswith("--hash=")),
+                *(line for line in block if line.strip().startswith("#"))]
+        out.extend(line.removesuffix("\\").rstrip() + (" \\" if at < len(rows) - 1 else "") for at, line in enumerate(rows))
+    return "\n".join(out) + "\n"
+
+
+def compile_platform_locks(requirements, version):
+    """Compile this runtime's requirements for both platforms and write one lock that serves each."""
+    uv = shutil.which("uv")
+    if not uv:
+        raise RuntimeError("uv is required to resolve the runtime locks")
+    with tempfile.TemporaryDirectory() as scratch:
+        locked = {}
+        for target in ("windows", "linux"):
+            output = Path(scratch) / f"{target}.lock"
+            subprocess.run([uv, "pip", "compile", requirements.relative_to(REPO).as_posix(), "--python-version", version,
+                            "--python-platform", target, "--generate-hashes", "--output-file", str(output)],
+                           cwd=REPO, check=True)
+            locked[target] = output
+        return merge_platform_locks(locked)
 
 
 def digest(path, algorithm="sha256"):
@@ -549,7 +620,10 @@ def build(args):
     python = Path(sys.executable)
     if sys.version_info[:2] != (3, 13) or sys.maxsize <= 2**32:
         raise RuntimeError("Run the build with the repository's 64-bit CPython 3.13 (.venv)")
+    baseline = linux_baseline() if PLATFORM == "linux" else None
     env, cargo, maturin, tools = environment(python, args.jobs)
+    if baseline:
+        tools.update(glibc=baseline, image=os.environ.get("TALYX_NAUTILUS_BUILD_IMAGE"))
     version = prepared["version"]
     tree = tree_digest(SOURCE)
     started = time.monotonic()
@@ -563,12 +637,12 @@ def build(args):
         old.unlink()
     command = [maturin, "build", "--release", "--locked", "--interpreter", python, "--out", WHEELS, "--features", ",".join(FEATURES)]
     if PLATFORM == "linux":
-        # A repository-local wheel keeps the plain linux_x86_64 tag; no manylinux repair pass.
-        command += ["--compatibility", "linux"]
+        # The tag promises the pinned glibc baseline; maturin refuses it when the binary needs more.
+        command += ["--compatibility", "manylinux_2_28"]
     run(command, SOURCE, env, WORK / "compile.log")
     if tree_digest(SOURCE) != tree:
         raise RuntimeError("The source tree changed during compilation; prepare and build again")
-    wheel = WHEELS / f"nautilus_trader-{version}-cp313-cp313-{WHEEL_TAG}.whl"
+    wheel = WHEELS / wheel_filename(version, PLATFORM)
     # Generate typing from this exact DLL's Rust inventory, outside the source
     # tree, so no second cargo build can alter PyO3 fingerprints.
     uv = shutil.which("uv")
@@ -638,9 +712,11 @@ def publish(args):
     record = {"version": version, "base": base_record(built["base"]), "patches": patches,
               "source": archive.relative_to(RUNTIME).as_posix(), "source_sha256": digest(archive),
               "tools": built["tools"], "features": built["features"], "command": built["command"],
-              "typing": built["typing"], "native_sha256": built["native_sha256"],
+              "typing": built["typing"], "native_sha256": built["native_sha256"], "platform": platform_key(wheel.name),
               "wheel": wheel.name, "sha256": built["wheel"]["sha256"]}
-    write_json(RUNTIME / "patches" / f"nautilus-trader-{version}-build.json", record)
+    # Each platform's build keeps its own record, so publishing a second platform never overwrites the first.
+    suffix = "" if record["platform"] == "windows" else "-" + record["platform"]
+    write_json(RUNTIME / "patches" / f"nautilus-trader-{version}{suffix}-build.json", record)
     catalogue["archives"][version] = {"filename": archive.name, "sha256": record["source_sha256"],
                                       "byteSize": archive.stat().st_size, "base": built["base"],
                                       "patches": [patch["file"] for patch in patches], "locks": args.lock}
@@ -649,9 +725,20 @@ def publish(args):
     print(json.dumps({"published": version, "wheel": published.name, "locks": args.lock}, indent=2))
 
 
+def build_record(version, target=None):
+    """The build record for a version: the platform's own when it has one, else the first published."""
+    if target:
+        path = RUNTIME / "patches" / f"nautilus-trader-{version}-{target}-build.json"
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads((RUNTIME / "patches" / f"nautilus-trader-{version}-build.json").read_text(encoding="utf-8"))
+
+
 def adopt_locks(version, names):
-    """Point the named locks and identities at a published version."""
-    record = json.loads((RUNTIME / "patches" / f"nautilus-trader-{version}-build.json").read_text(encoding="utf-8"))
+    """Point the named locks and identities at a published version, for the platform that was built."""
+    record = build_record(version, PLATFORM)
+    target = record.get("platform") or platform_key(record["wheel"])
+    marker = {"windows": "win32", "linux": "linux"}[target]
     published = RUNTIME / "wheels" / record["wheel"]
     archive = RUNTIME / "upstream" / Path(record["source"]).name
     with tarfile.open(archive, "r:gz") as package:
@@ -663,21 +750,35 @@ def adopt_locks(version, names):
         lines = requirements.read_text(encoding="utf-8").splitlines()
         if not lines or not lines[0].startswith("nautilus-trader @ "):
             raise ValueError(f"{requirements.name} must start with the nautilus-trader wheel line")
-        lines[0] = "nautilus-trader @ file:./" + quote(published.relative_to(REPO).as_posix(), safe="/")
+        wheel_line = "nautilus-trader @ file:./" + quote(published.relative_to(REPO).as_posix(), safe="/") + f" ; sys_platform == '{marker}'"
+        # Replace this platform's line and keep the other's, so one lock names a wheel for every platform.
+        replaced = False
+        for at, line in enumerate(lines):
+            if line.startswith("nautilus-trader @ ") and (f"sys_platform == '{marker}'" in line or (at == 0 and " ; " not in line)):
+                lines[at] = wheel_line
+                replaced = True
+                break
+        if not replaced:
+            lines.insert(next((at for at, line in enumerate(lines) if not line.startswith("nautilus-trader @ ")), len(lines)), wheel_line)
         requirements.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
         lock = RUNTIME / f"{name}.lock"
-        subprocess.run([shutil.which("uv"), "pip", "compile", requirements.relative_to(REPO).as_posix(), "--python-version", "3.13.13",
-                        "--generate-hashes", "--output-file", lock.relative_to(REPO).as_posix()], cwd=REPO, check=True)
+        lock.write_text(compile_platform_locks(requirements, "3.13.13"), encoding="utf-8")
         identity_path = RUNTIME / f"{name}.identity.json"
         identity = json.loads(identity_path.read_text(encoding="utf-8"))
-        identity.update(version=version, baseVersion=record["base"]["version"], sourceCommit=sources()["official"]["releases"][version.split("+")[0]]["commit"],
-                        features=record["features"], nativeBinary=native,
-                        wheel={"filename": published.name, "sha256": record["sha256"], "byteSize": published.stat().st_size},
-                        sourceArchive={"filename": archive.name, "sha256": record["source_sha256"],
-                                       "byteSize": archive.stat().st_size, "sourceFiles": source_files},
-                        validationPending=["acceptance of the published wheel"], acceptanceState="validation_pending")
-        if "native_binary" in identity:
-            identity["native_binary"] = native
+        record_path = f"patches/nautilus-trader-{version}-build.json" if target == "windows" else f"patches/nautilus-trader-{version}-{target}-build.json"
+        identity.setdefault("platformWheels", {})[target] = {
+            "filename": published.name, "sha256": record["sha256"], "byteSize": published.stat().st_size,
+            "nativeBinary": native, "buildRecord": record_path,
+            "validationPending": ["acceptance of the " + ("Linux" if target == "linux" else "Windows") + " wheel"]}
+        if target == "windows":
+            identity.update(version=version, baseVersion=record["base"]["version"], sourceCommit=sources()["official"]["releases"][version.split("+")[0]]["commit"],
+                            features=record["features"], nativeBinary=native,
+                            wheel={"filename": published.name, "sha256": record["sha256"], "byteSize": published.stat().st_size},
+                            sourceArchive={"filename": archive.name, "sha256": record["source_sha256"],
+                                           "byteSize": archive.stat().st_size, "sourceFiles": source_files},
+                            validationPending=["acceptance of the published wheel"], acceptanceState="validation_pending")
+            if "native_binary" in identity:
+                identity["native_binary"] = native
         write_json(identity_path, identity)
 
 
