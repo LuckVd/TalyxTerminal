@@ -327,6 +327,53 @@ def test_shares_by_quarter_resume_after_the_workspace_closes_with_one_login(tmp_
     run(scenario())
 
 
+def test_shares_fetch_can_find_a_known_at_start_seed_without_loading_older_quarters(tmp_path, monkeypatch):
+    async def scenario():
+        market = Market(None, tmp_path, egress=ReplayEgress())
+        await market.start(load_catalogs=False)
+        try:
+            market.instruments.ingest([{"type": "listing", "market": "CN", "code": "600000.SH",
+                                        "codeFrom": str(day_ns("2006-01-01")), "assetClass": "equity"}], "baostock")
+            record = await stock(market, "600000.SH")
+            queries = []
+            observations = {(2016, 4): ("2017-03-01", "2016-12-31", "80"),
+                            (2017, 2): ("2017-08-20", "2017-06-30", "90"),
+                            (2017, 4): ("2018-03-20", "2017-12-31", "100"),
+                            (2018, 1): ("2018-04-24", "2018-03-31", "110")}
+
+            async def query(name, code, year, quarter):
+                assert name == "query_profit_data" and code == "sh.600000"
+                part = (year, quarter)
+                queries.append(part)
+                if part not in observations:
+                    return [], []
+                published, period, shares = observations[part]
+                return [], [[code, published, period, *([""] * 6), shares, ""]]
+
+            monkeypatch.setattr(market.registry.entry("baostock").source.client, "query", query)
+            seed_cache = {"start": day_ns("2016-10-01"), "end": day_ns("2017-01-01")}
+            await market.research.ensure(record, "shares", **seed_cache)
+            queries.clear()
+            request = {"symbols": [record["instrumentId"]], "data": [{"kind": "shares"}],
+                       "start": "2018-01-01", "end": "2018-05-01", "includePreviousShares": True}
+            params = await market.public.fetch_request(request)
+            result = await market.jobs.fetch(params, workspace_id=None)
+            assert result["state"] == "completed" and not result["failures"]
+            assert queries == [(2018, 1), (2018, 2), (2017, 4), (2017, 3), (2017, 2)]
+            page = {"kind": "shares", "instruments": [record], "fill": "none"}
+            at_start = await market.research.read({**page, "asOf": str(day_ns("2018-01-01"))})
+            assert at_start["columns"]["shares"] == ["80", "90"]
+            later = await market.research.read({**page, "asOf": str(day_ns("2018-05-01"))})
+            assert later["columns"]["shares"] == ["80", "90", "100", "110"]
+            queries.clear()
+            await market.jobs.fetch(params, workspace_id=None)
+            assert not queries
+        finally:
+            await market.close()
+
+    run(scenario())
+
+
 def test_interrupt_waits_for_a_quarter_being_written_before_it_can_be_requested_again(tmp_path, monkeypatch):
     replay = BaostockReplay(monkeypatch, "cn")
 

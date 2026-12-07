@@ -130,6 +130,7 @@ def test_shares_freeze_uses_announcement_time_instead_of_statistical_date(tmp_pa
         return {"fields": [{"key": "industry", "basis": None}, {"key": "shares", "basis": "shares"}]}
     async def task(ctx, name, request, progress=None):
         assert name == "market.fetch" and request["data"] == [{"kind": "shares"}]
+        assert request["start"] == R.timestamp(previous) and request["includePreviousShares"] is True
         return {"failures": []}
     async def read(ctx, request):
         assert request["asOf"] == R.timestamp(until) and request["fill"] == "none"
@@ -141,7 +142,7 @@ def test_shares_freeze_uses_announcement_time_instead_of_statistical_date(tmp_pa
     monkeypatch.setattr(D, "run_task", task)
     data = D.FactorData(None, tmp_path, None, None)
     rows = [{"ticker": "A"}]
-    facts = asyncio.run(data._facts([{"assetClass":"equity","instrumentId":"i:A"}], rows, rows, tmp_path, 0, until, True, "1d", lambda *args: None))
+    facts = asyncio.run(data._facts([{"assetClass":"equity","instrumentId":"i:A"}], rows, rows, tmp_path, previous, until, True, "1d", lambda *args: None))
     assert facts["shares"]["A"] == [(previous, 90000000.), (announcement, 100000000.)]
     values = shares_table(np.array([stamp("2023-12-31"), stamp("2024-04-29"), announcement]), ["A"], facts["shares"])
     assert np.isnan(values[0, 0]) and values[1:, 0].tolist() == [90000000., 100000000.]

@@ -75,7 +75,8 @@ class Research:
             raise asyncio.CancelledError
 
     async def ensure(self, instrument: dict, kind: str, environment: str = "production", *, refresh: bool = False,
-                     start: int | None = None, end: int | None = None) -> dict | None:
+                     start: int | None = None, end: int | None = None,
+                     include_previous_shares: bool = False) -> dict | None:
         """The stored document, fetched once from the ranked source when there is none. A source that
         answers in parts (Baostock's shares, one quarter a request) is asked only for the parts in
         [start, end) not stored yet, and each part is stored as it arrives, so an interrupted fetch resumes."""
@@ -85,10 +86,22 @@ class Research:
             doc = self.stored(instrument_id, kind)
             source = self.source_for(instrument, kind)
             target = self.market.data.target(instrument, environment, source) if source else None
-            parts_of = getattr(self.market.registry.entry(source).source, "research_parts", None) if source else None
+            adapter = self.market.registry.entry(source).source if source else None
+            parts_of = getattr(adapter, "research_parts", None)
             parts = parts_of(source, target, kind, start, end) if parts_of else None
             if parts is not None:
-                return await self._parts(instrument_id, kind, source, target, parts, doc)
+                doc = await self._parts(instrument_id, kind, source, target, parts, doc)
+                seed_parts = getattr(adapter, "share_seed_parts", None)
+                if kind == "shares" and include_previous_shares and start is not None and seed_parts:
+                    # Scan recent quarters even with an older cached seed: a more recent report may
+                    # have superseded it or may only become public after the start.
+                    for part, floor in seed_parts(source, target, start):
+                        doc = await self._parts(instrument_id, kind, source, target, [part], doc)
+                        if any(row["kind"] == "outstanding" and int(row["shares"]) > 0
+                               and floor <= int(row["date"]) <= start and int(row["knownAt"]) <= start
+                               for row in doc["rows"]):
+                            break
+                return doc
             if doc is not None and not refresh:
                 return doc
             if source is None:
@@ -126,7 +139,8 @@ class Research:
             await self._commit(instrument_id, kind, doc)
         return doc
 
-    async def fetch(self, instrument: dict, kind: dict, start, end, environment) -> int:
+    async def fetch(self, instrument: dict, kind: dict, start, end, environment, *,
+                    include_previous_shares: bool = False) -> int:
         """A fetch job item of a research kind; returns the rows now stored."""
         name = kind["kind"]
         if name in ("actions", "factors"):
@@ -150,7 +164,8 @@ class Research:
         # it is asked again only when the request reaches past that (or names no end, i.e. up to now).
         stored = await in_worker(self.stored, instrument["instrumentId"], name)
         refresh = stored is None or end is None or int(stored["fetchedAt"]) < end
-        doc = await self.ensure(instrument, name, environment, refresh=refresh, start=start, end=end)
+        doc = await self.ensure(instrument, name, environment, refresh=refresh, start=start, end=end,
+                                include_previous_shares=include_previous_shares)
         if name == "members" and self.source_for(instrument, "weights"):
             await self.ensure(instrument, "weights", environment, start=start, end=end)
         return len(doc["rows"]) if doc else 0

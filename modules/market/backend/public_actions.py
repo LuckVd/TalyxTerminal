@@ -375,6 +375,8 @@ class PublicActions(PublicData):
             "kinds": data,
             "environment": request.get("environment", "production"),
         }
+        if request.get("includePreviousShares"):
+            params["includePreviousShares"] = True
         for k in ("start", "end"):
             if request.get(k):
                 text = request[k]

@@ -215,6 +215,8 @@ class ReadSeries(Model):
 
 
 class Fetch(Targets, Window):
+    includePreviousShares: bool = False
+    """Shares only: also look back before start for a share count already published at start."""
     series: Annotated[list[ExactSeries], Field(min_length=1, max_length=10000)] | None = None
     """For modules: exact Market series instead of symbols."""
     data: Annotated[list[m.DataKindRef], Field(min_length=1, max_length=20)] | None = None
