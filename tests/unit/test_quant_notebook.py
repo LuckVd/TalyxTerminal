@@ -375,3 +375,42 @@ def test_imported_notebook_preserves_editable_ids_attachments_and_json(value):
     saved = json.loads(serialize(model))["cells"]
     assert saved[0]["attachments"] == attached and saved[0]["id"] == identity
     assert saved[1]["outputs"][0]["data"]["application/json"] == value
+
+
+def test_a_platform_entry_the_base_pins_and_the_resolution_repeats_is_not_a_conflict():
+    base = """# header
+nautilus-trader @ file:./wheels/nautilus-1.0-cp313-cp313-win_amd64.whl ; sys_platform == 'win32' \\
+    --hash=sha256:aaa
+nautilus-trader @ file:./wheels/nautilus-1.0-cp313-cp313-linux_x86_64.whl ; sys_platform == 'linux' \\
+    --hash=sha256:bbb
+"""
+    resolved = """nautilus-trader @ file:./wheels/nautilus-1.0-cp313-cp313-linux_x86_64.whl ; sys_platform == 'linux' \\
+    --hash=sha256:bbb
+"""
+    assert merge_locks(base, resolved) == base
+
+
+def test_an_entry_pinned_only_for_another_platform_is_added_not_refused():
+    base = """# header
+sometool==1.0 ; sys_platform == 'win32' \\
+    --hash=sha256:aaa
+"""
+    resolved = """sometool==1.0 ; sys_platform == 'linux' \\
+    --hash=sha256:bbb
+"""
+    merged = merge_locks(base, resolved)
+    assert "sometool==1.0 ; sys_platform == 'linux'" in merged and merged.startswith(base.rstrip("\n"))
+
+
+def test_a_direct_wheel_for_a_second_platform_is_added_and_a_real_version_move_is_refused():
+    base = """# header
+pyqlib @ file:./wheels/pyqlib-0.9.8-1talyx-cp312-cp312-win_amd64.whl ; sys_platform == 'win32' \\
+    --hash=sha256:aaa
+"""
+    resolved = """pyqlib @ file:./wheels/pyqlib-0.9.8-cp312-cp312-linux_x86_64.whl ; sys_platform == 'linux' \\
+    --hash=sha256:bbb
+"""
+    assert "pyqlib-0.9.8-cp312-cp312-linux_x86_64.whl" in merge_locks(base, resolved)
+    with pytest.raises(ContractError) as error:
+        merge_locks(base, "pyqlib @ file:./wheels/pyqlib-0.9.9-cp312-cp312-linux_x86_64.whl \\\n    --hash=sha256:ccc\n")
+    assert error.value.details == {"package": "pyqlib"}

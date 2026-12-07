@@ -2,7 +2,7 @@
 # TALYX Linux (dev mode) launcher.
 #
 # Ports this from the Windows-only upstream setup:
-#  1. pynecore comes from PyPI (manylinux wheel), not the bundled win_amd64 wheel.
+#  1. uv sync --locked installs Talyx's bundled PyneCore wheel for Linux x86-64.
 #  2. Pillow is installed unconditionally (agent module imports PIL on every platform).
 #  3. httpx chokes on a bracketed IPv6 entry in no_proxy ("[::1]"); the bare "::1"
 #     entry is already present, so the bracketed one is dropped for these processes.
@@ -19,20 +19,28 @@ export no_proxy="$NO_PROXY"
 LOG_DIR="${TALYX_LOG_DIR:-output/logs}"
 mkdir -p "$LOG_DIR"
 
+# Give each job its own process group, so cleanup also reaches its descendants
+# without touching another launcher or Python process from this checkout.
+set -m
+pids=()
+stop() {
+  local pid
+  for pid in "${pids[@]}"; do
+    kill -TERM -- "-$pid" 2>/dev/null || true
+  done
+}
+trap stop EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 .venv/bin/python -m host ${1:+--data-dir "$1"} >>"$LOG_DIR/backend.log" 2>&1 &
-BACKEND_PID=$!
-echo "backend  pid=$BACKEND_PID log=$LOG_DIR/backend.log"
+pids+=("$!")
+echo "backend  pid=$! log=$LOG_DIR/backend.log"
 
 npm --prefix web run dev >>"$LOG_DIR/frontend.log" 2>&1 &
-FRONTEND_PID=$!
-echo "frontend pid=$FRONTEND_PID log=$LOG_DIR/frontend.log"
+pids+=("$!")
+echo "frontend pid=$! log=$LOG_DIR/frontend.log"
 
-stop() {
-  kill "$BACKEND_PID" "$FRONTEND_PID" 2>/dev/null || true
-  sleep 2
-  # module subprocesses are spawned by the host; sweep any that outlive it
-  pkill -TERM -f "$PWD/.venv/bin/python" 2>/dev/null || true
-}
-trap stop EXIT INT TERM
 echo "TALYX UI: http://127.0.0.1:5173  (Ctrl+C to stop both)"
-wait
+# The launcher exits as soon as either service stops, preserving its status.
+wait -n "${pids[@]}"

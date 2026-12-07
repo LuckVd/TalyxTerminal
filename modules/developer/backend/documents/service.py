@@ -315,6 +315,7 @@ class DocumentService:
                 raise ContractError("permission_denied", t("This source is read-only."))
             current = await self.source_read(source) if writes_source else None
             user_modified = False
+            redo_snapshot = None
             if direction == "undo":
                 disk_exists = bool(current and current.get("exists", True))
                 disk_modified = bool(writes_source and current is not None and current["version"] != changed["sourceVersion"])
@@ -338,7 +339,6 @@ class DocumentService:
                         "baseContent": current["content"] if current is not None else record["baseContent"],
                         "sourceVersion": current["version"] if current is not None else record["baseVersion"],
                     }
-                    self.changes.update_redo(call_id, redo_snapshot)
             if writes_source:
                 content = snapshot["baseContent"]
                 if source["kind"] == "file":
@@ -367,6 +367,10 @@ class DocumentService:
                     version = result["version"]
                 record.update(baseContent=content, baseVersion=version, externalState="deleted" if version is None else "present")
             record.update(content=snapshot["content"], conflict=False, version=record["version"] + 1)
+            # Only a source change that succeeded leaves a redo that points at it; a failed removal keeps
+            # the previous redo so undo/redo stay consistent with the files on disk.
+            if redo_snapshot is not None:
+                self.changes.update_redo(call_id, redo_snapshot)
             self.commit(record, "changed", "source")
 
     async def discard(self, document_id: str) -> dict:

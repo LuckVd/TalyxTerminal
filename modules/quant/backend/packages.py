@@ -11,9 +11,11 @@ import contextlib
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -32,8 +34,10 @@ BASE_LOCKS = {"research": RUNTIME / "research.lock", "strategy": RUNTIME / "stra
 # What uv resolves for, and the interpreter version an environment is named by (runs use the same names, so a lock without user packages is the same environment).
 RESOLVE_FOR = {"research": "3.12", "strategy": "3.13"}
 PYTHON = {"research": "3.12", "strategy": "3.13.13", "deep": "3.12"}
-DEEP_VARIANTS = {"cpu": {"lock": "deep-cpu.lock", "torch": "2.15.0+cpu", "size": "about 1.5 GB", "label": mark("PyTorch 2.15 (CPU)")},
-                 "cuda": {"lock": "deep-cuda.lock", "torch": "2.15.0+cu132", "size": "about 3.4 GB", "label": mark("PyTorch 2.15 (CUDA 13.2)")}}
+# A lock is resolved for one platform (its wheels differ per OS), so each variant names the one this
+# machine can install: Windows keeps the historical file name, Linux adds its own.
+DEEP_VARIANTS = {"cpu": {"locks": {"windows": "deep-cpu.lock", "linux": "deep-cpu-linux-x86_64.lock"}, "torch": "2.15.0+cpu", "size": "about 1.5 GB", "label": mark("PyTorch 2.15 (CPU)")},
+                 "cuda": {"locks": {"windows": "deep-cuda.lock", "linux": "deep-cuda-linux-x86_64.lock"}, "torch": "2.15.0+cu132", "size": "about 3.4 GB", "label": mark("PyTorch 2.15 (CUDA 13.2)")}}
 CUDA_NEEDED = (13, 2)
 MIN_COMPUTE = 7.5
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -127,30 +131,69 @@ HEADER = "# Packages for TALYX Quant: one requirement per line, as pip reads the
 SETTINGS = ".vscode/settings.json"
 
 
+def deep_platform() -> str | None:
+    """The platform a deep-learning lock exists for, or None when this machine has none."""
+    if sys.platform == "win32":
+        return "windows"
+    if sys.platform.startswith("linux") and platform.machine() in {"x86_64", "AMD64"}:
+        return "linux"
+    return None
+
+
 def normalized(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def lock_blocks(text):
-    """A lock's entries by package name, each with its hash lines and comments; the header comment is left out."""
+def lock_entries(text):
+    """A lock's entries by package name, each with its hash lines and comments; every platform entry is kept."""
     entries, name = {}, None
     for line in text.splitlines():
         if line and not line[0].isspace() and not line.startswith("#"):
             name = normalized(re.split(r"[ =@;]", line, maxsplit=1)[0])
-            entries[name] = [line]
-        elif name is not None and (line.startswith((" ", "\t"))):
-            entries[name].append(line)
+            entries.setdefault(name, []).append([line])
+        elif name is not None and line.startswith((" ", "\t")):
+            entries[name][-1].append(line)
     return entries
 
 
+def lock_blocks(text):
+    """A lock's last entry per package name (the whole set of platform entries is in ``lock_entries``)."""
+    return {name: blocks[-1] for name, blocks in lock_entries(text).items()}
+
+
+def _entry_key(block):
+    """An entry's first line, marker included: an entry that only applies to another platform is a different entry."""
+    return block[0].split(" \\")[0]
+
+
+def _entry_version(block):
+    """The package version an entry names, whether it is pinned or a direct wheel URL."""
+    key = _entry_key(block).split(" ;")[0]
+    if "@" in key:
+        segments = Path(key.split("@", 1)[1].strip()).name.split("-")
+        return next((segment for segment in segments[1:] if segment[:1].isdigit()), key)
+    return key.split("==", 1)[-1]
+
+
 def merge_locks(base, resolved):
-    """The base lock followed by the packages it lacks; one it already pins must stay at the same version."""
-    fixed, found = lock_blocks(base), lock_blocks(resolved)
-    for name, block in found.items():
-        if name in fixed and block[0].split(" \\")[0] != fixed[name][0].split(" \\")[0]:
-            raise ContractError("conflict", t("The resolution would move {name}, which the environment fixes.", name=name), {"package": name})
-    added = [line for name, block in found.items() if name not in fixed for line in block]
-    return base.rstrip("\n") + "\n" + "\n".join(added) + "\n" if added else base
+    """The base lock followed by the packages it lacks. An entry it already has stays as it is: a resolution
+    that would move a version is refused, while an entry the base pins for another platform may be added."""
+    fixed, found = lock_entries(base), lock_entries(resolved)
+    additions = []
+    for name, blocks in found.items():
+        known = fixed.get(name, [])
+        keys = {_entry_key(block) for block in known}
+        versions = {_entry_version(block) for block in known}
+        for block in blocks:
+            if _entry_key(block) in keys:
+                continue
+            if known and _entry_version(block) not in versions:
+                raise ContractError("conflict", t("The resolution would move {name}, which the environment fixes.", name=name), {"package": name})
+            if block not in additions and block not in known:
+                additions.append(block)
+    if not additions:
+        return base
+    return base.rstrip("\n") + "\n" + "\n".join(line for block in additions for line in block) + "\n"
 
 
 def requested_names(text):
@@ -292,7 +335,13 @@ class UserPackages:
     def deep_lock(self, variant):
         if variant not in DEEP_VARIANTS:
             raise ContractError("invalid_input", t("This machine cannot use the {variant} build.", variant=variant))
-        text = (RUNTIME / DEEP_VARIANTS[variant]["lock"]).read_text(encoding="utf-8")
+        target = deep_platform()
+        lock_name = DEEP_VARIANTS[variant]["locks"].get(target or "")
+        path = RUNTIME / lock_name if lock_name else None
+        if path is None or not path.is_file():
+            raise ContractError("unavailable", t("Deep learning is not available for this machine: its {platform} lock is not bundled.",
+                                                 platform=target or sys.platform))
+        text = path.read_text(encoding="utf-8")
         return {"lock": text, "digest": hashlib.sha256(text.encode()).hexdigest(),
                 "origin": {"kind": "bundled-research", "pythonVersion": PYTHON["deep"], "engine": "deep"}}
 
@@ -300,6 +349,9 @@ class UserPackages:
         installed = self.state.get("deep")
         devices = self.devices() if devices is None else devices
         offer = deep_offer(devices)
+        if deep_platform() is None or not (RUNTIME / DEEP_VARIANTS[offer["variant"]]["locks"].get(deep_platform() or "")).is_file():
+            # The page can say why the button is not useful before anyone presses it.
+            offer = {**offer, "reason": t("Deep learning is not available for this machine: its {platform} lock is not bundled.", platform=deep_platform() or sys.platform)}
         listing = [{"id": "cpu", "kind": "cpu", "label": t("CPU · {cores} cores", cores=devices['cpu']['cores'])}]
         if installed and installed["variant"] == "cuda":
             usable = [card for card in devices.get("nvidia") or [] if _card_usable(card)]
@@ -331,7 +383,7 @@ class UserPackages:
             lock_path = installed["lockPath"]
         else:
             effective = self.deep_lock(installed["variant"])
-            lock_path = str(RUNTIME / DEEP_VARIANTS[installed["variant"]]["lock"])
+            lock_path = str(RUNTIME / (DEEP_VARIANTS[installed["variant"]]["locks"].get(deep_platform() or "") or ""))
         return {**await prepare_lock(self.ctx, bundled_wheels(effective["lock"], RUNTIME), effective["origin"], publish),
                 "lockDigest": effective["digest"], "lockPath": lock_path}
 
@@ -343,6 +395,8 @@ class UserPackages:
         variant = variant or offer["variant"]
         if variant not in DEEP_VARIANTS or (variant != offer["variant"] and variant not in offer.get("choices", ["cpu"])):
             raise ContractError("invalid_input", t("This machine cannot use the {variant} build.", variant=variant))
+        # Refuse a platform without its lock before a job starts, instead of failing it later.
+        self.deep_lock(variant)
         self.deep_job = {"state": "running", "variant": variant, "fraction": None, "message": None, "startedAt": int(time.time() * 1000)}
 
         async def run():
@@ -419,7 +473,9 @@ class UserPackages:
         output = directory / "resolved.lock"
         output.unlink(missing_ok=True)
         python_ver = RESOLVE_FOR.get(environment, PYTHON["deep"])
-        code, message = await self.uv(["pip", "compile", "requested.in", "-c", "constraints.txt", "--python-version", python_ver, "--python-platform", "windows",
+        # Packages are installed on this machine, so they resolve for this machine's platform.
+        target = "windows" if sys.platform == "win32" else "linux"
+        code, message = await self.uv(["pip", "compile", "requested.in", "-c", "constraints.txt", "--python-version", python_ver, "--python-platform", target,
                                        "--generate-hashes", "--no-header", "-o", "resolved.lock"], directory)
         if code != 0:
             cause = next((line.strip() for line in message.splitlines() if line.strip().startswith("cause:")), message.strip()[-1500:]).removeprefix("cause:").strip()

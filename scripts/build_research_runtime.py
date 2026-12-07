@@ -14,6 +14,7 @@ import io
 import json
 import shutil
 import subprocess
+import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -162,6 +163,76 @@ def patched_wheel(upstream, modifications):
     return {"path": "wheels/" + filename, "sha256": hashlib.sha256(target.read_bytes()).hexdigest(), "upstreamSha256": hashlib.sha256(upstream.read_bytes()).hexdigest()}
 
 
+def wheel_platform(filename):
+    """The platform marker a wheel's tag means for the runtime locks."""
+    if "win_amd64" in filename:
+        return "win32"
+    if "linux" in filename:
+        return "linux"
+    raise ValueError(f"Unknown wheel platform: {filename}")
+
+
+def lock_entries(text):
+    """A lock's entries, each with its hash lines, keyed by its first line (its platform marker included)."""
+    entries, key = {}, None
+    for line in text.splitlines():
+        if line and not line[0].isspace() and not line.startswith("#"):
+            key = line.rstrip().removesuffix("\\").rstrip()
+            entries[key] = [key]
+        elif key is not None and line.startswith((" ", "\t")):
+            entries[key].append(line.rstrip())
+    return entries
+
+
+def _continued(lines):
+    """Requirements-file continuation: every line but the last ends with a backslash."""
+    return [line.removesuffix("\\").rstrip() + (" \\" if at < len(lines) - 1 else "") for at, line in enumerate(lines)]
+
+
+def split_platform_locks(locked):
+    """One lock from per-platform compiles, keyed by platform: entries both platforms share are universal, and
+    an entry only one platform resolved is marked for it (a compile for one platform drops that marker)."""
+    # uv names the platform "windows"; a requirements marker names it "win32".
+    markers = {"windows": "win32", "linux": "linux"}
+    entries, seen = {}, {}
+    for platform, path in locked.items():
+        for key, block in lock_entries(path.read_text(encoding="utf-8")).items():
+            entries.setdefault(key, []).extend(line for line in block if line not in entries.get(key, []))
+            seen.setdefault(key, set()).add(platform)
+    out = []
+    for key, block in entries.items():
+        if " ; " not in key and len(seen[key]) == 1:
+            key = f"{key} ; sys_platform == '{markers.get(next(iter(seen[key])), next(iter(seen[key])))}'"
+        hashes = [line for line in block if line.strip().startswith("--hash=")]
+        comments = [line for line in block if line.strip().startswith("#")]
+        out.extend(_continued([key, *hashes, *comments]))
+    return "\n".join(out) + "\n"
+
+
+def qlib_pins(requirements, pins_text, recorded, platform, wheel):
+    """The pins with this platform's Qlib wheel replaced; the other platform's line is carried over.
+
+    A rebuild on one host must not drop the other platform's wheel: it is taken from the current pins,
+    or from the identity when the pins predate the second platform.
+    """
+    other = "linux" if platform == "win32" else "win32"
+    kept = [line for line in requirements.splitlines() if line.strip() and not line.startswith("pyqlib @")]
+    carried = [line for line in pins_text.splitlines()
+               if line.startswith("pyqlib @") and f"sys_platform == '{other}'" in line]
+    if not carried:
+        known = recorded.get("platformWheels", {}).get(other) or (
+            recorded["qlib"] if recorded.get("qlib") and platform_of(recorded["qlib"]["path"]) == other else None)
+        if known:
+            carried = [f"pyqlib @ {bundled_uri(RUNTIME / known['path'])} ; sys_platform == '{other}'"]
+    kept.extend(carried)
+    kept.append(f"pyqlib @ {bundled_uri(wheel)} ; sys_platform == '{platform}'")
+    return "\n".join(kept) + "\n"
+
+
+def platform_of(path):
+    return wheel_platform(Path(path).name)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--handoff", type=Path, help="Optional explicit import directory for new upstream materials")
@@ -199,16 +270,26 @@ def main():
     # The other engines' entries (skfolio, QuantLib, ORE) are kept as recorded.
     recorded = json.loads((RUNTIME / "identity.json").read_text())
     identity = {**recorded, "python": "3.12", "qlibCommit": "54355232463878d2eebb91fe0ee5fa7fa1f5976c", "qlib": qlib, "alphalens": alphalens, "source": json.loads((handoff / "qlib-build.json").read_text()) if (handoff / "qlib-build.json").is_file() else recorded["source"]}
-    (RUNTIME / "identity.json").write_text(json.dumps(identity, indent=2), encoding="utf-8")
     requirements = (handoff / "research-dependencies.txt").read_text(encoding="utf-8") if (handoff / "research-dependencies.txt").is_file() else (RUNTIME / "research.pins.txt").read_text(encoding="utf-8")
-    requirements = "\n".join(line for line in requirements.splitlines() if not line.startswith("pyqlib @"))
     requirements = "\n".join("alphalens-reloaded @ " + bundled_uri(RUNTIME / alphalens["path"]) if line.startswith("alphalens-reloaded @") else line for line in requirements.splitlines())
-    requirements += "\npyqlib @ " + bundled_uri(RUNTIME / qlib["path"]) + "\n"
+    # A lock serves both platforms: the wheel this build produced replaces only its own platform's line.
+    platform = wheel_platform(qlib["path"])
     pins = RUNTIME / "research.pins.txt"
-    pins.write_text(requirements, encoding="utf-8")
+    pins.write_text(qlib_pins(requirements, pins.read_text(encoding="utf-8") if pins.is_file() else "", recorded, platform, RUNTIME / qlib["path"]), encoding="utf-8")
     # Run from the repository root: file:./ references and the lock header stay relative.
-    subprocess.run([shutil.which("uv"), "pip", "compile", pins.relative_to(ROOT).as_posix(), "--python-version", "3.12", "--python-platform", "windows", "--generate-hashes", "--no-deps", "--output-file", (RUNTIME / "research.lock").relative_to(ROOT).as_posix()], cwd=ROOT, check=True)
-    print(json.dumps(identity))
+    uv = shutil.which("uv")
+    with tempfile.TemporaryDirectory() as scratch:
+        locked = {}
+        for target in ("windows", "linux"):
+            output = Path(scratch) / f"{target}.lock"
+            subprocess.run([uv, "pip", "compile", pins.relative_to(ROOT).as_posix(), "--python-version", "3.12",
+                            "--python-platform", target, "--generate-hashes", "--no-deps",
+                            "--output-file", str(output)], cwd=ROOT, check=True)
+            locked[target] = output
+        (RUNTIME / "research.lock").write_text(split_platform_locks(locked), encoding="utf-8")
+    identity.setdefault("platformWheels", {})[platform] = qlib
+    (RUNTIME / "identity.json").write_text(json.dumps(identity, indent=2), encoding="utf-8")
+    print(json.dumps({**identity, "platformWritten": platform}))
 
 
 if __name__ == "__main__":

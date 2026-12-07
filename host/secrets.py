@@ -1,6 +1,6 @@
-"""Modules' secrets (API keys) in Windows Credential Manager, one namespace per data root and module.
+"""Module secrets in Windows Credential Manager or a private file on Linux.
 
-Values never reach logs, errors or files. The same key name under another data root is another secret.
+Values never reach logs or errors. The same key name under another data root is another secret.
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ import ctypes
 import hashlib
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 import orjson
@@ -85,38 +86,59 @@ class CredentialSecrets:
 
 
 class FileSecrets:
-    """LINUX PORT: without Credential Manager the fallback above forgets every key on restart, so keep
-    them in one 0600 file under the data root instead. Same trust boundary as the data dir itself."""
+    """Linux fallback: one 0600 file under the same trust boundary as the data root."""
 
     def __init__(self, path: Path):
         self.path = path
-        self._values: dict[str, str] | None = None
 
     def _load(self) -> dict[str, str]:
-        if self._values is None:
-            try:
-                self._values = orjson.loads(self.path.read_bytes())
-            except FileNotFoundError:
-                self._values = {}
-        return self._values
+        try:
+            return orjson.loads(self.path.read_bytes())
+        except FileNotFoundError:
+            return {}
 
     def read(self, target: str) -> str | None:
+        # Atomic replacement gives readers a complete snapshot without taking the writer lock.
         return self._load().get(target)
 
     def write(self, target: str, value: str | None) -> None:
-        values = self._load()
-        if value is None:
-            values.pop(target, None)
-        else:
-            values[target] = value
+        import fcntl
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".json.tmp")
-        with open(temporary, "wb") as handle:
-            handle.write(orjson.dumps(values))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, self.path)
+        # Keep the lock inode stable across replacements and only hold it for this update.
+        lock_path = self.path.with_name(self.path.name + ".lock")
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            values = self._load()
+            if value is None:
+                values.pop(target, None)
+            else:
+                values[target] = value
+            self._save(values)
+        finally:
+            os.close(lock_fd)
+
+    def _save(self, values: dict[str, str]) -> None:
+        handle = tempfile.NamedTemporaryFile(
+            dir=self.path.parent, prefix=f".{self.path.name}.", suffix=".tmp", delete=False
+        )
+        temporary = Path(handle.name)
+        try:
+            with handle:
+                handle.write(orjson.dumps(values))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.path)
+            # Make the rename itself durable: without this a crash can undo a saved key.
+            directory = os.open(self.path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
 
 
 class Secrets:
