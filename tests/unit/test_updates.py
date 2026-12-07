@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 
 import httpx
 import pytest
@@ -170,6 +171,7 @@ def test_an_installer_that_failed_is_reported_once_and_its_download_cleared(tmp_
     assert updates(tmp_path, server()).state["problem"] is None
 
 
+@pytest.mark.skipif(os.name != "nt", reason="The silent reinstall hand-off is a Windows pythonw relaunch")
 def test_the_install_helper_waits_for_the_desktop_installs_silently_and_reopens_as_opened(tmp_path, monkeypatch):
     monkeypatch.setenv("TALYX_RELEASE_LAUNCHER", r"C:\Users\o'brien\TALYX\launch.py")
     command, folder = install.relaunch()
