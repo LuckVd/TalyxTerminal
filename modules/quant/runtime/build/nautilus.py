@@ -741,8 +741,11 @@ def adopt_locks(version, names):
     marker = {"windows": "win32", "linux": "linux"}[target]
     published = RUNTIME / "wheels" / record["wheel"]
     archive = RUNTIME / "upstream" / Path(record["source"]).name
-    with tarfile.open(archive, "r:gz") as package:
-        source_files = sum(member.isfile() for member in package.getmembers())
+    # The source archive is a release-machine artifact; lock adoption on a build host works without it.
+    source_files = None
+    if archive.is_file():
+        with tarfile.open(archive, "r:gz") as package:
+            source_files = sum(member.isfile() for member in package.getmembers())
     with zipfile.ZipFile(published) as archive:
         native = {next(name for name in archive.namelist() if PurePosixPath(name).name.startswith("_libnautilus.")): record["native_sha256"]}
     for name in names:
