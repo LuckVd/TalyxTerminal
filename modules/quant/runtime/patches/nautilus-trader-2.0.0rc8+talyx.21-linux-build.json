@@ -34,14 +34,16 @@
   "tools": {
     "tool_lock_sha256": "7acb664fe0190768e872db3eda6fb5aae8d74a9884a8c299aac0f747bb64ca93",
     "rustc": "1.99.1 (build/tools.json)",
-    "compiler": "cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 (system toolchain)",
+    "compiler": "cc (GCC) 8.5.0 20210514 (Red Hat 8.5.0-31) (system toolchain)",
     "maturin": "1.15.0 (build/tools.json)",
-    "jobs": 20,
+    "jobs": 14,
     "profile": {
       "name": "release",
       "lto": false,
       "codegen_units": 16
-    }
+    },
+    "glibc": "glibc 2.28",
+    "image": "quay.io/pypa/manylinux_2_28_x86_64:latest"
   },
   "features": [
     "extension-module",
@@ -67,17 +69,19 @@
     "--features",
     "extension-module,arrow,betfair,high-precision,mimalloc,redis,postgres,defi,hypersync,tracing-bridge",
     "--compatibility",
-    "linux"
+    "manylinux_2_28"
   ],
   "typing": {
     "generated_typing_files": 38,
     "native_binaries_sha256": {
-      "nautilus_trader/_libnautilus.cpython-313-x86_64-linux-gnu.so": "35e0fcfd7986a9364db8a2ac1902e531a8b8a4458f76ebb801c53fbbc2834b01"
+      "nautilus_trader/_libnautilus.cpython-313-x86_64-linux-gnu.so": "029812b863905291e51eda69fb3756c99703203e07a863ff93d0228773f1b992"
     },
     "packaging": "Maturin compiled wheel plus same-DLL Rust inventory typing; wheel RECORD regenerated"
   },
-  "native_sha256": "35e0fcfd7986a9364db8a2ac1902e531a8b8a4458f76ebb801c53fbbc2834b01",
-  "wheel": "nautilus_trader-2.0.0rc8+talyx.21-cp313-cp313-linux_x86_64.whl",
-  "sha256": "d3a1fc7604ccf18a84dd3fed2cecda3b61302f792cfbbdc7f7bab52a9c5af391",
-  "note": "The Linux wheel compiles the same base + patches as the published Windows wheel (tree digest verified equal, 4201 files); no new version is registered in build/sources.json."
+  "native_sha256": "029812b863905291e51eda69fb3756c99703203e07a863ff93d0228773f1b992",
+  "wheel": "nautilus_trader-2.0.0rc8+talyx.21-cp313-cp313-manylinux_2_28_x86_64.whl",
+  "sha256": "160588d8c40fdc47725ce94d01bd2671c374ed643bc970b01bc46cdc5a9f0ea7",
+  "note": "The Linux wheel compiles the same base + patches as the published Windows wheel (tree digest verified equal, 4201 files) inside the pinned manylinux_2_28 image, so the tag promises the glibc baseline it keeps; no new version is registered in build/sources.json.",
+  "source": "upstream/nautilus-trader-2.0.0rc8+talyx.21-source.tar.gz",
+  "source_sha256": "90a2a175a558eeff6c83949d4719eaad72925c8ba960d4dfab924878c9203edf"
 }

@@ -52,11 +52,11 @@
   "baseVersion": "2.0.0rc8+talyx.20",
   "platformWheels": {
     "linux": {
-      "filename": "nautilus_trader-2.0.0rc8+talyx.21-cp313-cp313-linux_x86_64.whl",
-      "sha256": "d3a1fc7604ccf18a84dd3fed2cecda3b61302f792cfbbdc7f7bab52a9c5af391",
-      "byteSize": 85816364,
+      "filename": "nautilus_trader-2.0.0rc8+talyx.21-cp313-cp313-manylinux_2_28_x86_64.whl",
+      "sha256": "160588d8c40fdc47725ce94d01bd2671c374ed643bc970b01bc46cdc5a9f0ea7",
+      "byteSize": 85780325,
       "nativeBinary": {
-        "nautilus_trader/_libnautilus.cpython-313-x86_64-linux-gnu.so": "35e0fcfd7986a9364db8a2ac1902e531a8b8a4458f76ebb801c53fbbc2834b01"
+        "nautilus_trader/_libnautilus.cpython-313-x86_64-linux-gnu.so": "029812b863905291e51eda69fb3756c99703203e07a863ff93d0228773f1b992"
       },
       "buildRecord": "patches/nautilus-trader-2.0.0rc8+talyx.21-linux-build.json",
       "validationPending": [

@@ -6,8 +6,8 @@ narwhals==2.27.1 \
     # via plotly
 nautilus-trader @ file:./modules/quant/runtime/wheels/nautilus_trader-2.0.0rc8%2Btalyx.21-cp313-cp313-win_amd64.whl ; sys_platform == 'win32' \
     --hash=sha256:cc1ccc9239f8362310ec47c16d5732cbceee70f5cf98d590b8fe819576bbe1c3
-nautilus-trader @ file:./modules/quant/runtime/wheels/nautilus_trader-2.0.0rc8%2Btalyx.21-cp313-cp313-linux_x86_64.whl ; sys_platform == 'linux' \
-    --hash=sha256:d3a1fc7604ccf18a84dd3fed2cecda3b61302f792cfbbdc7f7bab52a9c5af391
+nautilus-trader @ file:./modules/quant/runtime/wheels/nautilus_trader-2.0.0rc8%2Btalyx.21-cp313-cp313-manylinux_2_28_x86_64.whl ; sys_platform == 'linux' \
+    --hash=sha256:160588d8c40fdc47725ce94d01bd2671c374ed643bc970b01bc46cdc5a9f0ea7
     # via -r modules/quant/runtime/strategy.in
 numpy==2.4.6 \
     --hash=sha256:001fbb8e08d942dd57599e781f2472269ee7f2755fae407b4f67b2f0b17da3f1 \
