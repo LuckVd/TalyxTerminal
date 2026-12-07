@@ -120,6 +120,9 @@ def decimal_scale(column):
     parsed = pc.extract_regex(text, r"^-?\d+(?:\.(?P<fraction>\d+))?(?:[eE](?P<exponent>[+-]?\d+))?$")
     fraction = pc.fill_null(pc.struct_field(parsed, "fraction"), "")
     exponent = pc.fill_null(pc.struct_field(parsed, "exponent"), "")
+    # Arrow's shortest float text writes big magnitudes as "1.5e+10", and int32 parsing refuses the sign.
+    exponent = pc.if_else(pc.equal(pc.utf8_slice_codeunits(exponent, 0, 1), "+"),
+                          pc.utf8_slice_codeunits(exponent, 1), exponent)
     exponent = pc.if_else(pc.equal(exponent, ""), "0", exponent)
     places = pc.subtract(pc.utf8_length(fraction), pc.cast(exponent, pa.int32()))
     return max(0, pc.max(places).as_py() or 0)
