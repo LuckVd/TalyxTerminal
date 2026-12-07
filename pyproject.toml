@@ -19,7 +19,7 @@ dependencies = [
     "jsonschema>=4.23",
     "pyarrow>=17",
     "semantic-version>=2.10,<3",
-    "pynesys-pynecore==6.10.7",  # LINUX PORT: same version from PyPI (manylinux wheel) instead of the win-only fork wheel
+    "pynesys-pynecore==6.10.7",  # Chart needs Talyx's patched wheel on both platforms.
     "yfinance>=0.2.65,<1",
     "akshare>=1.17,<2",
     "baostock>=0.8.9,<1",
@@ -69,8 +69,11 @@ dev = [
 ]
 
 [tool.uv]
-# LINUX PORT: original was win32-only; widened so uv can resolve a Linux environment
-environments = ["sys_platform == 'win32' and python_version == '3.13'", "sys_platform == 'linux' and python_version == '3.13'"]
+# The bundled native chart-engine wheels target CPython 3.13 on x86-64.
+environments = [
+    "sys_platform == 'win32' and platform_machine == 'AMD64' and python_version == '3.13'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.13'",
+]
 # The generator uses the existing Ruff formatter. Its unused Black/isort
 # defaults would pull pathspec (MPL-2.0), outside the approved license set.
 # databento's pip-system-certs makes every Python process verify each new TLS connection with Windows' certificate
@@ -79,7 +82,10 @@ environments = ["sys_platform == 'win32' and python_version == '3.13'", "sys_pla
 exclude-dependencies = ["black", "isort", "pip-system-certs"]
 
 [tool.uv.sources]
-# LINUX PORT: path source removed with the win-only Pine wheel
+pynesys-pynecore = [
+    { path = "modules/chart/backend/engine_materials/pynesys_pynecore-6.10.7-8talyx-cp313-cp313-win_amd64.whl", marker = "sys_platform == 'win32'" },
+    { path = "modules/chart/backend/engine_materials/pynesys_pynecore-6.10.7-8talyx-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", marker = "sys_platform == 'linux'" },
+]
 
 [build-system]
 requires = ["hatchling"]

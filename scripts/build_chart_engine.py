@@ -1,8 +1,9 @@
-"""Reproduce the approved PyneCore 6.10.7 wheel; never edit an installation."""
+"""Reproduce the approved PyneCore 6.10.7 wheels; never edit an installation."""
 # ruff: noqa: E501 -- native source lines are preserved verbatim for wheel identity
 
 from __future__ import annotations
 
+import argparse
 import base64
 import csv
 import hashlib
@@ -21,6 +22,9 @@ PATCHED_SECURITY = "e70060ba84dc55d1562cccae7dc8eabd8b86d77616617a396d40cce504c6
 PATCH_ID = "talyx-security-accepted-observations-v2+runner-context-v1+own-symbol-feed-v1+last-history-bar-v1+captured-lookahead-v1"
 BUILD = "8talyx"
 WHEEL_NAME = f"pynesys_pynecore-6.10.7-{BUILD}-cp313-cp313-win_amd64.whl"
+LINUX_UPSTREAM_URL = "https://files.pythonhosted.org/packages/12/7b/473641e0b1621211e73aa8b8aa2c17f5fbae9639ddacdd9c74631e74c6ca/pynesys_pynecore-6.10.7-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl"
+LINUX_UPSTREAM_SHA256 = "f46df20db9cf226fb0a4280e1ac40887dc5eb06974800091b377d9f1984c7059"
+LINUX_WHEEL_NAME = LINUX_UPSTREAM_URL.rsplit("/", 1)[-1].replace("-6.10.7-", f"-6.10.7-{BUILD}-")
 
 
 def patched_security(raw: bytes) -> bytes:
@@ -67,12 +71,26 @@ def patched_security(raw: bytes) -> bytes:
     return raw
 
 
-def build(destination=DESTINATION):
-    upstream = urlopen(UPSTREAM_URL, timeout=60).read()
-    if hashlib.sha256(upstream).hexdigest() != UPSTREAM_SHA256:
+def build(destination=DESTINATION, *, platform="windows"):
+    if platform == "windows":
+        url, sha256, wheel_name, manifest = UPSTREAM_URL, UPSTREAM_SHA256, WHEEL_NAME, "identity.json"
+    elif platform == "linux":
+        url, sha256, wheel_name, manifest = (
+            LINUX_UPSTREAM_URL, LINUX_UPSTREAM_SHA256, LINUX_WHEEL_NAME, "identity-linux.json",
+        )
+    else:
+        raise ValueError(f"Unsupported chart engine platform: {platform}")
+    with urlopen(url, timeout=60) as response:
+        upstream = response.read()
+    if hashlib.sha256(upstream).hexdigest() != sha256:
         raise ValueError("The locked upstream wheel identity differs")
     with ZipFile(io.BytesIO(upstream)) as archive:
         files = {name: archive.read(name) for name in archive.namelist()}
+    if platform == "linux":
+        # The patch fingerprints were recorded with Windows line endings.
+        for name in ("security", "live_runner", "security_process", "script_runner"):
+            path = f"pynecore/core/{name}.py"
+            files[path] = files[path].replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
     files["pynecore/core/security.py"] = patched_security(files["pynecore/core/security.py"])
     from scripts.chart_engine.captured_patch import (
         patched_captured_lookahead,
@@ -116,7 +134,7 @@ def build(destination=DESTINATION):
     writer.writerow([record, "", ""])
     files[record] = listing.getvalue().encode()
     destination.mkdir(parents=True, exist_ok=True)
-    path = destination / WHEEL_NAME
+    path = destination / wheel_name
     with ZipFile(path, "w", compression=ZIP_DEFLATED, compresslevel=9) as archive:
         for name, raw in sorted(files.items()):
             entry = ZipInfo(name, (2026, 11, 14, 0, 0, 0))
@@ -129,19 +147,23 @@ def build(destination=DESTINATION):
         "patchId": PATCH_ID,
         "wheel": WHEEL_NAME,
         "wheelSha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-        "upstreamUrl": UPSTREAM_URL,
-        "upstreamSha256": UPSTREAM_SHA256,
+        "upstreamUrl": url,
+        "upstreamSha256": sha256,
         "files": {
             name: hashlib.sha256(raw).hexdigest()
             for name, raw in sorted(files.items())
             if name.startswith("pynecore/") or name.endswith(("/METADATA", "/WHEEL"))
         },
     }
-    (destination / "identity.json").write_text(
+    (destination / manifest).write_text(
         json.dumps(identity, indent=2) + "\n", encoding="utf-8"
     )
     return identity
 
 
 if __name__ == "__main__":
-    print(json.dumps(build(), indent=2))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--platform", choices=("windows", "linux"), default="windows")
+    parser.add_argument("--destination", type=Path, default=DESTINATION)
+    args = parser.parse_args()
+    print(json.dumps(build(args.destination, platform=args.platform), indent=2))
