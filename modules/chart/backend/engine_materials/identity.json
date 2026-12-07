@@ -1,9 +1,9 @@
 {
   "distribution": "pynesys-pynecore",
   "version": "6.10.7",
-  "patchId": "talyx-security-accepted-observations-v2+runner-context-v1+own-symbol-feed-v1+last-history-bar-v1+captured-lookahead-v1",
-  "wheel": "pynesys_pynecore-6.10.7-8talyx-cp313-cp313-win_amd64.whl",
-  "wheelSha256": "09bb9f6e748d678550ef68e613ca07e69871a2aebd2d5063728fcfdb3a135286",
+  "patchId": "talyx-security-accepted-observations-v2+runner-context-v1+own-symbol-feed-v1+last-history-bar-v1+captured-lookahead-v1+import-hook-scoped-v1",
+  "wheel": "pynesys_pynecore-6.10.7-9talyx-cp313-cp313-win_amd64.whl",
+  "wheelSha256": "82914bd7c20f397c8b32a28ee36a17db6f6a879cb2ac2cb77809da877b1d6ae6",
   "upstreamUrl": "https://files.pythonhosted.org/packages/50/65/fb92c28e04b9481f87b054e9885975f55126ee7bbd45f7da63b0770164dd/pynesys_pynecore-6.10.7-cp313-cp313-win_amd64.whl",
   "upstreamSha256": "094efc66773f1c07c9b3c93950279dccfebf7c28931f4102419970417aed81c4",
   "files": {
@@ -64,7 +64,7 @@
     "pynecore/core/drawing_snapshot.py": "711e64b1d78a6612ae873732ad1a669662bb0a6cebdecdf316e4fe702ad7c4ad",
     "pynecore/core/fdlibm.py": "a694ba60c14881e0477ca11bf34a74f4f96c07d7ee8e1d56a88117468ec667a8",
     "pynecore/core/htf_aggregator.py": "78e1105ecaa182ca473673ac652e84cf16d1a297fd4c2e4a83f1a248bee5ec47",
-    "pynecore/core/import_hook.py": "9e0047ac7b7e5287d2553da60c452892508d49720e2508e8a294274c6c90d034",
+    "pynecore/core/import_hook.py": "a311a41cb3d33a49001ffca3952a08d0ccd42601c8480877e48ad1baa2fba40f",
     "pynecore/core/inline_support.py": "b04817f8e415245691f7db5c11c3fb48585fd6170acf2494dff59c22cbd91eff",
     "pynecore/core/instance_state.py": "70097039fb93648b33f7465f36a0bac2854615a157d9b7171e297d65ac059853",
     "pynecore/core/live_ltf_collector.py": "d03382ab0e01bd113119ff76d8806df5d71fc33caaf0a438c9b6351e4a4c6b1f",
@@ -304,6 +304,6 @@
     "pynecore/utils/sequence_view.py": "4330358f35a39b1b5c9119144970e6eacedcb5d911d3853951370729036b02f4",
     "pynecore/utils/stdlib_checker.py": "6dc217e6dfec4872c16f425ab6c8d30f2689dc584cd4e445ec0617354b97795c",
     "pynesys_pynecore-6.10.7.dist-info/METADATA": "9a9354b6e403d72eb381e205a0118c1b54bf6e74a2fd0b50e98721e2ebb9b886",
-    "pynesys_pynecore-6.10.7.dist-info/WHEEL": "1d3f2305eef947186702639e0406e3d6347e7b5ddb5d5a4b5f801e3971df80d5"
+    "pynesys_pynecore-6.10.7.dist-info/WHEEL": "267a3c2b668aab76fec88d6a0462f24755547ea72dec34126a2cec54a3945c79"
   }
 }

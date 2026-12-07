@@ -19,8 +19,8 @@ UPSTREAM_URL = "https://files.pythonhosted.org/packages/50/65/fb92c28e04b9481f87
 UPSTREAM_SHA256 = "094efc66773f1c07c9b3c93950279dccfebf7c28931f4102419970417aed81c4"
 ORIGINAL_SECURITY = "988183fbc1289d7e986183c0bd7f4706051460eea262d89127c3b45543b2bbcf"
 PATCHED_SECURITY = "e70060ba84dc55d1562cccae7dc8eabd8b86d77616617a396d40cce504c60d35"
-PATCH_ID = "talyx-security-accepted-observations-v2+runner-context-v1+own-symbol-feed-v1+last-history-bar-v1+captured-lookahead-v1"
-BUILD = "8talyx"
+PATCH_ID = "talyx-security-accepted-observations-v2+runner-context-v1+own-symbol-feed-v1+last-history-bar-v1+captured-lookahead-v1+import-hook-scoped-v1"
+BUILD = "9talyx"
 WHEEL_NAME = f"pynesys_pynecore-6.10.7-{BUILD}-cp313-cp313-win_amd64.whl"
 LINUX_UPSTREAM_URL = "https://files.pythonhosted.org/packages/12/7b/473641e0b1621211e73aa8b8aa2c17f5fbae9639ddacdd9c74631e74c6ca/pynesys_pynecore-6.10.7-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl"
 LINUX_UPSTREAM_SHA256 = "f46df20db9cf226fb0a4280e1ac40887dc5eb06974800091b377d9f1984c7059"
@@ -100,6 +100,7 @@ def build(destination=DESTINATION, *, platform="windows"):
         patched_security_dispatch,
         patched_security_process,
     )
+    from scripts.chart_engine.import_hook_patch import patched_import_hook
     from scripts.chart_engine.isolation_patch import patched_script_runner, runner_context
 
     files["pynecore/core/security.py"] = patched_security_dispatch(
@@ -120,6 +121,7 @@ def build(destination=DESTINATION, *, platform="windows"):
     )
     files["pynecore/core/script_runner.py"] = patched_last_history_bar(files["pynecore/core/script_runner.py"])
     files["pynecore/core/security.py"] = patched_captured_lookahead(files["pynecore/core/security.py"])
+    files["pynecore/core/import_hook.py"] = patched_import_hook(files["pynecore/core/import_hook.py"])
     # Build metadata records the local wheel identity without changing the
     # locked upstream version or adding another executable code modification.
     wheel = "pynesys_pynecore-6.10.7.dist-info/WHEEL"
