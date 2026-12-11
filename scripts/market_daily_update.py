@@ -4,10 +4,12 @@
 daily  : active pool — CSI500 + CSI300 members and the ETF list — bars 1d + actions,
          last 15 days (Market only fetches what is missing, so the window is a buffer).
 weekly : whole A-share universe (ALL.SH members) bars 1d + actions from 2018-01-01.
+us     : every instrument that already has stored series locally on the US venue,
+         bars 1d + actions, last 15 days (Yahoo has no request budget to stay under).
 
 Calls the running Host over its MCP endpoint; never parallel (Baostock forbids
 concurrency). Progress and outcomes land in output/logs/market-update.log.
-Usage: market_daily_update.py daily|weekly|smoke
+Usage: market_daily_update.py daily|weekly|us|smoke
 """
 import asyncio
 import fcntl
@@ -25,6 +27,7 @@ URL = f"http://127.0.0.1:8000/mcp/workspaces/{WS}"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG = os.path.join(ROOT, "output", "logs", "market-update.log")
 LOCK = os.path.join(ROOT, "output", "logs", "market-update.lock")
+SERIES = os.path.join(ROOT, "data", "store", "modules", "market", "series")
 
 DAILY_INDEX = ["000905.SH", "000300.SH"]
 DAILY_SYMBOLS = ["510300.SH", "159915.SZ"]
@@ -33,6 +36,7 @@ DATA = [{"kind": "bars", "timeframe": "1d"}, {"kind": "actions"}]
 POLL_SECONDS = 20
 DAILY_DEADLINE = 3 * 3600
 WEEKLY_DEADLINE = 9 * 3600
+US_DEADLINE = 4 * 3600
 TZ = timezone(timedelta(hours=8))
 
 
@@ -84,6 +88,27 @@ async def fetch_and_wait(session, name: str, request: dict, deadline_seconds: in
         await asyncio.sleep(POLL_SECONDS)
 
 
+async def stored_us_instruments(session) -> list[str]:
+    """InstrumentIds of the stored local series that belong to the US venue."""
+    ids = sorted(name for name in os.listdir(SERIES) if name.startswith("vi2_"))
+    us = []
+    for at in range(0, len(ids), 500):
+        cursor = None
+        while True:  # instruments_get pages small no matter the batch; follow nextCursor
+            request: dict = {"symbols": ids[at:at + 500]}
+            if cursor:
+                request["cursor"] = cursor
+            answer = await run_call(session, "market_instruments_get", request)
+            for item in answer.get("items", []):
+                record = item.get("instrument") or {}
+                if record.get("venueId") == "US" and record.get("instrumentId"):
+                    us.append(record["instrumentId"])
+            cursor = answer.get("nextCursor")
+            if not cursor:
+                break
+    return us
+
+
 async def main() -> int:
     mode = sys.argv[1] if len(sys.argv) > 1 else "daily"
     today = datetime.now(TZ)
@@ -101,6 +126,8 @@ async def main() -> int:
     elif mode == "weekly":
         requests.append(("weekly[ALL.SH] members",
                          {"index": {"symbol": WEEKLY_INDEX}, "data": DATA, "start": "2018-01-01"}))
+    elif mode == "us":
+        pass  # targets come from the locally stored series once the session is up
     elif mode == "smoke":
         requests.append(("smoke[510300.SH]", {"symbols": ["510300.SH"], "data": DATA, "start": "2026-12-01"}))
     else:
@@ -113,6 +140,17 @@ async def main() -> int:
     async with streamablehttp_client(URL) as (reader, writer, _):
         async with ClientSession(reader, writer) as session:
             await session.initialize()
+            if mode == "us":
+                us = await stored_us_instruments(session)
+                if not us:
+                    log("us ERROR no stored US instruments found under the series store")
+                    return 1
+                log(f"us refresh pool: {len(us)} stored US instruments")
+                return 0 if await fetch_and_wait(
+                    session, "us[stored]",
+                    {"symbols": us, "data": DATA,
+                     "start": (today - timedelta(days=15)).strftime("%Y-%m-%d")},
+                    US_DEADLINE) else 1
             ok = True
             for name, request in requests:
                 # sequential by design: Baostock refuses concurrent connections
