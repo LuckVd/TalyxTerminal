@@ -19,9 +19,10 @@
 
 ## 待办 / 已知事项
 
-- 沪深300股息率库复活（12-11 晚进行中，结论看 12-12 早的库状态）：日更补齐 12-10 后，`ver-1d3d7750215a`（v2，在用）已 `producing=true` 并进入 update 轮；其冻结补数是 668 成员 × 双系列的大 fetch，与 18:30 日更共享 Baostock 配额，预计当晚完成。**旧版 `ver-3a1c93065e5b`（v1，零用户、已知无值）12-11 已显式停用并 `quant_archive_library_version` 归档**，不用再管。
-- 注意：`quant_retry_library_version` 只接受「持续产出」中的版本——production 被停（miss 连击超限）后要先 `quant_update_library_version {producing:true}` 恢复，再 retry。
+- 沪深300股息率库复活（12-11 深夜完成）：**根因不是数据，是结构错配**——该因子代码只输出月末标签，而库按日线周期跟踪，每个非月末日都记 miss，连击到阈值必然 expired（数据缺口只是加速器）。**修复**：因子代码把月末值按标签顺序 `reindex(closes.index, method="ffill")` 带到每个交易日（对齐港股动量 formula 因子的日频模式），run 9 `run-e70ccc44936f4cf4b20ba89a26dd9a0e`（Rank IC 0.0583/t=2.88，277 标的 2107 日）→ 发布 **v3 `ver-2d93325a8ec9`**（shown 版本，auto=true），首轮即产出 12-04~12-11 每日 275 标的的值。
+- v1 `ver-3a1c93065e5b` 已显式停用并归档；**v2 `ver-1d3d7750215a` 保持 expired+钉版状态**——策略6 钉的就是它（`research, pinned`），历史值完好，不要动。
+- `quant_retry_library_version` 只接受「持续产出」中的版本——production 被停（miss 连击超限）后要先 `quant_update_library_version {producing:true}` 恢复，再 retry；归档则要显式 `producing:false` 停用后才允许。
 - 活跃池要扩（自选股、更多 ETF）：改脚本顶部 `DAILY_INDEX` / `DAILY_SYMBOLS`。
 - 交易日历：timer 按周一~周五触发，A股法定假日会空跑（fetch 秒完成、约 0 请求），无害。
 - 美股周更已纳入（12-11 新增）：`talyx-market-us-weekly.timer` 周日 10:00，脚本 `us` 模式，首跑会补 12-04 以来的缺口。
-- 12-11 经验：手动日更要踩在 Baostock 当日入库（17:30/18:00）之后，15:44 的手动跑只能补到 12-10，12-11 由 18:30 定时任务补；日更里沪深300 作业曾出现 117 项「连不上 Baostock」瞬时失败（60 只标的的 bars+actions），对同清单再跑一次 fetch 即补齐，属网络抖动不是退市语义。
+- 12-11 经验：手动日更要踩在 Baostock 当日入库（17:30/18:00）之后，15:44 的手动跑只能补到 12-10；日更里沪深300 作业曾出现 117 项「连不上 Baostock」瞬时失败（60 只标的的 bars+actions），对同清单再跑一次 fetch 即补齐，属网络抖动不是退市语义。另：**大范围冻结（run/重试）与日更定时任务共享 Baostock 队列时会互相拖慢数倍**，能错开就错开。
