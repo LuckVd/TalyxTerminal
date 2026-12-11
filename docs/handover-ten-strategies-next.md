@@ -10,7 +10,7 @@ A 股/美股行情此前无每日调度（全库停在 12-04~12-08）。现已�
 
 - **#8 完成**：有效 run `run-33d4c144c9af46a9b674ed26229548e5`，年化 6.82% / Sharpe +0.24 / 回撤 -28.0% / 375 笔；1851 单分页核对，7 拒（涨停开盘 3、停牌 3、最小单位 1）；96 个月度换仓完整。结果已入[报告](<ten-strategies-report.md>)。
 - **#4 完成（负结果）**：有效 run `run-3bd8aa96555e4bacbf365051652e4582`，年化 -11.02% / Sharpe -0.45 / 回撤 -76.1% / 980 笔；2000 单核对无重复，2 拒（2020-02-03 跌停开盘拒卖）。中间两次 run 无效（`run-6da140eb` 被停牌股残留挂单阻塞退化成持有 2018 组合 8 年；`run-b4ecdb38` 是同退化复现）。修复=策略 `rebalance` 开头撤掉超过 5 天无事件的挂单、只让近期挂单阻塞（对象 `50ff4d59-…` 版本 5；撤单要传 `client_order_id`）。细节在[报告 #4 节](<ten-strategies-report.md>)。
-- Host 重启仍未执行（上一版交接 §2.2 的回收/密钥生效事项依旧待办）。十策略本论文题已收尾：9 完成、#7 受阻（缺 CN financials 源）。样本外验证与 sweep 不另算策略。
+- Host 重启已于 2026-12-11 15:40 执行完毕：确认宿主是 **system 级 `talyx.service`**（`/etc/systemd/system/talyx.service`，`Restart=always`，原 user 级 `systemctl --user` 查不到它），kill 主进程后 systemd 自动拉起，API/MCP/UI 与一次性目录+假密钥的回收写入验收都过了。**以后重启用 `sudo systemctl restart talyx.service`，不要再手工起第二个进程。** 十策略本论文题已收尾：9 完成、#7 受阻（缺 CN financials 源）。样本外验证与 sweep 不另算策略。
 - 审计与 payload 的临时脚本：[`/tmp/talyx_audit_ranked_goal70.py`](</tmp/talyx_audit_ranked_goal70.py>)、[`/tmp/talyx_monthly_ranked_payload_goal70.py`](</tmp/talyx_monthly_ranked_payload_goal70.py>)（tmp 被清需重建）。
 
 ### 2026-12-10 晚续跑（接上文）
@@ -46,7 +46,7 @@ A 股/美股行情此前无每日调度（全库停在 12-04~12-08）。现已�
 - **先验值再发布**：`completed` 不代表有因子值（F6 曾完成但矩阵全 NaN）。抽查输出 `values.npy` 的有限值，再用 `quant_publish_run`，记下返回的 publication runId 等它完成。用 `quant_list_library` 取 `shownVersionId`，确认该版本确有历史值（可读库值或只读查 `value_files`）。月度因子可能显示 `miss` / `expired`，有历史值仍可做历史回测，不代表自动更新健康。旧临时发布脚本有过时 ID 和按名称跳过的逻辑，不建议直接执行。
 - 建 `ranked` 策略：`data.index.symbol="000905.SH"`、日线、`start="2018-01-01"`，`run.capital=1000000`；`params` 用 `signal`（与发布名完全相同）、`top_n`（10/20）、`short_n=0`、`rebalance_every=1`；`libraryInputs` 用 `{发布名: shownVersionId}` 钉版本。查同名对象避免重复创建，确认 `codeErrors` 空再启动。
 - 回测完成后，读取摘要与订单。若 `orderStats` 只返回目录，就用 `quant_read_run_table` 的 `orders` 表，按 `nextCursor` 拉齐，按 `columns` 定位状态和原因。区分涨跌停、余额、整手等拒单，抽样对照成交日 Market terms/行情；零拒单不等于已逐单比对涨跌停边界。最后补全[报告草稿](<ten-strategies-report.md>)；#7 缺 A 股财务数据源，保留受阻说明。
-- **最后重启 Host**：盘点现存 Market/Quant 及其他任务，确认空闲并确定原进程的启动/恢复方式，再正常停旧进程、启动同一个服务，不并开第二个 Host。交接时旧 PID `1792470` 仍在跑，应用 UI `https://talyx.747868.xyz:7478/`。重启后确认 API、MCP、UI，并用一次性测试目录和假密钥验证回收与写入，不操作真实工作区目录或真实密钥。重启尚未执行。
+- **最后重启 Host**（2026-12-11 已完成，无需再做）：当时盘点 Market/Quant 任务确认空闲后 kill 旧主进程，system 级 `talyx.service`（`Restart=always`）自动拉起同一服务；重启后确认了 API、MCP、UI，并用一次性测试目录和假密钥验证回收与写入，未操作真实工作区目录或真实密钥。此后重启一律 `sudo systemctl restart talyx.service`。
 
 ## 已完成，不必重做
 

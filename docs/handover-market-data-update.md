@@ -8,6 +8,7 @@
 - 定时器（用户级 systemd，`~/.config/systemd/user/`，linger 已开）：
   - `talyx-market-daily.timer`：**周一~周五 18:30**（踩 Baostock 日K 17:30 / 复权因子 18:00 入库之后）。范围 = 中证500 全历史成员 1273 + 沪深300 全历史成员 668 + ETF（510300/159915），bars 1d + actions，窗口近 15 天。约 3.9k 请求 / ~130 分钟。
   - `talyx-market-weekly.timer`：**周六 10:00**，ALL.SH 全部A股成员（5567）bars 1d + actions 自 2018-01-01。约 11k 请求 / ~6 小时。
+  - `talyx-market-us-weekly.timer`：**周日 10:00**，美股（yfinance，本地已存储的 US 标的，当前 425 个）bars 1d + actions 近 15 天。无配额约束；标的清单从 `data/store/modules/market/series/` 目录列出再经 `market_instruments_get` 过滤 US（注意该接口 MCP 分页每页约 30 条，脚本已跟随 nextCursor）。
 - 日志：[`output/logs/market-update.log`](<../output/logs/market-update.log>)；flock 防重叠；退出码非 0 = 有失败（systemd journal 可查）。
 - 管理命令（脚本环境要 `export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus`）：
   `systemctl --user list-timers | grep market`、`journalctl --user -u talyx-market-daily.service -n 50`。
@@ -18,8 +19,9 @@
 
 ## 待办 / 已知事项
 
-- 数据补齐后：把两个 expired 的沪深300股息率库版本 `quant_retry_library_version` 复活（不行就归档重建），观察月度因子 autoUpdate 是否正常滚动。
-- 美股（yfinance，~4302 序列）暂未纳入定时更新；无配额之忧，需要时往脚本加一个 weekly 环节即可。
+- 沪深300股息率库复活（12-11 晚进行中，结论看 12-12 早的库状态）：日更补齐 12-10 后，`ver-1d3d7750215a`（v2，在用）已 `producing=true` 并进入 update 轮；其冻结补数是 668 成员 × 双系列的大 fetch，与 18:30 日更共享 Baostock 配额，预计当晚完成。**旧版 `ver-3a1c93065e5b`（v1，零用户、已知无值）12-11 已显式停用并 `quant_archive_library_version` 归档**，不用再管。
+- 注意：`quant_retry_library_version` 只接受「持续产出」中的版本——production 被停（miss 连击超限）后要先 `quant_update_library_version {producing:true}` 恢复，再 retry。
 - 活跃池要扩（自选股、更多 ETF）：改脚本顶部 `DAILY_INDEX` / `DAILY_SYMBOLS`。
 - 交易日历：timer 按周一~周五触发，A股法定假日会空跑（fetch 秒完成、约 0 请求），无害。
-- 本轮（12-11 晚）日更会自动补 12-09~12-11 缺口；12-12 周六首次全量对齐约 6 小时，属预期。
+- 美股周更已纳入（12-11 新增）：`talyx-market-us-weekly.timer` 周日 10:00，脚本 `us` 模式，首跑会补 12-04 以来的缺口。
+- 12-11 经验：手动日更要踩在 Baostock 当日入库（17:30/18:00）之后，15:44 的手动跑只能补到 12-10，12-11 由 18:30 定时任务补；日更里沪深300 作业曾出现 117 项「连不上 Baostock」瞬时失败（60 只标的的 bars+actions），对同清单再跑一次 fetch 即补齐，属网络抖动不是退市语义。
