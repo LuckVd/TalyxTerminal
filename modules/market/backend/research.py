@@ -414,38 +414,58 @@ class Research:
             if kind == "factors":  # worked out from the daily closes too
                 pointer = await in_worker(self.market.store.pointer, self._daily_key(instrument))
                 revision = max(revision, pointer["revision"] if pointer else 0)
+            problem = None
+            out = []
+            if kind == "actions":
+                for row in doc["rows"]:
+                    ex = int(row["exDate"])
+                    if (start is not None and ex < start) or (end is not None and ex >= end):
+                        continue
+                    known = int(row.get("knownAt") or ex)
+                    if as_of is not None and known > as_of:
+                        continue
+                    if row["kind"] != "factor":
+                        out.append({"instrumentId": instrument_id, "exDate": str(ex), "kind": row["kind"],
+                                    "ratio": row.get("ratio"), "amount": row.get("amount"),
+                                    "currency": row.get("currency"), "recordDate": row.get("recordDate"),
+                                    "payDate": row.get("payDate"), "knownAt": str(known),
+                                    "sourceId": row.get("sourceId")})
+            else:
+                daily = self._daily_key(instrument)
+                try:
+                    factor_rows = await in_worker(
+                        self.market.actions.factor_rows,
+                        instrument_id,
+                        daily,
+                        instrument["calendarId"],
+                        start - 1 if start is not None else None,
+                        end,
+                        as_of=as_of,
+                    )
+                except MarketError as exc:
+                    if exc.code == "invalid_input":
+                        raise
+                    problem = exc.problem()
+                    if problem["sourceId"] is None and doc["source"]:
+                        problem["sourceId"] = doc["source"]
+                    factor_rows = []
+                for row in factor_rows:
+                    ex = int(row["exDate"])
+                    if (start is not None and ex < start) or (end is not None and ex >= end):
+                        continue
+                    known = row["knownAt"]
+                    if as_of is not None and (ex > as_of or known is None or known > as_of):
+                        continue
+                    out.append({"instrumentId": instrument_id, "exDate": str(ex),
+                                "splitFactor": _text(row["splitFactor"]),
+                                "dividendFactor": _text(row["dividendFactor"]),
+                                "knownAt": str(known) if known is not None else None,
+                                "basis": row["basis"]})
             coverage.append({"instrumentId": instrument_id,
                              "start": str(doc["spans"][0][0]) if doc["spans"] else None,
                              "end": str(doc["spans"][-1][1]) if doc["spans"] else None,
                              "source": self.market.source_ref(doc["source"]) if doc["source"] else None,
-                             "problem": None, "revision": revision})
-            out = []
-            for row in doc["rows"]:
-                ex = int(row["exDate"])
-                if (start is not None and ex < start) or (end is not None and ex >= end):
-                    continue
-                known = int(row.get("knownAt") or ex)
-                if as_of is not None and known > as_of:
-                    continue
-                if kind == "actions" and row["kind"] != "factor":
-                    out.append({"instrumentId": instrument_id, "exDate": str(ex), "kind": row["kind"],
-                                "ratio": row.get("ratio"), "amount": row.get("amount"),
-                                "currency": row.get("currency"), "recordDate": row.get("recordDate"),
-                                "payDate": row.get("payDate"), "knownAt": str(known),
-                                "sourceId": row.get("sourceId")})
-            if kind == "factors":
-                daily = self._daily_key(instrument)
-                times, ratios, dividends = await in_worker(self.market.actions.factors, instrument_id, daily, instrument["calendarId"],
-                                                           start - 1 if start is not None else None, end)
-                given = {int(row["exDate"]) for row in doc["rows"] if row["kind"] == "factor"}
-                for ex, ratio, dividend in zip(times.tolist(), ratios.tolist(), dividends.tolist(), strict=True):
-                    if (start is not None and ex < start) or (end is not None and ex >= end):
-                        continue
-                    if as_of is not None and ex > as_of:
-                        continue
-                    out.append({"instrumentId": instrument_id, "exDate": str(ex), "splitFactor": _text(ratio),
-                                "dividendFactor": _text(dividend), "knownAt": str(ex),
-                                "basis": "source" if ex in given else "computed"})
+                             "problem": problem, "revision": revision})
             return out
         if kind == "classification" and (start is not None or end is not None or at is not None) \
                 and instrument["identityVersion"] == 2 and self._market_sources(instrument["venueId"], kind):

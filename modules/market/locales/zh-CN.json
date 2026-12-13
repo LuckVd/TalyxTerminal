@@ -191,6 +191,7 @@
   "Market uses it for": "行情模块用途",
   "Matched {readableCount}": "已匹配 {readableCount}",
   "Missing daily reference close for cash dividend on {ex}": "缺少 {ex} 现金分红的日线参考收盘价",
+  "Missing or invalid knownAt for corporate action on {ex}": "缺少或无法解析 {ex} 公司行动的已知时间",
   "More matches": "更多匹配结果",
   "Name": "名称",
   "Name symbols with kinds, an importId or a sourceId": "用代码配合数据类型、importId 或 sourceId 指定品种",
