@@ -1,0 +1,15 @@
+{
+  "POST /probe/quant": {"userOnly": "M2-A.1 诊断探针（默认不注册，仅 TALYX_RECOMMENDATION_PROBE=1 的隔离环境启用）：经生成公开客户端调用 Quant 已声明的只读动作，并按 read_run_materials 实际返回的引用做只读证据消费核验；错误只返回稳定错误码，不含堆栈与机器路径，不产生任何写入或运行。"},
+  "GET /dashboard": {"userOnly": "本地个人面板状态：策略、绑定、任务、通知和历史列表，不含完整排名，不公开工作区数据。"},
+  "GET /snapshots/{snapshot_id}": {"userOnly": "个人面板核对工作区内一份冻结快照的完整名单与依据。"},
+  "GET /sources": {"userOnly": "在个人面板选择本地已完成回测作为历史来源，只读。"},
+  "POST /inspect": {"userOnly": "仅为用户选中的回测执行只读接入预检，不启动回测。"},
+  "POST /import": {"userOnly": "导入个人工作区冻结历史需用户明确操作。"},
+  "POST /runs": {"userOnly": "创建绑定、历史回放与盘后发布均需用户操作；盘后运行还要求策略已验证并启用。"},
+  "POST /runs/{job_id}/cancel": {"userOnly": "用户取消本模块尚未进入发布阶段的任务。"},
+  "POST /bindings/{binding_id}/enable": {"userOnly": "开启盘后自动运行须用户授权，且策略已有成功回放。"},
+  "POST /bindings/{binding_id}/pause": {"userOnly": "暂停自动运行须用户操作。"},
+  "POST /notifications": {"userOnly": "个人通知偏好由用户管理，默认关闭。"},
+  "GET /resonance": {"userOnly": "在个人面板内对照同一交易日多个研究名单的共振。"},
+  "GET /instruments/{instrument_id}/history": {"userOnly": "反查本工作区研究名单中某只股票的入榜历史。"}
+}

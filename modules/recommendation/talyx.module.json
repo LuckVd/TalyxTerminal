@@ -1,0 +1,26 @@
+{
+  "manifestVersion": 5,
+  "id": "recommendation",
+  "name": "Daily picks",
+  "version": "0.1.0",
+  "description": "Multi-strategy daily stock recommendations built on completed Quant runs.",
+  "locales": {
+    "zh-CN": "locales/zh-CN.json"
+  },
+  "entries": {
+    "backend": "backend.entry",
+    "frontend": "frontend/installed.js"
+  },
+  "panels": {
+    "main": {
+      "title": "Daily picks",
+      "icon": "list",
+      "launcher": true,
+      "description": "Review daily rankings, changes, strategy decisions and simulated orders."
+    }
+  },
+  "requires": {
+    "quant": {},
+    "market": {}
+  }
+}

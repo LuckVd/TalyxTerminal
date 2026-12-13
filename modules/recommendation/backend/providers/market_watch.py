@@ -1,0 +1,445 @@
+"""Read-only Market provider for daily watch lists: strictly public ``MarketClient`` actions with ``fill="none"``.
+
+Never triggers ``market.fetch``, never calls ``market.read_data`` (which implicitly fills), never touches Market's
+private SQLite or files, and strictly bounds every query to ``<= session_date`` / ``asOf <= session_close(D)``.
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, date, datetime, timedelta
+from typing import Any, Protocol, runtime_checkable
+from zoneinfo import ZoneInfo
+
+from modules.market.public.python.client import MarketClient
+from vocabulary.instruments import MarketInstrument, ohlcv_series
+
+from ..domain import DomainError, ReasonCode
+from ..recipes import DailyWatchRecipe
+from ..watch_engine import WatchInputBundle
+
+_WINDOW_BUFFER_TRADING_DAYS = 25
+_CALENDAR_LOOKBACK_DAYS = 560
+_CLS_LOOKBACK_DAYS = 540
+_DEFAULT_CONCURRENCY = 8
+
+
+@runtime_checkable
+class WatchMarketSource(Protocol):
+    """Async read-only Market source for one workspace's daily watch evaluation."""
+
+    workspace: str
+
+    async def collect(self, recipe: DailyWatchRecipe, session_date: date) -> WatchInputBundle: ...
+
+    async def trading_days_between(self, calendar_id: str, after_date: date, before_date: date) -> list[str]: ...
+
+
+class ForwardMarketSource(WatchMarketSource, Protocol):
+    """Additional workspace-scoped evidence required for a live, read-only observation."""
+
+    async def calendar(self, calendar_id: str, start_date: date, end_date: date) -> dict[str, Any]: ...
+
+    async def download_receipts(self) -> tuple[dict[str, Any], ...]: ...
+
+
+def _table_rows(page: dict[str, Any]) -> list[dict[str, Any]]:
+    names = [col["name"] for col in (page.get("columns") or [])]
+    return [dict(zip(names, row, strict=True)) for row in (page.get("rows") or [])]
+
+
+def _local_midnight_ns(day: date, timezone: str) -> int:
+    moment = datetime(day.year, day.month, day.day, tzinfo=ZoneInfo(timezone))
+    return int(moment.astimezone(UTC).timestamp()) * 1_000_000_000
+
+
+def _iso_to_ns(text: str) -> int:
+    moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    delta = moment.astimezone(UTC) - datetime(1970, 1, 1, tzinfo=UTC)
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+
+
+def _format_local_iso(text: str, timezone: str) -> str:
+    moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(ZoneInfo(timezone)).isoformat()
+
+
+def _ns_to_local_date(ns_text: str, timezone: str) -> str:
+    return datetime.fromtimestamp(int(ns_text) / 1_000_000_000, tz=ZoneInfo(timezone)).date().isoformat()
+
+
+class MarketWatchSource:
+    """Formal read-only Market provider over the generated ``MarketClient`` (``fill="none"`` everywhere)."""
+
+    def __init__(self, ctx, *, workspace: str, concurrency: int = _DEFAULT_CONCURRENCY,
+                 suspension_evidence: dict[str, dict[str, Any]] | None = None):
+        self.ctx = ctx
+        self.workspace = workspace
+        self.client = MarketClient(ctx)
+        self._concurrency = max(1, int(concurrency))
+        self._suspension_evidence = dict(suspension_evidence or {})
+
+    async def _calendar_sessions(self, calendar_id: str, start_date: date, end_date: date) -> dict[str, Any]:
+        sessions: list[dict[str, Any]] = []
+        cursor: str | None = None
+        metadata = None
+        cursors: set[str] = set()
+        while True:
+            req: dict[str, Any] = {
+                "calendarId": calendar_id,
+                "startDate": start_date.isoformat(),
+                "endDate": end_date.isoformat(),
+                "limit": 500,
+            }
+            if cursor is not None:
+                req["cursor"] = cursor
+            page = await self.client.calendar_sessions(req, workspace=self.workspace)
+            current = {k: page.get(k) for k in ("calendarId", "timezone", "evidence", "coveredFrom", "coveredUntil")}
+            if metadata is not None and metadata != current:
+                raise DomainError(code="calendar_unknown", message="calendar changed across pages")
+            metadata = current
+            sessions.extend(page.get("sessions") or [])
+            cursor = page.get("nextCursor")
+            if cursor is None:
+                break
+            if not cursor or cursor in cursors:
+                raise DomainError(code="calendar_unknown", message="incomplete trading calendar")
+            cursors.add(cursor)
+        return {**metadata, "sessions": sessions}
+
+    async def calendar(self, calendar_id: str, start_date: date, end_date: date) -> dict[str, Any]:
+        return await self._calendar_sessions(calendar_id, start_date, end_date)
+
+    async def trading_days_between(self, calendar_id: str, after_date: date, before_date: date) -> list[str]:
+        """Exchange trading days strictly between ``after_date`` and ``before_date``."""
+        if before_date <= after_date + timedelta(days=1):
+            return []
+        cal = await self._calendar_sessions(
+            calendar_id, after_date + timedelta(days=1), before_date - timedelta(days=1),
+        )
+        return sorted(str(s["date"]) for s in cal["sessions"]
+                      if after_date.isoformat() < str(s["date"]) < before_date.isoformat())
+
+    async def _read_research_all(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Read all pages of one ``market.read_research`` query with ``fill="none"`` strictly forced."""
+        rows: list[dict[str, Any]] = []
+        meta: list[dict[str, Any]] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        unmapped = 0
+        note = None
+        total: int | None = None
+        pages = 0
+        truncated = False
+        pagination_error: str | None = None
+        while True:
+            req = {**request, "fill": "none", "limit": request.get("limit", 1000)}
+            if cursor is not None:
+                req["cursor"] = cursor
+            page = await self.client.read_research(req, workspace=self.workspace)
+            pages += 1
+            rows.extend(_table_rows(page))
+            for item in (page.get("meta") or []):
+                if item not in meta:
+                    meta.append(item)
+            page_total = page.get("total")
+            if page_total is not None:
+                if isinstance(page_total, bool) or not isinstance(page_total, int) or page_total < 0:
+                    pagination_error = "invalid_total"
+                elif total is None:
+                    total = page_total
+                elif total != page_total:
+                    pagination_error = "total_changed_across_pages"
+            unmapped = max(unmapped, int(page.get("unmapped") or 0))
+            if page.get("note") is not None:
+                note = page.get("note")
+            next_cursor = page.get("nextCursor")
+            if next_cursor is None:
+                break
+            next_cursor_str = str(next_cursor)
+            if next_cursor_str in seen_cursors:
+                truncated = True
+                pagination_error = "repeated_cursor"
+                break
+            seen_cursors.add(next_cursor_str)
+            cursor = next_cursor_str
+        return {
+            "rows": rows,
+            "meta": meta,
+            "total": total,
+            "received": len(rows),
+            "pages": pages,
+            "truncated": truncated,
+            "paginationError": pagination_error,
+            "unmapped": unmapped,
+            "note": note,
+            "metaPresent": bool(meta),
+        }
+
+    async def _instruments_get_all(self, symbols: list[str], *, at: str) -> dict[str, dict[str, Any]]:
+        found: dict[str, dict[str, Any]] = {}
+        unique = list(dict.fromkeys(symbols))
+        for first in range(0, len(unique), 200):
+            batch = unique[first : first + 200]
+            cursor: str | None = None
+            while True:
+                req: dict[str, Any] = {"symbols": batch, "at": at, "limit": 200}
+                if cursor is not None:
+                    req["cursor"] = cursor
+                page = await self.client.instruments_get(req, workspace=self.workspace)
+                for item in (page.get("items") or []):
+                    if item.get("status") in {"found", "redirect"} and item.get("instrument"):
+                        inst = item["instrument"]
+                        found[inst["instrumentId"]] = inst
+                cursor = page.get("nextCursor")
+                if cursor is None:
+                    break
+        return found
+
+    async def download_receipts(self) -> tuple[dict[str, Any], ...]:
+        # Old queued/interrupted work can be resumed; the replay sample of 120 jobs is insufficient here.
+        return await self._read_downloads(complete=True)
+
+    async def _read_downloads(self, *, complete: bool = False) -> tuple[dict[str, Any], ...]:
+        jobs: list[dict[str, Any]] = []
+        cursor: str | None = None
+        seen: set[str] = set()
+        for _ in range(100 if complete else 5):
+            op: dict[str, Any] = {"op": "list", "limit": 200 if complete else 24}
+            if cursor is not None:
+                op["cursor"] = cursor
+            page = await self.client.downloads({"operation": op}, workspace=self.workspace)
+            jobs.extend(page.get("jobs") or [])
+            cursor = page.get("nextCursor")
+            if cursor is None:
+                break
+            if not cursor or cursor in seen:
+                raise DomainError(code="market_incomplete", message="incomplete downloads pagination")
+            seen.add(cursor)
+        if complete and cursor is not None:
+            raise DomainError(code="market_incomplete", message="downloads pagination limit reached")
+        return tuple(jobs)
+
+    async def _read_raw_bars(self, instrument: dict[str, Any], *, start_ns: int, end_ns: int,
+                             timezone: str) -> dict[str, Any]:
+        series = ohlcv_series(MarketInstrument.from_wire(instrument), "1d", adjustment="raw").to_dict()
+        times: list[str] = []
+        closes: list[Any] = []
+        volumes: list[Any] = []
+        gaps: list[dict[str, Any]] = []
+        revision = 0
+        source = None
+        before = str(end_ns + 1)
+        while True:
+            page = await self.client.read_series({
+                "instrumentId": instrument["instrumentId"],
+                "series": series,
+                "start": str(start_ns),
+                "before": before,
+                "limit": 10000,
+                "fill": "none",
+            }, workspace=self.workspace)
+            revision = int(page.get("revision") or 0)
+            source = page.get("source")
+            for gap in (page.get("gaps") or []):
+                if gap not in gaps:
+                    gaps.append(gap)
+            cols = page.get("columns") or {}
+            page_times = cols.get("time") or []
+            page_closes = cols.get("close") or []
+            page_vols = cols.get("volume") or []
+            if not page_times:
+                break
+            times = list(page_times) + times
+            closes = list(page_closes) + closes
+            volumes = list(page_vols) + volumes
+            if not page.get("hasMoreBefore") or int(page_times[0]) <= start_ns:
+                break
+            before = str(page["nextBefore"])
+        # Filter strictly to <= end_ns BEFORE converting values, preserving invalid values for readiness gating.
+        out_dates: list[str] = []
+        out_closes: list[Any] = []
+        out_volumes: list[Any] = []
+        for t, c, v in zip(times, closes, volumes, strict=True):
+            if int(t) <= end_ns:
+                out_dates.append(_ns_to_local_date(str(t), timezone))
+                out_closes.append(float(c) if isinstance(c, (int, float)) and not isinstance(c, bool) else c)
+                out_volumes.append(float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v)
+        return {
+            "dates": out_dates,
+            "close": out_closes,
+            "volume": out_volumes,
+            "gaps": gaps,
+            "revision": revision,
+            "source": source,
+            "lastBarDate": out_dates[-1] if out_dates else None,
+        }
+
+    async def collect(self, recipe: DailyWatchRecipe, session_date: date) -> WatchInputBundle:
+        """Collect all read-only Market inputs up to ``session_date``'s close (``fill="none"`` everywhere)."""
+        day_iso = session_date.isoformat()
+        cal_start = session_date - timedelta(days=_CALENDAR_LOOKBACK_DAYS)
+        cal = await self._calendar_sessions(recipe.calendar_id, cal_start, session_date)
+        sessions = sorted(cal["sessions"], key=lambda s: str(s["date"]))
+        target_session = next((s for s in sessions if str(s["date"]) == day_iso), None)
+        if target_session is not None and target_session.get("close"):
+            cutoff_iso = _format_local_iso(str(target_session["close"]), recipe.timezone)
+        else:
+            # Non-trading day or unknown calendar: default to 15:00 local so readiness reports calendar_unknown cleanly.
+            cutoff_iso = datetime(session_date.year, session_date.month, session_date.day, 15, 0, 0,
+                                  tzinfo=ZoneInfo(recipe.timezone)).isoformat()
+        cutoff_ns = _iso_to_ns(cutoff_iso)
+
+        # Keep enough trading days for warmup + buffer
+        needed_sessions = recipe.warmup_bars + 1 + _WINDOW_BUFFER_TRADING_DAYS
+        window_sessions = sessions[-needed_sessions:] if len(sessions) > needed_sessions else sessions
+        window_start_day = date.fromisoformat(str(window_sessions[0]["date"])) if window_sessions else cal_start
+        window_start_iso = window_start_day.isoformat()
+        window_start_ns = _local_midnight_ns(window_start_day, recipe.timezone)
+
+        if not recipe.index_symbol:
+            raise DomainError(code="invalid_recipe", message="index universe recipe requires indexSymbol")
+
+        # Pre-read members snapshot & revision
+        members_req = {
+            "data": "members",
+            "index": {"symbol": recipe.index_symbol, "at": day_iso},
+            "asOf": cutoff_iso,
+        }
+        members_res = await self._read_research_all(members_req)
+        members_meta = dict(members_res["meta"][0]) if members_res["meta"] else {}
+        members_meta["total"] = members_res["total"]
+        members_meta["received"] = members_res["received"]
+        members_meta["pages"] = members_res["pages"]
+        members_meta["truncated"] = members_res["truncated"]
+        members_meta["paginationError"] = members_res["paginationError"]
+        members_meta["metaPresent"] = members_res["metaPresent"]
+        members_meta["unmapped"] = members_res["unmapped"]
+        members_meta["note"] = members_res["note"]
+        pre_members_rev = members_meta.get("revision")
+
+        mapped_ids = sorted({str(r["instrumentId"]) for r in members_res["rows"] if r.get("instrumentId")})
+        instruments = await self._instruments_get_all(mapped_ids, at=day_iso) if mapped_ids else {}
+        downloads = await self._read_downloads()
+
+        cls_start_iso = (session_date - timedelta(days=_CLS_LOOKBACK_DAYS)).isoformat()
+        bars_map: dict[str, dict[str, Any]] = {}
+        factors_map: dict[str, dict[str, Any]] = {}
+        cls_map: dict[str, dict[str, Any]] = {}
+        shares_map: dict[str, dict[str, Any]] = {}
+
+        gate = asyncio.Semaphore(self._concurrency)
+
+        async def load_one(iid: str) -> None:
+            inst = instruments.get(iid)
+            if inst is None:
+                return
+            async with gate:
+                bars_map[iid] = await self._read_raw_bars(
+                    inst, start_ns=window_start_ns, end_ns=cutoff_ns, timezone=recipe.timezone,
+                )
+                if recipe.adjustment != "raw" and inst.get("adjustmentEligible", True):
+                    fac = await self._read_research_all({
+                        "data": "factors", "symbols": [iid],
+                        "start": window_start_iso, "end": day_iso, "asOf": cutoff_iso, "limit": 500,
+                    })
+                    fmeta = fac["meta"][0] if fac["meta"] else {}
+                    factors_map[iid] = {
+                        "rows": fac["rows"],
+                        "revision": int(fmeta.get("revision") or 0),
+                        "source": fmeta.get("source"),
+                        "problem": fmeta.get("problem"),
+                        "start": fmeta.get("start"),
+                        "end": fmeta.get("end"),
+                        "total": fac["total"],
+                        "truncated": fac["truncated"],
+                        "paginationError": fac["paginationError"],
+                        "note": fac["note"],
+                        "metaPresent": fac["metaPresent"],
+                    }
+                else:
+                    factors_map[iid] = {
+                        "rows": [], "revision": 0, "source": None, "problem": None,
+                        "start": None, "end": None, "notRequired": True,
+                    }
+
+                if recipe.neutralize in {"industry", "industry+size"}:
+                    cls = await self._read_research_all({
+                        "data": "classification", "symbols": [iid],
+                        "start": cls_start_iso, "end": day_iso, "asOf": cutoff_iso, "limit": 100,
+                    })
+                    cmeta = cls["meta"][0] if cls["meta"] else {}
+                    cls_map[iid] = {
+                        "rows": cls["rows"],
+                        "revision": int(cmeta.get("revision") or 0),
+                        "source": cmeta.get("source"),
+                        "problem": cmeta.get("problem"),
+                        "start": cmeta.get("start"),
+                        "end": cmeta.get("end"),
+                        "total": cls["total"],
+                        "truncated": cls["truncated"],
+                        "paginationError": cls["paginationError"],
+                        "metaPresent": cls["metaPresent"],
+                    }
+                if recipe.neutralize == "industry+size":
+                    sh = await self._read_research_all({
+                        "data": "shares", "symbols": [iid],
+                        "end": day_iso, "asOf": cutoff_iso, "limit": 500,
+                    })
+                    smeta = sh["meta"][0] if sh["meta"] else {}
+                    shares_map[iid] = {
+                        "rows": sh["rows"],
+                        "revision": int(smeta.get("revision") or 0),
+                        "source": smeta.get("source"),
+                        "problem": smeta.get("problem"),
+                        "start": smeta.get("start"),
+                        "end": smeta.get("end"),
+                        "total": sh["total"],
+                        "truncated": sh["truncated"],
+                        "paginationError": sh["paginationError"],
+                        "metaPresent": sh["metaPresent"],
+                    }
+
+        await asyncio.gather(*(load_one(iid) for iid in mapped_ids))
+
+        # Concurrency guard (v1 §5.2-6): verify members revision did not move mid-collection
+        post_members = await self.client.read_research({**members_req, "fill": "none", "limit": 1},
+                                                       workspace=self.workspace)
+        post_rev = (post_members.get("meta") or [{}])[0].get("revision")
+        if pre_members_rev is not None and post_rev != pre_members_rev:
+            raise DomainError(
+                code=ReasonCode.INPUT_REVISION_CHANGED.value,
+                message="index members revision changed while collecting daily watch inputs",
+                details={"before": pre_members_rev, "after": post_rev},
+            )
+
+        last_dates = [b["lastBarDate"] for b in bars_map.values() if b.get("lastBarDate")]
+        data_through = max(last_dates) if last_dates else None
+        return WatchInputBundle(
+            session_date=session_date,
+            data_cutoff_at=cutoff_iso,
+            calendar_id=recipe.calendar_id,
+            calendar_evidence=cal["evidence"],
+            calendar_covered_until=cal["coveredUntil"],
+            calendar_sessions=tuple(window_sessions),
+            members_meta=members_meta,
+            members=tuple(members_res["rows"]),
+            instruments=instruments,
+            bars=bars_map,
+            factors=factors_map,
+            classifications=cls_map,
+            shares=shares_map,
+            market_downloads=downloads,
+            suspension_evidence=dict(self._suspension_evidence),
+            data_through=data_through,
+            input_revisions={
+                "members": pre_members_rev,
+                "barsCount": len(bars_map),
+                "factorsCount": len(factors_map),
+                "classificationsCount": len(cls_map),
+                "sharesCount": len(shares_map),
+            },
+        )

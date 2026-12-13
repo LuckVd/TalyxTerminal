@@ -1,0 +1,10 @@
+{
+ "contractVersion": 5,
+ "module": "recommendation",
+ "actions": {},
+ "streams": {},
+ "events": {},
+ "extensionPoints": {},
+ "settings": {},
+ "$defs": {}
+}
