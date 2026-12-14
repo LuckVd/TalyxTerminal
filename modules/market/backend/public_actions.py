@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from datetime import date
+from functools import lru_cache
 
+import orjson
 from talyx_sdk.i18n import t
 
 from . import calendars, library
@@ -12,6 +14,30 @@ from .public_data import PublicData, columns, iso, local_day, make_series
 from .public_identity import fits, instant, offset
 from .research import KINDS
 from .routing import in_worker
+
+# Terms travel as a single RPC result (16 MiB frame including envelope).
+TERMS_PAGE_BYTES = 8 * 1024 * 1024
+
+
+@lru_cache(maxsize=16_384)
+def _session_instant(value):
+    # One exchange's sessions are shared by all its instruments.
+    return iso(value)
+
+
+def _public_terms(item):
+    """Translate the timestamp fields without recursively visiting every OHLC and price map."""
+    stock = item.get("stock")
+    if stock:
+        stock = dict(stock)
+        sessions = stock.pop("sessions")
+        stock = clocks(stock, {"acquiredAt", "effectiveTime", "publishedAt"})
+        stock["sessions"] = [
+            {**row, "openAt": _session_instant(row["openAt"]), "closeAt": _session_instant(row["closeAt"])}
+            for row in sessions
+        ]
+        item = {**item, "stock": stock}
+    return item, len(orjson.dumps(item)) + 1
 
 
 def clocks(value, fields):
@@ -92,6 +118,7 @@ class PublicActions(PublicData):
         start = offset(request)
         items = []
         stamp = None
+        payload_bytes = 0
         for entry in entries[start : start + request.get("limit", 24)]:
             record = await self.record(entry["instrumentId"])
             value = {
@@ -109,13 +136,19 @@ class PublicActions(PublicData):
                     end=str(instant(request["end"], record["calendarId"], inclusive_end=True)),
                 )
             page = await self.market.terms.read(value)
+            spelling = await in_worker(self.spelling, record)
+            item, size = await in_worker(_public_terms, {**page["items"][0], "symbol": spelling})
+            payload_bytes += size
+            if payload_bytes > TERMS_PAGE_BYTES:
+                if not items:
+                    raise MarketError("too_large", t("The trading terms exceed one page. Select a shorter period."))
+                break
             stamp = page["asOf"]
-            item = clocks(
-                page["items"][0],
-                {"acquiredAt", "openAt", "closeAt", "effectiveTime", "publishedAt"},
-            )
-            item["symbol"] = await in_worker(self.spelling, record)
             items.append(item)
+            # Avoid redoing a long history on the next page if another item of
+            # this size would not fit. The hard bound above still checks every item.
+            if payload_bytes + size > TERMS_PAGE_BYTES:
+                break
         end = start + len(items)
         return {
             "items": items,
@@ -189,6 +222,9 @@ class PublicActions(PublicData):
         return table_page(entries, request)
 
     async def research(self, request):
+        data_kind = request["data"]
+        if data_kind in ("sectors", "breadth", "crypto_categories", "crypto_global"):
+            return await self._board_research(request)
         params = {
             k: request[k] for k in ("market", "metrics", "periodKinds", "fill") if k in request
         }
@@ -243,6 +279,8 @@ class PublicActions(PublicData):
                 if row.get(key) and str(row[key]).isdigit():
                     if request["data"] == "members":
                         row[key] = local_day(int(row[key]) - int(key == "until"), calendar)
+                    elif request["data"] == "classification":
+                        row[key] = local_day(int(row[key]) - int(key == "until"), zone)
                     else:
                         row[key] = local_day(row[key], zone)
             for key in ("from", "until"):
@@ -278,6 +316,43 @@ class PublicActions(PublicData):
                 "too_large", t("Research metadata is too large for a page; narrow the selection")
             )
         return result
+
+    async def _board_research(self, request):
+        """Public AI parity read for board sectors (+ constituents), market breadth, crypto categories & global."""
+        data_kind = request["data"]
+        market = request.get("market") or ("crypto" if data_kind.startswith("crypto_") else "CN")
+        note = None
+        entries: list[dict] = []
+        if data_kind == "sectors":
+            board_kind = request.get("boardKind") or "industry"
+            sector_target = request.get("sector")
+            if sector_target:
+                res = await self.market.board.sector_constituents(sector_target, board_kind=board_kind)
+                entries = res.get("constituents") or []
+                note = res.get("sectorName") or sector_target
+            else:
+                res = await self.market.board.cn_sectors(kind=board_kind)
+                entries = res.get("boards") or []
+                note = f"CN {board_kind} sectors"
+        elif data_kind == "breadth":
+            res = await self.market.board.market_breadth(market)
+            entries = [res] if isinstance(res, dict) else []
+            note = res.get("note") if isinstance(res, dict) else None
+        elif data_kind == "crypto_categories":
+            res = await self.market.board.crypto_categories()
+            entries = res.get("categories") or []
+            note = res.get("attribution")
+        elif data_kind == "crypto_global":
+            res = await self.market.board.crypto_global()
+            entries = [res] if isinstance(res, dict) else []
+            note = res.get("attribution") if isinstance(res, dict) else None
+        page = table_page(entries, request)
+        return {
+            **page,
+            "data": data_kind,
+            "unmapped": 0,
+            "note": note,
+        }
 
     async def quotes(self, request):
         start = offset(request)
@@ -352,7 +427,9 @@ class PublicActions(PublicData):
                 targets.append({"instrument": record, "kinds": [kind]})
                 if kind not in data:
                     data.append(kind)
-        elif "index" in request:
+        elif "market" in request and request["market"] is not None:
+            targets = [{"market": request["market"], "includeInactive": bool(request.get("includeInactive", False))}]
+        elif "index" in request and request["index"] is not None:
             index = request["index"]
             record = await self.record(index["symbol"])
             targets = [{"index": record}]
@@ -373,6 +450,7 @@ class PublicActions(PublicData):
         params = {
             "targets": targets,
             "kinds": data,
+            "billing": request.get("billing", "free"),
             "environment": request.get("environment", "production"),
         }
         if request.get("includePreviousShares"):
@@ -395,7 +473,8 @@ class PublicActions(PublicData):
         params = await self.fetch_request(request)
         jobs = self.market.jobs
         job = await jobs.prepare(params, jobs.key(params), workspace_id=call.workspace_id)
-        return {**await in_worker(jobs.space, job), "folder": str(self.market.root), "items": len(job.record["items"]),
+        est = await jobs.estimate(job)
+        return {**est, "folder": str(self.market.root), "items": len(job.record["items"]),
                 "unmappedMembers": job.record["unmappedMembers"], "failures": job.record["expansionFailures"][:20]}
 
     async def downloads(self, request, workspace_id):

@@ -13,7 +13,7 @@ const packageDependencies = Object.keys(createRequire(import.meta.url)("./packag
 export const designSystemPaths = fileURLToPath(new URL("./node_modules/", import.meta.url));
 
 export default defineConfig({
-  plugins: [react({ exclude: [/node_modules/, /[/\\]shared[/\\][0-5]\.js$/] }), sharedDependencies(), moduleSources()],
+  plugins: [react({ exclude: [/node_modules/, /[/\\]shared[/\\][0-5](?:-[0-9a-f]{8})?\.js$/] }), sharedDependencies(), moduleSources()],
   build: { rollupOptions: { external: [...sharedNames, "react-dom/client"] } },
   resolve: {
     // Repository modules use the application's installed dependency tree.
@@ -45,7 +45,7 @@ export default defineConfig({
     // Pure logic tests (no DOM) — matches the old repo's vitest.config.ts; the
     // indicator value-mapping and chart logic never touch KLineCharts here.
     environment: "node",
-    include: ["src/**/*.test.{ts,tsx}", "../modules/*/frontend/**/*.test.{ts,tsx}", "../modules/*/public/ts/**/*.test.{ts,tsx}"],
+    include: ["src/**/*.test.{ts,tsx}", "../sdk/ui/src/**/*.test.{ts,tsx}", "../modules/*/frontend/**/*.test.{ts,tsx}", "../modules/*/public/ts/**/*.test.{ts,tsx}"],
     exclude: ["node_modules/**"],
   },
 });

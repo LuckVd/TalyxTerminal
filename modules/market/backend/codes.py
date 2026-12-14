@@ -8,11 +8,12 @@ from talyx_sdk.i18n import t
 
 from .common import MarketError
 
-MARKET_CALENDARS = {"US": "XNYS", "CN": "XSHG", "HK": "XHKG", "FX": "24_7", "COIN": "24_7"}
-MARKET_CURRENCIES = {"US": "USD", "CN": "CNY", "HK": "HKD"}
+MARKET_CALENDARS = {"US": "XNYS", "CN": "XSHG", "HK": "XHKG", "TW": "XTAI", "FX": "24_7", "COIN": "24_7"}
+MARKET_CURRENCIES = {"US": "USD", "CN": "CNY", "HK": "HKD", "TW": "TWD"}
 
 
 _USD_FX = re.compile(r"^USD([A-Z]{3})=X$")
+_HK_INDICES = frozenset({"^HSI", "^HSTECH", "^HSCE"})
 
 
 def fx_canonical(code: str) -> str:
@@ -28,7 +29,7 @@ def yahoo_symbol(market: str, code: str) -> str:
     if market == "FX":
         return fx_canonical(code)
     if market == "US":
-        if code.startswith("^"):
+        if code.startswith("^") or code.endswith(("=F", "=X")) or code.upper() == "DX-Y.NYB":
             return code
         match = re.fullmatch(r"([A-Z0-9]+)\$([A-Z]?)", code)
         if match:
@@ -45,6 +46,8 @@ def yahoo_symbol(market: str, code: str) -> str:
             return f"{number}.SZ"
         raise MarketError("unsupported", t("Yahoo has no Beijing listings ({code})", code=code), source_id="yfinance")
     if market == "HK":
+        if code.startswith("^"):
+            return code
         number = code.split(".")[0]
         return (number[1:] if number.startswith("0") else number) + ".HK"
     return code
@@ -59,9 +62,13 @@ def market_from_yahoo(symbol: str, exchange: str | None = None) -> tuple[str, st
     if symbol.endswith(".HK"):
         return "HK", symbol[:-3].zfill(5) + ".HK"
     if symbol.endswith("=X"):
-        return "FX", symbol
+        return "FX", fx_canonical(symbol)
+    if symbol.upper() == "DX-Y.NYB":
+        return "FX", "DX-Y.NYB"
     if "." in symbol or exchange in {"LSE", "TOR", "GER", "PAR"}:
         return None
+    if symbol.upper() in _HK_INDICES or (symbol.startswith("^") and exchange == "HKG"):
+        return "HK", symbol.upper()
     if symbol.startswith("^") or symbol.endswith("=F"):
         return "US", symbol
     match = re.fullmatch(r"([A-Z0-9]+)-P([A-Z]?)", symbol)
@@ -98,14 +105,50 @@ def alpaca_symbol(code: str) -> str:
     return code
 
 
+def market_codes(market: str, code: str) -> list[str]:
+    """The codes `market` may hold for a user's spelling of one: Taiwan listings carry their exchange suffix."""
+    if market == "TW" and "." not in code:
+        return [f"{code}.TW", f"{code}.TWO"]
+    return [code]
+
+
+def _normalize_for_market(market: str, value: str) -> str:
+    """Normalize a code whose market prefix is already known so e.g. TW:006208 never becomes an A-share."""
+    if market == "FX" and value.endswith("=X"):
+        return fx_canonical(value)
+    if market == "CN":
+        match = re.fullmatch(r"(\d{6})\.(SH|SZ|BJ|SS)", value)
+        if match:
+            exchange = "SH" if match.group(2) == "SS" else match.group(2)
+            return f"{match.group(1)}.{exchange}"
+        if re.fullmatch(r"\d{6}", value):
+            return cn_code(value)
+        return value
+    if market == "HK":
+        match = re.fullmatch(r"(\d{1,5})\.HK", value)
+        if match:
+            return match.group(1).zfill(5) + ".HK"
+        return value
+    return value
+
+
 def parse_typed(text: str) -> tuple[str | None, str]:
-    """User text -> (market or None, code). Handles MARKET:CODE and exchange suffixes."""
-    value = text.strip().upper()
+    """User text -> (market or None, code). Handles MARKET:CODE, mt5:<server>:<symbol> and exchange suffixes."""
+    raw = text.strip()
+    if raw.lower().startswith("mt5:"):
+        rest = raw[4:]
+        if ":" in rest:
+            server, sym = rest.split(":", 1)
+            server, sym = server.strip(), sym.strip()
+            if server and sym:
+                return f"mt5:{server}", sym
+    value = raw.upper()
     if ":" in value:
         prefix, rest = value.split(":", 1)
         if prefix in MARKET_CALENDARS:
-            _, normalized = parse_typed(rest)
-            return prefix, normalized
+            return prefix, _normalize_for_market(prefix, rest.strip())
+    if value in ("XAUUSD", "XAGUSD"):
+        return "FX", value
     if value.endswith("=X"):
         return "FX", fx_canonical(value)
     match = re.fullmatch(r"(\d{6})\.(SH|SZ|BJ|SS)", value)
@@ -115,6 +158,9 @@ def parse_typed(text: str) -> tuple[str | None, str]:
     match = re.fullmatch(r"(\d{1,5})\.HK", value)
     if match:
         return "HK", match.group(1).zfill(5) + ".HK"
+    match = re.fullmatch(r"([A-Z0-9]{4,8})\.(TW|TWO)", value)
+    if match:
+        return "TW", value
     if re.fullmatch(r"\d{6}", value):
         return "CN", cn_code(value)
     return None, value

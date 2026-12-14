@@ -11,7 +11,11 @@ import textwrap
 import time
 from pathlib import Path
 
+import pytest
+
 from modules.chart.backend.pine.engine import Definition, PineEngine
+
+pytestmark = pytest.mark.slow
 
 BUILTIN = Path(__file__).resolve().parents[3] / "modules/chart/backend/builtin"
 SYMINFO = {"prefix": "TEST", "description": "X", "ticker": "XUSDT", "currency": "USDT", "basecurrency": "X",
@@ -54,6 +58,11 @@ class Collector:
 
     async def wait(self, count):
         while len(self.items) < count:
+            self.event.clear()
+            await asyncio.wait_for(self.event.wait(), 60)
+
+    async def wait_until(self, predicate):
+        while not predicate(self.items):
             self.event.clear()
             await asyncio.wait_for(self.event.wait(), 60)
 
@@ -109,22 +118,26 @@ def test_interleaved_instances_equal_their_full_recompute(tmp_path, monkeypatch)
             live.append((key, name, params, collector))
         for _, _, _, collector in live:
             await collector.wait(1)
-        expected = 1
         for index in range(20):
             for key, rows, start in (("a", a_rows, 3000), ("b", b_rows, 2500)):
                 for tick in ticks(rows[start + index], 4, rng):
                     engine.bar(key, tick, False)
                 engine.bar(key, rows[start + index], True)
-            expected += 5
-        for _, _, _, collector in live:
-            await collector.wait(expected)
+        expected_closed = {"a": len(a_rows), "b": len(b_rows)}
+        for key, _, _, collector in live:
+            while len(collector.rows()[0]) < expected_closed[key]:
+                collector.event.clear()
+                await asyncio.wait_for(collector.event.wait(), 60)
         # A forming bar after the last closed one, then the reference: a fresh instance per key.
         forming = {"a": ticks(a_rows[-1], 1, rng)[0] | {"time": a_rows[-1]["time"] + 60_000},
                    "b": ticks(b_rows[-1], 1, rng)[0] | {"time": b_rows[-1]["time"] + 60_000}}
         for key in ("a", "b"):
             engine.bar(key, forming[key], False)
-        for _, _, _, collector in live:
-            await collector.wait(expected + 1)
+        for key, _, _, collector in live:
+            while not (collector.items and collector.items[-1]["op"] == "update"
+                       and collector.items[-1]["time"][0] == forming[key]["time"]):
+                collector.event.clear()
+                await asyncio.wait_for(collector.event.wait(), 60)
         reference = PineEngine(tmp_path / "logs2")
         reference.set_series("a", SYMINFO, columns(a_rows), forming["a"])
         reference.set_series("b", SYMINFO, columns(b_rows), forming["b"])
@@ -343,9 +356,11 @@ def test_bars_queued_behind_a_long_start_have_their_own_time(tmp_path, monkeypat
                 engine.bar("s", tick, False)
             engine.bar("s", row, True)
         for listener in listeners:
-            await listener.wait(1 + 5 * 301)
+            await listener.wait_until(lambda items: sum(1 for item in items if item["op"] == "append") >= 5)
             assert listener.items[0]["op"] == "replace"
             assert [item for item in listener.items if item["op"] == "error"] == []
+            assert listener.rows()[0][-1] == rows[-1]["time"]
+            assert len(listener.items) <= 1 + 5 * 301
         await engine.close()
     run(main())
 
@@ -678,6 +693,7 @@ def test_the_pool_spreads_instances_and_a_crashed_process_restarts_alone(tmp_pat
     run(main())
 
 
+@pytest.mark.timing
 def test_a_new_window_delays_live_rows_elsewhere_by_a_slice(tmp_path, monkeypatch):
     """History holds the engine lock in slices and gives way to waiting real-time bars: another
     instance's live rows wait about a slice, not the whole history."""

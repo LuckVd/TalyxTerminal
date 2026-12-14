@@ -4,9 +4,13 @@ import type { Subscription } from "@talyx/sdk";
 import { workspaceWindowChannel as channel, type Command, type FrameRequest, type OpenWorkspace, type PanelNavigation } from "./workspaceWindows";
 import type {} from "../../../host/desktop/preload";
 
-import { stashUnsaved, type WorkspaceState } from "./workspaceChanges";
+import { stashUnsaved, unsaved, type WorkspaceState } from "./workspaceChanges";
 
 interface View { opened: OpenWorkspace[]; owned: string[]; active: string | null }
+interface FrameWaiter { resolve: () => void; reject: (error: Error) => void }
+export interface ControllerTimeouts { readyMs?: number; replyMs?: number; saveMs?: number; remoteMs?: number }
+
+const DEFAULT_TIMEOUTS = { readyMs: 5000, replyMs: 10000, saveMs: 60000, remoteMs: 2500 };
 
 /** The home window's side of its workspace frames: which open workspaces it holds (a workspace is held by one window
     at a time: a Web Lock per workspace), which one shows, the frames' commands, and requests to a frame (save before
@@ -17,22 +21,48 @@ export class WorkspaceWindowController {
   private frameRemoval = new Map<string, () => void>();
   private releases = new Map<string, () => void>();
   private readyFrames = new Set<string>();
+  private failedFrames = new Map<string, string>();
   private dirtyIds = new Set<string>();
-  private waiting = new Map<string, () => void>();
+  private waiting = new Map<string, Set<FrameWaiter>>();
   private tail = Promise.resolve();
   private disposed = false;
   private restarting = false;
+  private readonly timeouts: Required<ControllerTimeouts>;
   /** Other tabs of this browser, for a workspace one of them holds. */
   private navigation = new BroadcastChannel("talyx-workspace-frames");
-  constructor(private readonly ui: { show(view: View): void; close(id: string): Promise<void>; fail(message: string, retry?: () => void): void }) {}
+  constructor(
+    private readonly ui: { show(view: View): void; close(id: string): Promise<void>; fail(message: string, retry?: () => void): void },
+    timeouts?: ControllerTimeouts,
+  ) {
+    this.timeouts = { ...DEFAULT_TIMEOUTS, ...timeouts };
+  }
 
   private set(patch: Partial<View>): void { this.view = { ...this.view, ...patch }; this.ui.show(this.view); }
   fail(reason: unknown): void { this.ui.fail(reason instanceof Error ? reason.message : String((reason as { message?: unknown })?.message ?? reason)); }
   private post(target: Window | null | undefined, message: object): void { target?.postMessage({ channel, ...message }, location.origin); }
 
+  private settleWaiters(id: string, error?: Error): void {
+    const waiters = this.waiting.get(id);
+    if (!waiters) return;
+    this.waiting.delete(id);
+    for (const waiter of waiters) {
+      if (error) waiter.reject(error);
+      else waiter.resolve();
+    }
+  }
+
+  frameFailed(id: string, reason?: string): void {
+    const message = reason?.trim() || t("Workspace failed to load.");
+    this.failedFrames.set(id, message);
+    this.settleWaiters(id, new Error(message));
+  }
+
   frame(id: string, element: HTMLIFrameElement | null): void {
     if (element) { this.frames.set(id, element); return; }
-    this.frames.delete(id); this.frameRemoval.get(id)?.(); this.frameRemoval.delete(id);
+    this.frames.delete(id);
+    this.failedFrames.delete(id);
+    this.settleWaiters(id, new Error(t("Workspace frame closed.")));
+    this.frameRemoval.get(id)?.(); this.frameRemoval.delete(id);
   }
   /** The open workspaces, again; each frame and the home window are told. */
   async refresh(): Promise<OpenWorkspace[]> {
@@ -69,11 +99,16 @@ export class WorkspaceWindowController {
       if (window.talyxDesktop) { await window.talyxDesktop.openWorkspaceWindow(id); return; }
       throw new Error(t("This workspace is open in another window."));
     }
-    if (!this.view.owned.includes(id)) this.set({ owned: [...this.view.owned, id] });
+    if (!this.view.owned.includes(id)) {
+      this.failedFrames.delete(id);
+      this.set({ owned: [...this.view.owned, id] });
+    }
     this.select(id);
   }
   private letGo(id: string): void {
     this.readyFrames.delete(id);
+    this.failedFrames.delete(id);
+    this.settleWaiters(id, new Error(t("Workspace frame closed.")));
     this.releases.get(id)?.(); this.releases.delete(id);
     if (this.view.active === id) this.select(null);
   }
@@ -86,6 +121,31 @@ export class WorkspaceWindowController {
       this.set({ owned: this.view.owned.filter(item => item !== id) });
     });
   }
+  private handleNotification(command: { kind: "ready"; id: string } | { kind: "failed"; id: string; reason?: string } | { kind: "dirty"; id: string; dirty: boolean }): OpenWorkspace[] {
+    if (command.kind === "ready") {
+      this.failedFrames.delete(command.id);
+      this.readyFrames.add(command.id);
+      this.settleWaiters(command.id);
+      this.post(this.frames.get(command.id)?.contentWindow, {
+        opened: this.view.opened,
+        displayed: this.view.active === command.id,
+        dirtyIds: [...this.dirtyIds],
+      });
+      return this.view.opened;
+    }
+    if (command.kind === "failed") {
+      this.frameFailed(command.id, command.reason);
+      return this.view.opened;
+    }
+    const had = this.dirtyIds.has(command.id);
+    if (command.dirty) this.dirtyIds.add(command.id); else this.dirtyIds.delete(command.id);
+    if (had !== command.dirty) {
+      const dirtyIds = [...this.dirtyIds];
+      this.post(window, { opened: this.view.opened, dirtyIds });
+      for (const frame of this.frames.values()) this.post(frame.contentWindow, { opened: this.view.opened, dirtyIds });
+    }
+    return this.view.opened;
+  }
   private async execute(command: Command): Promise<OpenWorkspace[]> {
     const platform = platformRuntime().platform;
     if (command.kind === "open") {
@@ -94,23 +154,11 @@ export class WorkspaceWindowController {
       if (existing) { await this.claim(existing.workspaceId); return this.refresh(); }
       const record = await platform["workspace.open"]({
         ...(command.presentation ? { workspaceId: command.presentation.workspaceId, presentation: JSON.parse(JSON.stringify(command.presentation)) } : {}),
-        snapshotId: command.snapshotId, name: command.name,
+        snapshotId: command.snapshotId, name: command.name, show: false,
       });
       await this.claim(record.workspaceId);
     } else if (command.kind === "select") await this.claim(command.id);
-    else if (command.kind === "ready") {
-      this.readyFrames.add(command.id); this.waiting.get(command.id)?.(); this.waiting.delete(command.id);
-      this.post(this.frames.get(command.id)!.contentWindow, { displayed: this.view.active === command.id, dirtyIds: [...this.dirtyIds] });
-    } else if (command.kind === "dirty") {
-      const had = this.dirtyIds.has(command.id);
-      if (command.dirty) this.dirtyIds.add(command.id); else this.dirtyIds.delete(command.id);
-      if (had !== command.dirty) {
-        const dirtyIds = [...this.dirtyIds];
-        this.post(window, { opened: this.view.opened, dirtyIds });
-        for (const frame of this.frames.values()) this.post(frame.contentWindow, { opened: this.view.opened, dirtyIds });
-      }
-      return this.view.opened;
-    } else if (command.kind === "detach") {
+    else if (command.kind === "detach") {
       await this.removeFrame(command.id);
       return this.view.opened;
     } else if (command.kind === "close") await this.ui.close(command.id);
@@ -126,38 +174,186 @@ export class WorkspaceWindowController {
     }
     return this.refresh();
   }
-  /** Asks the frame of a workspace this window holds; answers whether it has unsaved changes. */
-  private async reveal(id: string, request: FrameRequest): Promise<boolean> {
-    if (!this.readyFrames.has(id)) await new Promise<void>(resolve => this.waiting.set(id, resolve));
-    const frame = this.frames.get(id)!;
-    const requestId = crypto.randomUUID();
+  private waitForReady(id: string): Promise<void> {
+    if (this.readyFrames.has(id)) return Promise.resolve();
+    const failed = this.failedFrames.get(id);
+    if (failed !== undefined) return Promise.reject(new Error(failed));
+    return new Promise<void>((resolve, reject) => {
+      let waiters = this.waiting.get(id);
+      if (!waiters) { waiters = new Set(); this.waiting.set(id, waiters); }
+      const waiter: FrameWaiter = {
+        resolve: () => { clearTimeout(timer); resolve(); },
+        reject: error => { clearTimeout(timer); reject(error); },
+      };
+      const timer = setTimeout(() => {
+        waiters!.delete(waiter);
+        if (!waiters!.size) this.waiting.delete(id);
+        reject(new Error(t("Workspace did not finish loading in time.")));
+      }, this.timeouts.readyMs);
+      waiters.add(waiter);
+    });
+  }
+
+  private presentationUnsaved(id: string): boolean {
+    const record = this.view.opened.find(item => item.workspaceId === id);
+    return Boolean(record?.presentation && unsaved(record.presentation));
+  }
+
+  private knownUnsaved(id: string): boolean {
+    return this.dirtyIds.has(id) || this.presentationUnsaved(id);
+  }
+
+  private async lockedElsewhere(id: string): Promise<boolean> {
+    if (typeof navigator === "undefined" || !navigator.locks || typeof navigator.locks.query !== "function") return false;
+    try {
+      const state = await navigator.locks.query();
+      return Boolean(state.held?.some(lock => lock.name === "talyx-workspace:" + id));
+    } catch {
+      return false;
+    }
+  }
+
+  private broadcastRequest(id: string, request: FrameRequest): Promise<boolean> {
+    const nonBlocking = request.workspaceAction === "status" || request.flush === true;
+    const timeoutMs = request.workspaceAction === "save" ? this.timeouts.saveMs : this.timeouts.remoteMs;
     return new Promise<boolean>((resolve, reject) => {
+      const requestId = crypto.randomUUID();
+      const finish = () => {
+        clearTimeout(timer);
+        this.navigation.removeEventListener("message", receive);
+      };
       const receive = (event: MessageEvent) => {
-        if (event.origin !== location.origin || event.source !== frame.contentWindow || event.data?.channel !== channel || event.data.requestId !== requestId) return;
-        window.removeEventListener("message", receive);
+        if (event.data.requestId !== requestId || event.data.request) return;
+        finish();
         if (event.data.error) reject(new Error(event.data.error)); else resolve(event.data.unsaved);
       };
+      const timer = setTimeout(() => {
+        finish();
+        if (nonBlocking) resolve(request.workspaceAction === "status" ? this.knownUnsaved(id) : false);
+        else reject(new Error(t("Workspace did not respond in time.")));
+      }, timeoutMs);
+      this.navigation.addEventListener("message", receive);
+      this.navigation.postMessage({ id, request, requestId });
+    });
+  }
+
+  /** Asks the frame of a workspace this window holds; answers whether it has unsaved changes. */
+  private async reveal(id: string, request: FrameRequest): Promise<boolean> {
+    const nonBlocking = request.workspaceAction === "status" || request.flush === true;
+    const fallbackStatus = () => (request.workspaceAction === "status" ? this.knownUnsaved(id) : false);
+    if (!this.readyFrames.has(id)) {
+      try {
+        await this.waitForReady(id);
+      } catch (error) {
+        if (nonBlocking) return fallbackStatus();
+        throw error;
+      }
+    }
+    const frame = this.frames.get(id);
+    if (!frame?.contentWindow) {
+      if (nonBlocking) return fallbackStatus();
+      throw new Error(t("Workspace frame is unavailable."));
+    }
+    const requestId = crypto.randomUUID();
+    const timeoutMs = request.workspaceAction === "save" ? this.timeouts.saveMs : this.timeouts.replyMs;
+    return new Promise<boolean>((resolve, reject) => {
+      const finish = () => {
+        clearTimeout(timer);
+        window.removeEventListener("message", receive);
+      };
+      const receive = (event: MessageEvent) => {
+        if (event.origin !== location.origin || event.source !== frame.contentWindow || event.data?.channel !== channel || event.data.requestId !== requestId) return;
+        finish();
+        if (event.data.error) reject(new Error(event.data.error)); else resolve(event.data.unsaved);
+      };
+      const timer = setTimeout(() => {
+        finish();
+        if (nonBlocking) resolve(fallbackStatus());
+        else reject(new Error(t("Workspace did not respond in time.")));
+      }, timeoutMs);
       window.addEventListener("message", receive);
       this.post(frame.contentWindow, { requestId, ...request });
     });
   }
   /** Asks a workspace's frame, here or in the tab that holds it. */
-  async request(id: string, request: FrameRequest): Promise<boolean> {
+  async request(id: string, request: FrameRequest, options?: { claimIfUnowned?: boolean }): Promise<boolean> {
+    if (this.releases.has(id)) {
+      if (request.notificationNavigation) this.select(id);
+      return this.reveal(id, request);
+    }
+    if (await this.lockedElsewhere(id)) return this.broadcastRequest(id, request);
+    const claimIfUnowned = options?.claimIfUnowned ?? true;
+    if (!claimIfUnowned) {
+      if (request.workspaceAction === "status") return this.knownUnsaved(id);
+      if (request.flush) return false;
+    }
     await this.claim(id);
     if (this.releases.has(id)) return this.reveal(id, request);
-    return new Promise<boolean>((resolve, reject) => {
+    return this.broadcastRequest(id, request);
+  }
+  private broadcastFocus(id: string): Promise<boolean> {
+    return new Promise<boolean>(resolve => {
       const requestId = crypto.randomUUID();
-      const receive = (event: MessageEvent) => {
-        if (event.data.requestId !== requestId || event.data.request) return;
+      const finish = (ok: boolean) => {
+        clearTimeout(timer);
         this.navigation.removeEventListener("message", receive);
-        if (event.data.error) reject(new Error(event.data.error)); else resolve(event.data.unsaved);
+        resolve(ok);
       };
+      const receive = (event: MessageEvent) => {
+        if (event.data?.requestId !== requestId || event.data?.focusWorkspaceId) return;
+        finish(Boolean(event.data?.focused));
+      };
+      const timer = setTimeout(() => finish(false), this.timeouts.remoteMs);
       this.navigation.addEventListener("message", receive);
-      this.navigation.postMessage({ id, request, requestId });
+      this.navigation.postMessage({ focusWorkspaceId: id, requestId });
     });
   }
-  private async navigate(target: PanelNavigation): Promise<void> {
-    await platformRuntime().platform["workspace.open"]({ workspaceId: target.workspaceId });
+
+  /** Mounts and focuses an open workspace here, or opens it in a separate window when requested by the Host. */
+  async focusWorkspace(id: string, newWindow = false): Promise<{ detached: boolean }> {
+    await this.refresh();
+    if (newWindow) {
+      if (this.releases.has(id)) {
+        await this.execute({ kind: "new-window", id });
+        return { detached: true };
+      }
+      if (await this.lockedElsewhere(id)) {
+        if (window.talyxDesktop) {
+          await window.talyxDesktop.openWorkspaceWindow(id);
+        } else {
+          await this.broadcastFocus(id);
+        }
+        return { detached: false };
+      }
+      if (window.talyxDesktop) {
+        await window.talyxDesktop.openWorkspaceWindow(id);
+        return { detached: false };
+      }
+      const url = new URL(location.href);
+      url.searchParams.set("workspaceId", id);
+      window.open(url.href, "_blank");
+      return { detached: false };
+    }
+    try {
+      await this.claim(id);
+    } catch (error) {
+      if (!window.talyxDesktop && await this.broadcastFocus(id)) return { detached: false };
+      throw error;
+    }
+    if (this.releases.has(id) && typeof requestAnimationFrame === "function") {
+      await new Promise<void>(resolve => {
+        let done = false;
+        const finish = () => { if (!done) { done = true; clearTimeout(timer); resolve(); } };
+        const timer = setTimeout(finish, 100);
+        requestAnimationFrame(finish);
+      });
+    }
+    return { detached: false };
+  }
+
+  async navigate(target: PanelNavigation): Promise<void> {
+    if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("talyx:settings-close"));
+    await platformRuntime().platform["workspace.open"]({ workspaceId: target.workspaceId, show: false });
     await this.refresh();
     await this.request(target.workspaceId, { notificationNavigation: target });
     if (window.talyxDesktop) await window.talyxDesktop.openWorkspaceWindow(target.workspaceId);
@@ -208,9 +404,26 @@ export class WorkspaceWindowController {
     // This window owns navigation; workspace panels live in its frames.
     runtime.kernel.displayed.set(false);
     runtime.bridge.onHostRestart = () => this.reloadKeepingUnsaved();
+    if (runtime.bridge.windowActions) {
+      runtime.bridge.windowActions.focus_workspace = async input => {
+        const { workspaceId, newWindow } = input as { workspaceId: string; newWindow?: boolean };
+        return await this.focusWorkspace(workspaceId, Boolean(newWindow));
+      };
+    }
+    const stopReconnect = runtime.bridge.onReconnect?.(() => {
+      void runtime.platform["workspace.register_shell"]?.({}).catch(reason => this.fail(reason));
+      void this.refresh().catch(reason => this.fail(reason));
+    });
     this.navigation.onmessage = event => {
-      const { id, request, requestId } = event.data as { id: string; request?: FrameRequest; requestId: string };
-      if (!request || !this.releases.has(id)) return;
+      const data = event.data as { id?: string; request?: FrameRequest; requestId?: string; focusWorkspaceId?: string };
+      if (data.focusWorkspaceId && data.requestId) {
+        if (!this.releases.has(data.focusWorkspaceId)) return;
+        this.select(data.focusWorkspaceId);
+        this.navigation.postMessage({ requestId: data.requestId, focused: true });
+        return;
+      }
+      const { id, request, requestId } = data;
+      if (!id || !request || !requestId || !this.releases.has(id)) return;
       if (request.notificationNavigation) this.select(id);
       void this.reveal(id, request).then(unsaved => this.navigation.postMessage({ requestId, unsaved }), reason => this.navigation.postMessage({ requestId, error: String(reason) }));
     };
@@ -220,6 +433,11 @@ export class WorkspaceWindowController {
       if (event.data.restart) { void this.reloadKeepingUnsaved(); return; }
       if (!event.data.command) return;
       const { command, requestId } = event.data as { command: Command; requestId: string };
+      if (command.kind === "ready" || command.kind === "failed" || command.kind === "dirty") {
+        try { this.post(event.source as Window, { requestId, opened: this.handleNotification(command) }); }
+        catch (reason) { this.fail(reason); this.post(event.source as Window, { requestId, error: reason instanceof Error ? reason.message : String(reason) }); }
+        return;
+      }
       this.tail = this.tail.then(async () => {
         try { this.post(event.source as Window, { requestId, opened: await this.execute(command) }); }
         catch (reason) { this.fail(reason); this.post(event.source as Window, { requestId, error: reason instanceof Error ? reason.message : String(reason) }); }
@@ -236,6 +454,8 @@ export class WorkspaceWindowController {
     let stopped = false;
     void (async () => {
       await runtime.ready();
+      if (stopped) return;
+      await runtime.platform["workspace.register_shell"]?.({});
       if (stopped) return;
       const records = await this.refresh();
       if (stopped) return;
@@ -256,7 +476,7 @@ export class WorkspaceWindowController {
         }
       } catch { /* storage unavailable */ }
       if (requested && !records.some(record => record.workspaceId === requested)) {
-        await runtime.platform["workspace.open"]({ workspaceId: requested });
+        await runtime.platform["workspace.open"]({ workspaceId: requested, show: false });
         await this.refresh();
       }
       const id = requested ?? (reloadPlace === "shell" ? undefined : records.at(-1)?.workspaceId);
@@ -265,8 +485,10 @@ export class WorkspaceWindowController {
     return () => {
       stopped = true;
       this.disposed = true;
+      if (runtime.bridge.windowActions) delete runtime.bridge.windowActions.focus_workspace;
       window.removeEventListener("message", receive);
       window.removeEventListener("talyx-desktop-ready", desktopReady); releaseDesktop?.();
+      stopReconnect?.();
       this.navigation.onmessage = null;
       for (const subscription of subscriptions) void subscription.then(value => value.close());
       for (const release of this.releases.values()) release();

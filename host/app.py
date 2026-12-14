@@ -4,6 +4,7 @@ it runs no module code."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import functools
 import itertools
@@ -14,12 +15,15 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from talyx_sdk import i18n, memory, stall, upgrade, wire
+import aiohttp
+from talyx_sdk import i18n, memory, network, stall, upgrade, wire
 from talyx_sdk.contract import build
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
@@ -39,7 +43,7 @@ from .platform import services
 from .records import CallLog, Runs, Tasks
 from .secrets import Secrets
 from .settings import GLOBAL, Settings
-from .supervisor import ModuleProcess, Supervisor
+from .supervisor import ModuleEndpoint, ModuleProcess, Supervisor
 from .updates import Updates, installed_dependencies, update_folder
 from .workspaces import Workspaces, panel_modules
 
@@ -78,6 +82,15 @@ PLATFORM_FORMAT = 2
 PLATFORM_FORMAT_STEPS: dict = {2: separate_installed_modules}
 # How long a module may take to be ready for, and then to do, its part of copying a workspace.
 COPY_SECONDS = 60.0
+WINDOW_CALL_SECONDS = 30.0
+WINDOW_SAVE_SECONDS = 60.0
+FOCUS_WORKSPACE_SECONDS = 15.0
+PROXY_SETTING_KEYS = frozenset({"proxyMode", "proxyProtocol", "proxyHost", "proxyPort", "proxyUsername"})
+PROXY_PASSWORD_SECRET = "network.proxy.password"
+PROXY_TEST_PROBES = (
+    "https://www.gstatic.com/generate_204",
+    "https://cp.cloudflare.com/generate_204",
+)
 
 
 @dataclass
@@ -93,6 +106,7 @@ class HostConfig:
     desktop_token: str | None = field(default=None, repr=False)
     desktop: bool = False                         # run for the desktop app: apply the machine's General settings
     web_dist: Path | None = None                  # compiled frontend directory served directly in non-dev mode
+    register_toast_aumid: bool = False            # register HKCU AppUserModelId for real launches only (never tests/trials)
 
 
 class PlatformEndpoint(Endpoint):
@@ -223,6 +237,7 @@ class Host:
         for version in upgrade.bring_up_to_date_now(data / "platform", PLATFORM_FORMAT, steps):
             log.info("Platform data brought up to format %s", version)
         self.instance = secrets.token_hex(8)
+        self.boot_id = uuid4().hex
         self.catalog = Catalog(config.official_root, config.user_dir / INSTALLED_MODULES,
                                data / "platform" / "modules.json", data / "platform" / "environments")
         self.catalog_version = 0
@@ -232,6 +247,7 @@ class Host:
         self.internal = InternalEndpoint(self)
         self.asked: dict[str, tuple[ModuleProcess, asyncio.Future]] = {}
         self.sessions: dict[str, Endpoint] = {}
+        self.shell_sessions: list[str] = []
         self.workspaces = Workspaces(data / "platform", config.user_dir / "workspaces",
                                      (data.resolve(), self.catalog.installed_root.resolve()))
         self.settings = Settings(data / "platform" / "settings.json", self.setting_declarations,
@@ -240,10 +256,11 @@ class Host:
         self.runs = Runs(lambda: f"http://127.0.0.1:{self.config.port}/api/runs/call", self.calls)
         self.secrets = Secrets(data, config.secrets_store)
         self.notifications = NotificationService(data / "platform" / "notifications", ChannelSecrets(self.secrets))
-        self.toasts = Toasts()
+        self.toasts = Toasts(register_aumid=config.register_toast_aumid)
         self.click_listeners: set[asyncio.Queue] = set()
+        self.banner_listeners: set[asyncio.Queue] = set()
         self.supervisor = Supervisor(self.router, config.platform_root, self.check_workspace, self.process_changed,
-                                     self.module_frame)
+                                     self.module_frame, on_connected=self.on_module_connected)
         # Shared by every module: request-limit domains and cooldowns of remote APIs several modules call.
         self.supervisor.environment["TALYX_SHARED_DIR"] = str(data / "shared")
         self.supervisor.module_data = data / "modules"
@@ -258,13 +275,287 @@ class Host:
         self.platform_contract = build(platform.module)
         services.HOST = self
         i18n.configure(platform_locale_files(), self.language())
+        self._proxy_password: str | None = self.secrets.read("platform", PROXY_PASSWORD_SECRET)
+        self._apply_network_policy(broadcast=False)
         self.updates = Updates(lambda: self.settings.read("platform", GLOBAL, ["checkForUpdates"])["values"]["checkForUpdates"]["value"],
                                update_folder(data), fresh=fresh, dependencies=installed_dependencies())
         self.update_checks: asyncio.Task | None = None
+        self.settings.validators.append(self._validate_settings_write)
         self.settings.observers.append(self.settings_changed)
 
     def language(self) -> str:
         return self.settings.read("platform", GLOBAL, ["language"])["values"]["language"]["value"]
+
+    def _raw_proxy_settings(self) -> dict[str, Any]:
+        values = self.settings.read("platform", GLOBAL, sorted(PROXY_SETTING_KEYS))["values"]
+        return {
+            "mode": values["proxyMode"]["value"],
+            "protocol": values["proxyProtocol"]["value"],
+            "host": values["proxyHost"]["value"],
+            "port": values["proxyPort"]["value"],
+            "username": values["proxyUsername"]["value"],
+        }
+
+    def network_policy_payload(self) -> dict[str, Any]:
+        cfg = self._raw_proxy_settings()
+        return {**cfg, "password": self._proxy_password}
+
+    def _validate_settings_write(self, module: str, workspace_id: str, values: dict[str, Any]) -> None:
+        if module != "platform" or workspace_id != GLOBAL or not (PROXY_SETTING_KEYS & values.keys()):
+            return
+        current = self._raw_proxy_settings()
+        merged = {
+            "mode": values["proxyMode"] if "proxyMode" in values else current["mode"],
+            "protocol": values["proxyProtocol"] if "proxyProtocol" in values else current["protocol"],
+            "host": values["proxyHost"] if "proxyHost" in values else current["host"],
+            "port": values["proxyPort"] if "proxyPort" in values else current["port"],
+            "username": values["proxyUsername"] if "proxyUsername" in values else current["username"],
+            "password": self._proxy_password,
+        }
+        try:
+            network.validate_proxy_policy(network.normalize_proxy_policy(merged))
+        except network.NetworkConfigurationError as exc:
+            raise ContractError("invalid_input", str(exc)) from exc
+
+    def _apply_network_policy(self, *, broadcast: bool = True) -> None:
+        payload = self.network_policy_payload()
+        try:
+            network.set_global_proxy_policy(payload)
+        except network.NetworkConfigurationError as exc:
+            log.warning("Global network proxy configuration invalid: %s", exc)
+            network.set_global_proxy_policy_error(str(exc))
+        network.retire_network_connections()
+        if broadcast:
+            encoded = wire.encode(payload)
+            for process in self.supervisor.processes.values():
+                if process.endpoint is not None:
+                    process.endpoint.deliver({"t": "network_policy"}, encoded)
+
+    def on_module_connected(self, process: ModuleProcess) -> None:
+        if process.endpoint is not None:
+            process.endpoint.deliver({"t": "network_policy"}, wire.encode(self.network_policy_payload()))
+
+    async def read_proxy_settings(self) -> dict[str, Any]:
+        cfg = self._raw_proxy_settings()
+        return {**cfg, "passwordConfigured": bool(self._proxy_password)}
+
+    async def configure_proxy(self, values: dict[str, Any]) -> dict[str, Any]:
+        current = self._raw_proxy_settings()
+        mode = values["mode"]
+        raw_protocol = values.get("protocol")
+        protocol = current["protocol"] if raw_protocol is None else raw_protocol
+        raw_host = values.get("host")
+        host = current["host"] if raw_host is None else (raw_host.strip() if isinstance(raw_host, str) else raw_host)
+        raw_port = values.get("port")
+        port = current["port"] if raw_port is None else raw_port
+        raw_username = values.get("username")
+        username = current["username"] if raw_username is None else (
+            raw_username.strip() if isinstance(raw_username, str) else raw_username
+        )
+        clear_password = bool(values.get("clearPassword", False))
+        has_password_update = clear_password or ("password" in values and values["password"] is not None)
+        next_password = None if clear_password else (
+            values["password"] if "password" in values and values["password"] else (
+                None if "password" in values and values["password"] == "" else self._proxy_password
+            )
+        )
+        try:
+            validated = network.validate_proxy_policy(network.ProxyPolicy(
+                mode=mode,
+                protocol=protocol,
+                host=host,
+                port=port,
+                username=username,
+                password=next_password,
+            ))
+        except network.NetworkConfigurationError as exc:
+            raise ContractError("invalid_input", str(exc)) from exc
+        patch = {
+            "proxyMode": validated.mode,
+            "proxyProtocol": validated.protocol,
+            "proxyHost": validated.host if validated.mode == "custom" else host,
+            "proxyPort": validated.port if validated.mode == "custom" else port,
+            "proxyUsername": validated.username if validated.mode == "custom" else username,
+        }
+        # Validate every field against settings schema before touching credential storage.
+        self.settings.validate_write("platform", GLOBAL, patch)
+        if has_password_update:
+            await asyncio.to_thread(self.secrets.write, "platform", PROXY_PASSWORD_SECRET, next_password)
+            self._proxy_password = next_password
+        await self.settings.write("platform", GLOBAL, patch)
+        return await self.read_proxy_settings()
+
+    async def test_proxy(self, values: dict[str, Any]) -> dict[str, Any]:
+        current = self._raw_proxy_settings()
+        raw_mode = values.get("mode")
+        mode = current["mode"] if raw_mode is None else raw_mode
+        raw_protocol = values.get("protocol")
+        protocol = current["protocol"] if raw_protocol is None else raw_protocol
+        raw_host = values.get("host")
+        host = current["host"] if raw_host is None else (raw_host.strip() if isinstance(raw_host, str) else raw_host)
+        raw_port = values.get("port")
+        port = current["port"] if raw_port is None else raw_port
+        raw_username = values.get("username")
+        username = current["username"] if raw_username is None else (
+            raw_username.strip() if isinstance(raw_username, str) else raw_username
+        )
+        clear_password = bool(values.get("clearPassword", False))
+        if clear_password:
+            password = None
+        elif "password" in values and values["password"] is not None:
+            password = values["password"] or None
+        else:
+            password = self._proxy_password
+        try:
+            policy = network.validate_proxy_policy(network.ProxyPolicy(
+                mode=mode,
+                protocol=protocol,
+                host=host,
+                port=port,
+                username=username,
+                password=password,
+            ))
+        except network.NetworkConfigurationError as exc:
+            return {
+                "ok": False,
+                "mode": mode if mode in ("system", "custom", "direct") else "system",
+                "route": None,
+                "latencyMs": None,
+                "status": None,
+                "errorCode": "config_error",
+                "message": str(exc),
+            }
+        custom_url = values.get("url")
+        if custom_url:
+            if not isinstance(custom_url, str) or not custom_url.startswith(("http://", "https://")):
+                raise ContractError("invalid_input", t("Probe URL must start with http:// or https://"))
+            probes = (custom_url,)
+        else:
+            probes = PROXY_TEST_PROBES
+
+        def resolver(target_url: str) -> network.ProxyRoute:
+            return network.resolve_proxy_policy(policy, target_url)
+
+        last_error: dict[str, Any] | None = None
+        async with network.system_client_session(
+            timeout=aiohttp.ClientTimeout(total=8),
+            public_only=bool(custom_url),
+            route_resolver=resolver,
+        ) as session:
+            for probe_url in probes:
+                try:
+                    route = await asyncio.to_thread(resolver, probe_url)
+                except network.NetworkConfigurationError as exc:
+                    return {
+                        "ok": False,
+                        "mode": policy.mode,
+                        "route": None,
+                        "latencyMs": None,
+                        "status": None,
+                        "errorCode": "config_error",
+                        "message": str(exc),
+                    }
+                route_label = route.proxy or "direct"
+                started = time.perf_counter()
+                try:
+                    async with session.get(probe_url, allow_redirects=False) as response:
+                        await response.read()
+                        if response.status == 407:
+                            return {
+                                "ok": False,
+                                "mode": policy.mode,
+                                "route": route.proxy,
+                                "latencyMs": None,
+                                "status": 407,
+                                "errorCode": "proxy_auth_failed",
+                                "message": t("Proxy authentication failed. Check username and password."),
+                            }
+                        latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+                        if 200 <= response.status < 400:
+                            return {
+                                "ok": True,
+                                "mode": policy.mode,
+                                "route": route_label,
+                                "latencyMs": latency_ms,
+                                "status": response.status,
+                                "errorCode": None,
+                                "message": t("Connected ({ms} ms)", ms=latency_ms),
+                            }
+                        last_error = {
+                            "ok": False,
+                            "mode": policy.mode,
+                            "route": route_label,
+                            "latencyMs": latency_ms,
+                            "status": response.status,
+                            "errorCode": "network_error",
+                            "message": t(
+                                "Probe returned HTTP {status} via {route}.",
+                                status=response.status,
+                                route=route.proxy or t("direct connection"),
+                            ),
+                        }
+                        continue
+                except (aiohttp.ClientError, TimeoutError, OSError, network.NetworkConfigurationError) as exc:
+                    kind = network.classify_proxy_error(exc)
+                    if kind == "config_error":
+                        return {
+                            "ok": False,
+                            "mode": policy.mode,
+                            "route": route.proxy,
+                            "latencyMs": None,
+                            "status": None,
+                            "errorCode": "config_error",
+                            "message": str(exc),
+                        }
+                    if kind == "proxy_auth_failed":
+                        return {
+                            "ok": False,
+                            "mode": policy.mode,
+                            "route": route.proxy,
+                            "latencyMs": None,
+                            "status": 407,
+                            "errorCode": "proxy_auth_failed",
+                            "message": t("Proxy authentication failed. Check username and password."),
+                        }
+                    if kind == "proxy_unreachable":
+                        return {
+                            "ok": False,
+                            "mode": policy.mode,
+                            "route": route.proxy,
+                            "latencyMs": None,
+                            "status": None,
+                            "errorCode": "proxy_unreachable",
+                            "message": t("Cannot connect to proxy {proxy}. Check that the proxy is running and the port is open.", proxy=route.proxy or ""),
+                        }
+                    if isinstance(exc, TimeoutError):
+                        last_error = {
+                            "ok": False,
+                            "mode": policy.mode,
+                            "route": route_label,
+                            "latencyMs": None,
+                            "status": None,
+                            "errorCode": "timeout",
+                            "message": t("Connection timed out via {route}.", route=route.proxy or t("direct connection")),
+                        }
+                    else:
+                        last_error = {
+                            "ok": False,
+                            "mode": policy.mode,
+                            "route": route_label,
+                            "latencyMs": None,
+                            "status": None,
+                            "errorCode": "network_error",
+                            "message": t("Connection failed via {route}.", route=route.proxy or t("direct connection")),
+                        }
+        return last_error or {
+            "ok": False,
+            "mode": policy.mode,
+            "route": None,
+            "latencyMs": None,
+            "status": None,
+            "errorCode": "network_error",
+            "message": t("Connection failed."),
+        }
 
     def settings_changed(self, module: str, workspace_id: str, keys: list[str]) -> None:
         # Module processes follow the setting themselves; a process started from now on starts in it.
@@ -272,6 +563,8 @@ class Host:
             i18n.set_language(self.language())
         if module == "platform" and "checkForUpdates" in keys and self.update_checks is not None and self.updates.enabled():
             asyncio.get_running_loop().create_task(self.updates.check())
+        if module == "platform" and PROXY_SETTING_KEYS.intersection(keys):
+            self._apply_network_policy(broadcast=True)
 
     # ── starting and stopping ────────────────────────────────────────────
 
@@ -286,6 +579,7 @@ class Host:
             # Only the desktop app looks for a newer version by itself (the installed TALYX always runs as it).
             self.update_checks = asyncio.create_task(self.updates.run())
         self.catalog.discover()
+        self.mcp.refresh_instructions()
         for skipped, reason in self.catalog.skipped.items():
             log.warning("Module %s is not loaded: %s", skipped, reason.problem)
         await self.supervisor.listen()
@@ -348,8 +642,11 @@ class Host:
 
     async def close(self) -> None:
         memory.restore(getattr(self, "collector", None))
-        if self.update_checks is not None:
-            self.update_checks.cancel()
+        for task in (self.update_checks, self.updates.checking, self.updates.downloading):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
         self.router.end_streams("platform.", ContractError("unavailable", t("TALYX is closing")))
         await self.supervisor.stop_all()
         await self.calls.written()
@@ -639,6 +936,7 @@ class Host:
 
     def modules_changed(self) -> None:
         self.catalog_version += 1
+        self.mcp.refresh_instructions()
         for queue in self.change_listeners:
             queue.put_nowait(None)
         for process in self.supervisor.processes.values():
@@ -795,6 +1093,12 @@ class Host:
             self.workspaces.closing.discard(workspace_id)
             raise
         await self.workspaces.closed(workspace_id)
+        subscribers = {
+            sub.origin for sub in self.router.subscriptions.values()
+            if sub.capability == "platform.workspace.changes" and isinstance(sub.origin, ModuleEndpoint)
+        }
+        if subscribers:
+            await asyncio.gather(*(endpoint.flush() for endpoint in subscribers), return_exceptions=True)
 
     async def copy_workspace(self, workspace_id: str, name: str | None) -> dict:
         """Copy a saved workspace, open or not: its settings, its folder and what each module keeps for it go to a new
@@ -854,14 +1158,131 @@ class Host:
 
     # ── the window ───────────────────────────────────────────────────────
 
-    async def window_call(self, caller: dict, action: str, value) -> Any:
+    def register_shell(self, session: str) -> None:
+        if session not in self.sessions:
+            return
+        if session in self.shell_sessions:
+            self.shell_sessions.remove(session)
+        self.shell_sessions.append(session)
+
+    def unregister_shell(self, session: str) -> None:
+        if session in self.shell_sessions:
+            self.shell_sessions.remove(session)
+
+    def live_shell_session(self) -> tuple[str, Endpoint] | None:
+        for session in reversed(self.shell_sessions):
+            endpoint = self.sessions.get(session)
+            if endpoint is not None:
+                return session, endpoint
+        return None
+
+    async def window_call(self, caller: dict, action: str, value, *, timeout: float = WINDOW_CALL_SECONDS) -> Any:
         """Run one of the window's own actions (panels, layout) in the window showing the caller's workspace."""
         workspace = caller.get("workspaceId")
         session = self.workspaces.window_of(workspace) if workspace else caller.get("session")
         endpoint = self.sessions.get(session) if session else None
         if endpoint is None:
             raise ContractError("ui_required", t("No window shows this workspace"))
-        return await self.internal.call(caller, f"platform.{action}", value, endpoint=endpoint)
+        try:
+            return await asyncio.wait_for(
+                self.internal.call(caller, f"platform.{action}", value, endpoint=endpoint),
+                timeout,
+            )
+        except TimeoutError as exc:
+            raise ContractError("unavailable", t("The workspace window did not respond in time")) from exc
+
+    async def focus_workspace(
+        self,
+        caller: dict,
+        workspace_id: str,
+        *,
+        new_window: bool = False,
+        timeout: float = FOCUS_WORKSPACE_SECONDS,
+    ) -> dict:
+        """Mount and bring an open workspace to the foreground via a live shell host window, then wait until its
+        workspace frame registers via workspace.shown."""
+        self.workspaces.require(workspace_id)
+        shell = self.live_shell_session()
+        if shell is None:
+            raise ContractError("ui_required", t("No TALYX window is open"))
+        _, endpoint = shell
+        previous = self.workspaces.window_of(workspace_id)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        try:
+            focus_result = await asyncio.wait_for(
+                self.internal.call(
+                    caller,
+                    "platform.focus_workspace",
+                    {"workspaceId": workspace_id, "newWindow": new_window},
+                    endpoint=endpoint,
+                ),
+                timeout,
+            )
+        except TimeoutError as exc:
+            raise ContractError("unavailable", t("The TALYX window did not respond in time")) from exc
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise ContractError("unavailable", t("Workspace window did not become ready in time"))
+        detached = bool(focus_result.get("detached", True)) if isinstance(focus_result, dict) else True
+        try:
+            await self.workspaces.wait_shown(
+                workspace_id,
+                remaining,
+                exclude_session=previous if (new_window and detached) else None,
+            )
+        except TimeoutError as exc:
+            raise ContractError("unavailable", t("Workspace window did not become ready in time")) from exc
+        return {"workspaceId": workspace_id, "hasWindow": True}
+
+    async def open_workspace(self, caller: dict, args: dict, *, show: bool = True) -> dict:
+        record = await self.workspaces.open(args)
+        if show and self.live_shell_session() is not None:
+            await self.focus_workspace(caller, record["workspaceId"], new_window=False)
+            record = self.workspaces.open_record(record["workspaceId"])
+        return record
+
+    async def rename_workspace(self, caller: dict, args: dict) -> dict:
+        clean_name = args["name"].strip()
+        if not clean_name:
+            raise ContractError("invalid_input", t("Workspace name cannot be empty"))
+        snapshot_id = args.get("snapshotId")
+        workspace_id = args.get("workspaceId")
+        expected_revision = args.get("expectedRevision")
+        if snapshot_id is not None:
+            return await self.workspaces.rename_saved(
+                snapshot_id,
+                clean_name,
+                expected_revision,
+                workspace_id=workspace_id,
+            )
+        target_ws = workspace_id or caller.get("workspaceId")
+        if not target_ws:
+            raise ContractError("invalid_input", t("Specify a workspaceId or snapshotId to rename"))
+        saved_snap = await self.workspaces.snapshot_id_of(target_ws)
+        if saved_snap is not None:
+            return await self.workspaces.rename_saved(
+                saved_snap,
+                clean_name,
+                expected_revision,
+                workspace_id=target_ws,
+            )
+        self.workspaces.require(target_ws)
+        if expected_revision is not None:
+            raise ContractError("conflict", t("This workspace has not been saved yet"))
+        if self.workspaces.window_of(target_ws) is not None:
+            await self.window_call({**caller, "workspaceId": target_ws}, "rename_workspace", {"name": clean_name})
+        return await self.workspaces.rename_open(target_ws, clean_name)
+
+    async def save_current_workspace(self, caller: dict, args: dict) -> dict:
+        return await self.window_call(caller, "save_workspace", args, timeout=WINDOW_SAVE_SECONDS)
+
+    async def capture_panel(self, caller: dict, args: dict) -> dict:
+        if args.get("activate"):
+            workspace_id = caller.get("workspaceId")
+            if workspace_id and self.live_shell_session() is not None:
+                await self.focus_workspace(caller, workspace_id, new_window=False)
+        return await self.window_call(caller, "capture_panel", args)
 
     # ── data kept for modules ────────────────────────────────────────────
 
@@ -896,17 +1317,61 @@ class Host:
         self._navigation(module_id, caller, value.get("navigation"))
         return await self.notifications.send(module_id, value)
 
+    def module_display_name(self, module_id: str) -> str:
+        if module_id == "platform":
+            return "TALYX"
+        item = self.catalog.modules.get(module_id)
+        return item.manifest["name"] if item is not None else module_id
+
+    def should_show_in_app_banner(self, workspace_id: str | None, module_id: str) -> bool:
+        scope = workspace_id if (workspace_id and workspace_id != GLOBAL and self.workspaces.knows(workspace_id)) else GLOBAL
+        master = self.settings.read("platform", scope, ["inAppNotifications"])["values"]["inAppNotifications"]["value"]
+        if not master:
+            return False
+        global_modules = self.settings.read("platform", GLOBAL, ["inAppModules"])["values"]["inAppModules"]["value"]
+        effective = dict(global_modules) if isinstance(global_modules, dict) else {}
+        if scope != GLOBAL:
+            ws_entry = self.settings.read("platform", scope, ["inAppModules"])["values"]["inAppModules"]
+            if ws_entry["source"] == "workspace" and isinstance(ws_entry["value"], dict):
+                effective.update(ws_entry["value"])
+        return bool(effective.get(module_id, True))
+
     async def toast(self, caller: dict, value: dict) -> None:
         module_id = self.calling_module(caller)
         navigation = value.get("navigation")
         self._navigation(module_id, caller, navigation)
+        workspace_id = caller.get("workspaceId") or (navigation["workspaceId"] if navigation else None)
+        banner_delivered = False
+        if self.banner_listeners and self.should_show_in_app_banner(workspace_id, module_id):
+            banner = {
+                "id": secrets.token_hex(8),
+                "module": module_id,
+                "moduleName": self.module_display_name(module_id),
+                "workspaceId": workspace_id,
+                "title": value["title"],
+                "message": value["message"],
+                "createdAt": datetime.now(UTC).isoformat(),
+                "navigation": navigation,
+            }
+            for queue in list(self.banner_listeners):
+                queue.put_nowait(banner)
+            banner_delivered = True
         activate = None
         if navigation is not None:
             loop, event = asyncio.get_running_loop(), {"id": secrets.token_hex(8), "navigation": navigation}
 
             def activate():
-                loop.call_soon_threadsafe(lambda: [queue.put_nowait(event) for queue in self.click_listeners])
-        await self.toasts.show(value["title"], value["message"], activate=activate)
+                if loop.is_closed():
+                    return
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(lambda: [queue.put_nowait(event) for queue in list(self.click_listeners)])
+        try:
+            await self.toasts.show(value["title"], value["message"], activate=activate, silent=bool(value.get("silent", False)))
+        except ContractError as exc:
+            if banner_delivered:
+                log.warning("Windows toast unavailable (%s); delivered via in-app banner", exc.message)
+                return
+            raise
 
     async def toast_clicks(self):
         queue: asyncio.Queue = asyncio.Queue()
@@ -916,5 +1381,14 @@ class Host:
                 yield await queue.get()
         finally:
             self.click_listeners.discard(queue)
+
+    async def banner_events(self):
+        queue: asyncio.Queue = asyncio.Queue()
+        self.banner_listeners.add(queue)
+        try:
+            while True:
+                yield await queue.get()
+        finally:
+            self.banner_listeners.discard(queue)
 
 __all__ = ["GLOBAL", "Host", "HostConfig"]

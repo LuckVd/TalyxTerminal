@@ -15,6 +15,7 @@ import base64
 import json
 import math
 import re
+from contextlib import asynccontextmanager
 from email.utils import formatdate
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -122,6 +123,20 @@ class ReplayEgress(Egress):
         if status >= 400 and status not in set(accept_status):
             raise status_error(source_id, status, body.decode("utf-8", "replace"), response_headers, url)
         return status, body, response_headers
+
+    @asynccontextmanager
+    async def stream(self, source_id, url, *, method="GET", params=None, headers=None, timeout=180.0,
+                     accept_status=(), chunk_size=256 * 1024):
+        status, body, response_headers = await self.request(
+            source_id, url, method=method, params=params, headers=headers,
+            timeout=timeout, accept_status=accept_status,
+        )
+
+        async def chunks():
+            for pos in range(0, len(body), chunk_size):
+                yield body[pos:pos + chunk_size]
+
+        yield status, response_headers, chunks()
 
 
 class CcxtReplay:
@@ -296,12 +311,20 @@ class BaostockReplay:
         self.requests.append(key)
         if self.before is not None:
             self.before(key)
-        prefix, _sep, last = key.rpartition("\x01")
-        if key not in self.answers and re.fullmatch(r"\d{4}-\d{2}-\d{2}", last) and prefix in self.open_ended:
-            return self.open_ended[prefix]
-        if key not in self.answers:
-            raise AssertionError(f"No recorded Baostock answer for {key!r}")
-        return self.answers[key]
+        candidates = [key]
+        # Recorded fixtures captured before `amount` was added to k-data fields omit `,amount`.
+        parts = key.split("\x01")
+        if parts[0] == "query_history_k_data_plus" and len(parts) > 5 and ",amount" in parts[5]:
+            legacy_parts = list(parts)
+            legacy_parts[5] = legacy_parts[5].replace(",amount", "")
+            candidates.append("\x01".join(legacy_parts))
+        for candidate in candidates:
+            if candidate in self.answers:
+                return self.answers[candidate]
+            prefix, _sep, last = candidate.rpartition("\x01")
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", last) and prefix in self.open_ended:
+                return self.open_ended[prefix]
+        raise AssertionError(f"No recorded Baostock answer for {key!r}")
 
     def count(self, text: str) -> int:
         return sum(1 for key in self.requests if text in key)

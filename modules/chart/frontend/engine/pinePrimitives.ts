@@ -49,32 +49,104 @@ export function drawnColor(user: string | null | undefined, script: string | und
 
 // ── fill ─────────────────────────────────────────────────────────────────
 
-export interface BandPoint extends CustomData<number> { upper: number; lower: number; fill: string }
-export interface BandOptions extends CustomSeriesOptions { fillColor: string }
+export interface BandPoint extends CustomData<number> {
+  a: number;
+  b: number;
+  fill: string;
+  logical?: number;
+}
+export interface BandOptions extends CustomSeriesOptions { fillColor: string; fillgaps: boolean }
 
 export class BandFill implements ICustomSeriesPaneView<number, BandPoint, BandOptions> {
   private data: PaneRendererCustomData<number, BandPoint> | null = null;
+  private options: BandOptions | null = null;
   renderer(): ICustomSeriesPaneRenderer { return { draw: (target, toY) => this.draw(target, toY) }; }
-  update(data: PaneRendererCustomData<number, BandPoint>) { this.data = data; }
-  priceValueBuilder(point: BandPoint) { return [point.lower, point.upper, (point.lower + point.upper) / 2]; }
-  isWhitespace(point: BandPoint | CustomSeriesWhitespaceData<number>): point is CustomSeriesWhitespaceData<number> { return (point as BandPoint).upper === undefined; }
-  defaultOptions(): BandOptions { return { ...customSeriesDefaultOptions, fillColor: tokenValue("--tx-clear"), lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false } as BandOptions; }
+  update(data: PaneRendererCustomData<number, BandPoint>, options: BandOptions) {
+    this.data = data;
+    this.options = options;
+  }
+  priceValueBuilder(point: BandPoint) {
+    const low = Math.min(point.a, point.b), high = Math.max(point.a, point.b);
+    return [low, high, (low + high) / 2];
+  }
+  isWhitespace(point: BandPoint | CustomSeriesWhitespaceData<number>): point is CustomSeriesWhitespaceData<number> {
+    return (point as BandPoint).a === undefined;
+  }
+  defaultOptions(): BandOptions {
+    return {
+      ...customSeriesDefaultOptions,
+      fillColor: tokenValue("--tx-clear"),
+      fillgaps: false,
+      lastValueVisible: false,
+      priceLineVisible: false,
+      crosshairMarkerVisible: false,
+    } as BandOptions;
+  }
   private draw(target: CanvasRenderingTarget2D, toY: PriceToCoordinateConverter) {
     const data = this.data;
-    if (!data?.visibleRange) return;
+    if (!data?.visibleRange || !data.bars.length) return;
+    const visFrom = data.visibleRange.from, visTo = data.visibleRange.to;
+    if (visTo <= visFrom) return;
+    const fillgaps = this.options?.fillgaps === true;
+    const bars = data.bars, spacing = data.barSpacing;
+    const xAt = (idx: number): number => {
+      if (idx < visFrom) return bars[visFrom].x - (visFrom - idx) * spacing;
+      if (idx >= visTo) return bars[visTo - 1].x + (idx - (visTo - 1)) * spacing;
+      return bars[idx].x;
+    };
     target.useBitmapCoordinateSpace(({ context, horizontalPixelRatio: hr, verticalPixelRatio: vr }) => {
-      const { from, to } = data.visibleRange!;
-      // Only bars inside the visible range carry a current x; the one before it is placed a bar to the left (spike pitfall 4).
-      for (let index = Math.max(from, 1); index < to; index++) {
-        const a = data.bars[index - 1], b = data.bars[index];
-        const first = a.originalData as Partial<BandPoint>, second = b.originalData as Partial<BandPoint>;
-        if (first.upper === undefined || second.upper === undefined) continue;
-        const ax = index === from ? b.x - data.barSpacing : a.x;
-        const au = toY(first.upper), al = toY(first.lower!), bu = toY(second.upper), bl = toY(second.lower!);
-        if (au === null || al === null || bu === null || bl === null) continue;
-        context.fillStyle = second.fill!;
-        context.beginPath(); context.moveTo(ax * hr, au * vr); context.lineTo(b.x * hr, bu * vr); context.lineTo(b.x * hr, bl * vr); context.lineTo(ax * hr, al * vr);
-        context.closePath(); context.fill();
+      const end = Math.min(bars.length - 1, visTo);
+      if (!fillgaps) {
+        // Default Pine behavior: break fill cleanly on any na/whitespace or non-adjacent logical index.
+        const start = Math.max(1, visFrom);
+        for (let index = start; index <= end; index++) {
+          const first = bars[index - 1].originalData as Partial<BandPoint> | undefined;
+          const second = bars[index].originalData as Partial<BandPoint> | undefined;
+          if (!first || !second || first.a === undefined || second.a === undefined) continue;
+          if (first.logical !== undefined && second.logical !== undefined && second.logical - first.logical !== 1) continue;
+          const ax = xAt(index - 1), bx = xAt(index);
+          const aa = toY(first.a), ab = toY(first.b!), ba = toY(second.a), bb = toY(second.b!);
+          if (aa === null || ab === null || ba === null || bb === null) continue;
+          context.fillStyle = second.fill!;
+          // Preserve a→a, b→b vertex order so crossings form clean bowties without overflowing rectangles.
+          context.beginPath();
+          context.moveTo(ax * hr, aa * vr);
+          context.lineTo(bx * hr, ba * vr);
+          context.lineTo(bx * hr, bb * vr);
+          context.lineTo(ax * hr, ab * vr);
+          context.closePath();
+          context.fill();
+        }
+        return;
+      }
+      // fillgaps=true: bridge across na gaps using exact logical spacing (never reading stale bar.x).
+      let prevIdx = -1;
+      for (let i = visFrom - 1; i >= 0; i--) {
+        const d = bars[i].originalData as Partial<BandPoint> | undefined;
+        if (d && d.a !== undefined) { prevIdx = i; break; }
+      }
+      for (let index = visFrom; index <= end; index++) {
+        const second = bars[index].originalData as Partial<BandPoint> | undefined;
+        if (!second || second.a === undefined) continue;
+        if (prevIdx >= 0) {
+          const first = bars[prevIdx].originalData as Partial<BandPoint>;
+          const bx = xAt(index);
+          const ax = prevIdx < visFrom
+            ? bx - ((second.logical !== undefined && first.logical !== undefined) ? (second.logical - first.logical) : (index - prevIdx)) * spacing
+            : xAt(prevIdx);
+          const aa = toY(first.a!), ab = toY(first.b!), ba = toY(second.a), bb = toY(second.b!);
+          if (aa !== null && ab !== null && ba !== null && bb !== null) {
+            context.fillStyle = second.fill!;
+            context.beginPath();
+            context.moveTo(ax * hr, aa * vr);
+            context.lineTo(bx * hr, ba * vr);
+            context.lineTo(bx * hr, bb * vr);
+            context.lineTo(ax * hr, ab * vr);
+            context.closePath();
+            context.fill();
+          }
+        }
+        prevIdx = index;
       }
     });
   }
@@ -109,13 +181,13 @@ export class BarBackground implements ISeriesPrimitive<number> {
 
 // ── line / label / box / polyline / linefill / table ─────────────────────
 
-export interface PineLine { id: number; x1: number | null; y1: number | null; x2: number | null; y2: number | null; xloc: string; extend: string; color: string | null; style: string; width: number }
-export interface PineLabel { id: number; x: number | null; y: number | null; text: string; xloc: string; yloc: string; color: string | null; style: string; textcolor: string | null; size: string; textalign: string }
-export interface PineBox { id: number; left: number | null; top: number | null; right: number | null; bottom: number | null; xloc: string; extend: string; border_color: string | null; border_width: number; border_style: string; bgcolor: string | null; text: string; text_color: string | null; text_halign: string; text_valign: string }
-export interface PinePolyline { id: number; points: { index: number | null; time: number | null; price: number | null }[]; closed: boolean; xloc: string; line_color: string | null; fill_color: string | null; line_style: string; line_width: number }
+export interface PineLine { id: number; x1: number | null; y1: number | null; x2: number | null; y2: number | null; xloc: string; extend: string; color: string | null; style: string; width: number; force_overlay?: boolean }
+export interface PineLabel { id: number; x: number | null; y: number | null; text: string; xloc: string; yloc: string; color: string | null; style: string; textcolor: string | null; size: string; textalign: string; force_overlay?: boolean }
+export interface PineBox { id: number; left: number | null; top: number | null; right: number | null; bottom: number | null; xloc: string; extend: string; border_color: string | null; border_width: number; border_style: string; bgcolor: string | null; text: string; text_color: string | null; text_halign: string; text_valign: string; force_overlay?: boolean }
+export interface PinePolyline { id: number; points: { index: number | null; time: number | null; price: number | null }[]; closed: boolean; xloc: string; line_color: string | null; fill_color: string | null; line_style: string; line_width: number; force_overlay?: boolean }
 export interface PineLinefill { id: number; color: string | null; line1_state: PineLine; line2_state: PineLine }
-export interface PineTableCell { col: number; row: number; text: string; text_color: string | null; bgcolor: string | null; text_halign: string; merge?: [number, number, number, number] }
-export interface PineTable { id: number; position: string; columns: number; rows: number; bgcolor: string | null; frame_color: string | null; frame_width: number; border_color: string | null; border_width: number; cells: PineTableCell[] }
+export interface PineTableCell { col: number; row: number; text: string; text_color: string | null; bgcolor: string | null; text_halign: string; text_valign?: string; text_size?: string | number; merge?: [number, number, number, number] }
+export interface PineTable { id: number; position: string; columns: number; rows: number; bgcolor: string | null; frame_color: string | null; frame_width: number; border_color: string | null; border_width: number; cells: PineTableCell[]; force_overlay?: boolean }
 export interface PineDrawingSet { lines: PineLine[]; labels: PineLabel[]; boxes: PineBox[]; polylines: PinePolyline[]; linefills: PineLinefill[]; tables: PineTable[] }
 /** Per family, the drawings made or changed since the last step and the ids gone. */
 export type PineDrawingChanges = Partial<{ [Family in keyof PineDrawingSet]: { set: PineDrawingSet[Family]; drop: number[] } }>;
@@ -146,14 +218,36 @@ export class PineDrawings implements ISeriesPrimitive<number> {
     private readonly font: string,
     private readonly behind: boolean,
     private readonly textColor: () => string = () => tokenValue("--tx-text"),
+    private readonly barIndexOffset: () => number = () => 0,
   ) {}
   attached(param: SeriesAttachedParameter<number>) { this.chart = param.chart; this.series = param.series as ISeriesApi<SeriesType, number>; this.requestUpdate = param.requestUpdate; }
   replace(set: PineDrawingSet) { this.set = set; this.requestUpdate(); }
 
+  private isLineTrimmed(line: PineLine): boolean {
+    if (line.xloc === "bar_time" || line.extend === "right" || line.extend === "both") return false;
+    const offset = this.barIndexOffset();
+    return line.x1 !== null && line.x2 !== null && (line.x1 - offset) < 0 && (line.x2 - offset) < 0;
+  }
+
+  private isBoxTrimmed(box: PineBox): boolean {
+    if (box.xloc === "bar_time" || box.extend === "right" || box.extend === "both") return false;
+    const offset = this.barIndexOffset();
+    return box.left !== null && box.right !== null && Math.max(box.left - offset, box.right - offset) < 0;
+  }
+
+  private isLabelTrimmed(label: PineLabel): boolean {
+    if (label.xloc === "bar_time") return false;
+    return label.x !== null && (label.x - this.barIndexOffset()) < 0;
+  }
+
   /** Prices the drawings reach, for the price scale of a pane that has nothing else. */
   priceRange(): { min: number; max: number } | null {
-    const prices = [...this.set.lines.flatMap(line => [line.y1, line.y2]), ...this.set.boxes.flatMap(box => [box.top, box.bottom]), ...this.set.labels.map(label => label.y)]
-      .filter((price): price is number => price !== null);
+    const prices = [
+      ...this.set.lines.filter(line => !this.isLineTrimmed(line)).flatMap(line => [line.y1, line.y2]),
+      ...this.set.boxes.filter(box => !this.isBoxTrimmed(box)).flatMap(box => [box.top, box.bottom]),
+      ...this.set.labels.filter(label => !this.isLabelTrimmed(label)).map(label => label.y),
+      ...this.set.polylines.flatMap(polyline => polyline.points.map(point => point.price)),
+    ].filter((price): price is number => price !== null);
     return prices.length ? { min: Math.min(...prices), max: Math.max(...prices) } : null;
   }
 
@@ -165,11 +259,10 @@ export class PineDrawings implements ISeriesPrimitive<number> {
     ];
   }
 
-  /** `bar_index` counts rows of the window, which are the logical positions; `bar_time` goes through the time map. */
-  private x(x: number | null, xloc: string): number | null {
+  /** `bar_index` counts rows from the indicator's start minus `barIndexOffset`; `bar_time` goes through the time map. */
+  private logicalX(x: number | null, xloc: string): number | null {
     if (x === null) return null;
-    const logical = xloc === "bar_time" ? this.timeMap().toLogical(x) : x;
-    return logical === null ? null : this.toX(logical);
+    return xloc === "bar_time" ? this.timeMap().toLogical(x) : x - this.barIndexOffset();
   }
   private y(price: number | null): number | null { return price === null ? null : this.toY(price); }
 
@@ -195,9 +288,9 @@ export class PineDrawings implements ISeriesPrimitive<number> {
       if (!this.measure(mediaSize.height)) return;
       context.save();
       context.textBaseline = "middle";
-      for (const fill of this.set.linefills) this.linefill(context, fill, mediaSize.width);
+      for (const fill of this.set.linefills) this.linefill(context, fill, mediaSize.width, mediaSize.height);
       for (const box of this.set.boxes) this.box(context, box, mediaSize.width, mediaSize.height);
-      for (const line of this.set.lines) this.line(context, line, mediaSize.width);
+      for (const line of this.set.lines) this.line(context, line, mediaSize.width, mediaSize.height);
       for (const polyline of this.set.polylines) this.polyline(context, polyline);
       for (const label of this.set.labels) this.label(context, label);
       context.restore();
@@ -214,18 +307,39 @@ export class PineDrawings implements ISeriesPrimitive<number> {
     });
   }
 
-  private ends(line: PineLine, width: number): [number, number, number, number] | null {
-    let x1 = this.x(line.x1, line.xloc), x2 = this.x(line.x2, line.xloc);
-    let y1 = this.y(line.y1), y2 = this.y(line.y2);
-    if (x1 === null || x2 === null || y1 === null || y2 === null) return null;
-    const slope = x2 === x1 ? 0 : (y2 - y1) / (x2 - x1);
-    if (line.extend === "right" || line.extend === "both") { const to = x2 >= x1 ? width : 0; y2 = y1 + slope * (to - x1); x2 = to; }
-    if (line.extend === "left" || line.extend === "both") { const to = x2 >= x1 ? 0 : width; y1 = y2 + slope * (to - x2); x1 = to; }
+  private ends(line: PineLine, width: number, height: number): [number, number, number, number] | null {
+    const l1 = this.logicalX(line.x1, line.xloc), l2 = this.logicalX(line.x2, line.xloc);
+    const oy1 = this.y(line.y1), oy2 = this.y(line.y2);
+    if (l1 === null || l2 === null || oy1 === null || oy2 === null) return null;
+    if (line.xloc !== "bar_time" && l1 < 0 && l2 < 0 && line.extend !== "right" && line.extend !== "both") return null;
+    const ox1 = this.toX(l1), ox2 = this.toX(l2);
+    if (ox2 === ox1) {
+      // Vertical line: extend vertically, never turn horizontal.
+      if (line.extend === "both") return [ox1, 0, ox2, height];
+      if (line.extend === "right") return [ox1, oy1, ox2, oy2 >= oy1 ? Math.max(oy2, height) : Math.min(oy2, 0)];
+      if (line.extend === "left") return [ox1, oy1 >= oy2 ? Math.max(oy1, height) : Math.min(oy1, 0), ox2, oy2];
+      return [ox1, oy1, ox2, oy2];
+    }
+    const dx = ox2 - ox1;
+    const slope = (oy2 - oy1) / dx;
+    if (line.extend === "both") {
+      return [0, oy1 + slope * (0 - ox1), width, oy1 + slope * (width - ox1)];
+    }
+    let x1 = ox1, y1 = oy1, x2 = ox2, y2 = oy2;
+    if (line.extend === "right") {
+      const targetX = dx > 0 ? Math.max(ox2, width) : Math.min(ox2, 0);
+      x2 = targetX;
+      y2 = oy1 + slope * (targetX - ox1);
+    } else if (line.extend === "left") {
+      const targetX = dx > 0 ? Math.min(ox1, 0) : Math.max(ox1, width);
+      x1 = targetX;
+      y1 = oy2 + slope * (targetX - ox2);
+    }
     return [x1, y1, x2, y2];
   }
 
-  private line(context: CanvasRenderingContext2D, line: PineLine, width: number) {
-    const ends = this.ends(line, width), color = pineColor(line.color);
+  private line(context: CanvasRenderingContext2D, line: PineLine, width: number, height: number) {
+    const ends = this.ends(line, width, height), color = pineColor(line.color);
     if (!ends || !color) return;
     const [x1, y1, x2, y2] = ends;
     context.strokeStyle = color; context.lineWidth = line.width; context.setLineDash(DASH[line.style] ?? []);
@@ -241,8 +355,8 @@ export class PineDrawings implements ISeriesPrimitive<number> {
     if (line.style === "arrow_left" || line.style === "arrow_both") head(x2, y2, x1, y1);
   }
 
-  private linefill(context: CanvasRenderingContext2D, fill: PineLinefill, width: number) {
-    const a = this.ends(fill.line1_state, width), b = this.ends(fill.line2_state, width), color = pineColor(fill.color);
+  private linefill(context: CanvasRenderingContext2D, fill: PineLinefill, width: number, height: number) {
+    const a = this.ends(fill.line1_state, width, height), b = this.ends(fill.line2_state, width, height), color = pineColor(fill.color);
     if (!a || !b || !color) return;
     context.fillStyle = color; context.beginPath();
     context.moveTo(a[0], a[1]); context.lineTo(a[2], a[3]); context.lineTo(b[2], b[3]); context.lineTo(b[0], b[1]); context.closePath(); context.fill();
@@ -250,8 +364,10 @@ export class PineDrawings implements ISeriesPrimitive<number> {
 
   /** Profiles are drawn as hundreds of boxes: one off the screen costs two coordinate reads and nothing else. */
   private box(context: CanvasRenderingContext2D, box: PineBox, width: number, height: number) {
-    let left = this.x(box.left, box.xloc), right = this.x(box.right, box.xloc);
-    if (left === null || right === null) return;
+    const l1 = this.logicalX(box.left, box.xloc), l2 = this.logicalX(box.right, box.xloc);
+    if (l1 === null || l2 === null) return;
+    if (box.xloc !== "bar_time" && Math.max(l1, l2) < 0 && box.extend !== "right" && box.extend !== "both") return;
+    let left = this.toX(l1), right = this.toX(l2);
     if (left > right) [left, right] = [right, left];
     if (box.extend === "left" || box.extend === "both") left = 0;
     if (box.extend === "right" || box.extend === "both") right = width;
@@ -275,8 +391,11 @@ export class PineDrawings implements ISeriesPrimitive<number> {
   }
 
   private polyline(context: CanvasRenderingContext2D, polyline: PinePolyline) {
-    const points = polyline.points.map(point => [this.x(polyline.xloc === "bar_time" ? point.time : point.index, polyline.xloc), this.y(point.price)]);
-    if (points.length < 2 || points.some(([x, y]) => x === null || y === null)) return;
+    const logicals = polyline.points.map(point => this.logicalX(polyline.xloc === "bar_time" ? point.time : point.index, polyline.xloc));
+    if (logicals.length < 2 || logicals.some(logical => logical === null)) return;
+    if (polyline.xloc !== "bar_time" && logicals.every(logical => logical! < 0)) return;
+    const points = polyline.points.map((point, idx) => [this.toX(logicals[idx]!), this.y(point.price)]);
+    if (points.some(([, y]) => y === null)) return;
     context.beginPath();
     points.forEach(([x, y], index) => index ? context.lineTo(x!, y!) : context.moveTo(x!, y!));
     if (polyline.closed) context.closePath();
@@ -286,9 +405,13 @@ export class PineDrawings implements ISeriesPrimitive<number> {
   }
 
   private label(context: CanvasRenderingContext2D, label: PineLabel) {
-    const x = this.x(label.x, label.xloc);
-    if (x === null || label.y === null) return;
-    const index = label.xloc === "bar_time" ? Math.round(this.timeMap().toLogical(label.x!) ?? -1) : label.x!;
+    const logical = this.logicalX(label.x, label.xloc);
+    if (logical === null) return;
+    if (label.xloc !== "bar_time" && logical < 0) return;
+    const x = this.toX(logical);
+    const usesBar = label.yloc === "abovebar" || label.yloc === "belowbar";
+    if (!usesBar && label.y === null) return;
+    const index = Math.round(logical);
     const price = label.yloc === "abovebar" ? this.barPrice(index, "high") : label.yloc === "belowbar" ? this.barPrice(index, "low") : label.y;
     const y = this.y(price);
     if (y === null) return;
@@ -297,7 +420,7 @@ export class PineDrawings implements ISeriesPrimitive<number> {
     const hasBg = Boolean(background && style !== "none" && style !== "text_outline");
     const text = pineColor(label.textcolor) ?? (hasBg ? contrastInk(background!) : this.textColor());
     context.font = `${size}px ${this.font}`;
-    const lines = label.text.split("\n"), textWidth = Math.max(...lines.map(line => context.measureText(line).width));
+    const lines = (label.text ?? "").split("\n"), textWidth = Math.max(...lines.map(line => context.measureText(line).width));
     const boxWidth = textWidth + 12, boxHeight = lines.length * (size + 3) + 6;
     const direction = style === "up" || label.yloc === "belowbar" ? 1 : style === "down" || label.yloc === "abovebar" ? -1 : 0;
     let left = x - boxWidth / 2, top = y - boxHeight / 2;
@@ -319,29 +442,90 @@ export class PineDrawings implements ISeriesPrimitive<number> {
   }
 
   private table(context: CanvasRenderingContext2D, table: PineTable, size: { width: number; height: number }) {
-    context.font = `12px ${this.font}`;
-    const widths = Array.from({ length: table.columns }, () => 0), height = 20;
-    for (const cell of table.cells) widths[cell.col] = Math.max(widths[cell.col], context.measureText(cell.text).width + 12);
-    const total = widths.reduce((sum, width) => sum + width, 0), tall = table.rows * height;
+    const cellFontSize = (cell: PineTableCell): number => {
+      if (typeof cell.text_size === "number" && Number.isFinite(cell.text_size) && cell.text_size > 0) return cell.text_size;
+      return TEXT_SIZES[String(cell.text_size ?? "normal")] ?? 12;
+    };
+    const widths = Array.from({ length: table.columns }, () => 0);
+    const heights = Array.from({ length: table.rows }, () => 20);
+    const mergedCells: { cell: PineTableCell; neededW: number; neededH: number }[] = [];
+
+    for (const cell of table.cells) {
+      const merge = cell.merge;
+      if (merge && (merge[0] !== cell.col || merge[1] !== cell.row)) continue;
+      const fontSize = cellFontSize(cell);
+      context.font = `${fontSize}px ${this.font}`;
+      const lines = (cell.text ?? "").split("\n");
+      const maxLineW = lines.reduce((m, line) => Math.max(m, context.measureText(line).width), 0);
+      const neededW = maxLineW + 12;
+      const lineStep = fontSize + 4;
+      const neededH = Math.max(20, lines.length * lineStep + 6);
+      if (merge && (merge[2] > merge[0] || merge[3] > merge[1])) {
+        mergedCells.push({ cell, neededW, neededH });
+      } else {
+        if (cell.col < widths.length) widths[cell.col] = Math.max(widths[cell.col], neededW);
+        if (cell.row < heights.length) heights[cell.row] = Math.max(heights[cell.row], neededH);
+      }
+    }
+    // Distribute any excess size required by merged cells across their spanned columns/rows (no single-col inflation).
+    for (const { cell, neededW, neededH } of mergedCells) {
+      const [c0, r0, c1, r1] = cell.merge!;
+      const colSpan = Math.max(1, c1 - c0 + 1);
+      const curW = widths.slice(c0, c1 + 1).reduce((s, w) => s + w, 0);
+      if (neededW > curW) {
+        const extra = (neededW - curW) / colSpan;
+        for (let c = c0; c <= c1 && c < widths.length; c++) widths[c] += extra;
+      }
+      const rowSpan = Math.max(1, r1 - r0 + 1);
+      const curH = heights.slice(r0, r1 + 1).reduce((s, h) => s + h, 0);
+      if (neededH > curH) {
+        const extra = (neededH - curH) / rowSpan;
+        for (let r = r0; r <= r1 && r < heights.length; r++) heights[r] += extra;
+      }
+    }
+
+    const total = widths.reduce((sum, width) => sum + width, 0);
+    const tall = heights.reduce((sum, h) => sum + h, 0);
     const [vertical, horizontal] = table.position.split("_");
     const left = horizontal === "left" ? 8 : horizontal === "right" ? size.width - total - 8 : (size.width - total) / 2;
     const top = vertical === "top" ? 8 : vertical === "bottom" ? size.height - tall - 8 : (size.height - tall) / 2;
     const background = pineColor(table.bgcolor);
     if (background) { context.fillStyle = background; context.fillRect(left, top, total, tall); }
-    const offsets = widths.map((_, column) => widths.slice(0, column).reduce((sum, width) => sum + width, 0));
+    const colOffsets = widths.map((_, col) => widths.slice(0, col).reduce((sum, w) => sum + w, 0));
+    const rowOffsets = heights.map((_, row) => heights.slice(0, row).reduce((sum, h) => sum + h, 0));
+    const cellBorder = pineColor(table.border_color);
+    const cellBorderWidth = table.border_width ?? 0;
+
     for (const cell of table.cells) {
       const merge = cell.merge;
       if (merge && (merge[0] !== cell.col || merge[1] !== cell.row)) continue;
-      const cellWidth = merge ? widths.slice(merge[0], merge[2] + 1).reduce((sum, width) => sum + width, 0) : widths[cell.col];
-      const cellHeight = merge ? (merge[3] - merge[1] + 1) * height : height;
-      const x = left + offsets[cell.col], y = top + cell.row * height, fill = pineColor(cell.bgcolor);
+      const cellWidth = merge ? widths.slice(merge[0], merge[2] + 1).reduce((sum, w) => sum + w, 0) : (widths[cell.col] ?? 0);
+      const cellHeight = merge ? heights.slice(merge[1], merge[3] + 1).reduce((sum, h) => sum + h, 0) : (heights[cell.row] ?? 20);
+      const x = left + (colOffsets[cell.col] ?? 0), y = top + (rowOffsets[cell.row] ?? 0);
+      const fill = pineColor(cell.bgcolor);
       if (fill) { context.fillStyle = fill; context.fillRect(x, y, cellWidth, cellHeight); }
+      if (cellBorder && cellBorderWidth > 0) {
+        context.strokeStyle = cellBorder;
+        context.lineWidth = cellBorderWidth;
+        context.strokeRect(x + 0.5, y + 0.5, cellWidth, cellHeight);
+      }
+      const fontSize = cellFontSize(cell);
+      const lineStep = fontSize + 4;
+      const lines = (cell.text ?? "").split("\n");
+      const blockHeight = lines.length * lineStep;
       const cellBg = fill ?? background;
+      context.font = `${fontSize}px ${this.font}`;
       context.fillStyle = pineColor(cell.text_color) ?? (cellBg ? contrastInk(cellBg) : this.textColor());
       context.textAlign = cell.text_halign === "left" ? "left" : cell.text_halign === "right" ? "right" : "center";
-      context.fillText(cell.text, context.textAlign === "left" ? x + 6 : context.textAlign === "right" ? x + cellWidth - 6 : x + cellWidth / 2, y + cellHeight / 2);
+      const textX = context.textAlign === "left" ? x + 6 : context.textAlign === "right" ? x + cellWidth - 6 : x + cellWidth / 2;
+      const startY = cell.text_valign === "top"
+        ? y + 3 + lineStep / 2
+        : cell.text_valign === "bottom"
+          ? y + cellHeight - 3 - blockHeight + lineStep / 2
+          : y + (cellHeight - blockHeight) / 2 + lineStep / 2;
+      lines.forEach((lineText, idx) => context.fillText(lineText, textX, startY + idx * lineStep));
     }
-    const border = pineColor(table.frame_color);
-    if (border && table.frame_width > 0) { context.strokeStyle = border; context.lineWidth = table.frame_width; context.strokeRect(left + 0.5, top + 0.5, total, tall); }
+    const frame = pineColor(table.frame_color);
+    if (frame && table.frame_width > 0) { context.strokeStyle = frame; context.lineWidth = table.frame_width; context.strokeRect(left + 0.5, top + 0.5, total, tall); }
   }
 }

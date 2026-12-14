@@ -20,15 +20,21 @@ from collections.abc import Callable
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
+from vocabulary.identity import normalize_timeframe, series_id
+
 from .alert_drawings import ALERT_TOOLS, CHANNEL_TOOLS, furthest, geometry, prices
+from .alert_health import compute_outdated_map, diagnose_source, validate_latest_indicators
 from .alert_rules import CHANNEL_OPS, MOVING_OPS, Rule, Values
+from .alert_sound import DEFAULT_DURATION, DEFAULT_SOUND_ID, DEFAULT_VOLUME, SoundPlayer
 from .charts import Charts
-from .document import BRICK_TYPES, drawing_group
+from .document import BRICK_TYPES
 from .feeds import Feed, Hub
+from .orderflow import supports_footprint_timeframe
 from .pine.indicators import ALERT_CONDITION, Indicators, Pins
 from .store import Store
 from .timemap import TimeMap
-from .watchlists import Watchlists
+from .watchlists import MAX_CHART_WATCHLIST_MEMBERS, Watchlists, member_count
+from .wire import MAX_WINDOW
 
 LOG = logging.getLogger(__name__)
 KEEP_FIRED_MS = 90 * 24 * 3_600_000
@@ -66,7 +72,39 @@ def price(bar: dict, field: str) -> float | None:
     return bar[field]
 
 
-def check_spec(spec: dict, watchlists: Watchlists, workspace: str) -> None:
+def normalize_timeframe_in_spec(spec: dict) -> dict:
+    """Normalize timeframe (e.g. ``1M`` -> ``1mo``) on the alert target before semantic checks."""
+    target = spec["target"]
+    if target["kind"] == "series":
+        raw_tf = target["series"].get("timeframe")
+        if not raw_tf:
+            raise ContractError("invalid_input", t("The alert target needs a timeframe"))
+        try:
+            tf = normalize_timeframe(raw_tf)
+        except ValueError as error:
+            raise ContractError("invalid_input", str(error)) from None
+        return {**spec, "target": {**target, "series": {**target["series"], "timeframe": tf}}}
+    try:
+        tf = normalize_timeframe(target["timeframe"])
+    except ValueError as error:
+        raise ContractError("invalid_input", str(error)) from None
+    return {**spec, "target": {**target, "timeframe": tf}}
+
+
+def recompute_series_id(spec: dict) -> dict:
+    """Recompute canonical ``seriesId`` on series targets while preserving all series modifiers."""
+    target = spec["target"]
+    if target["kind"] != "series":
+        return spec
+    series = dict(target["series"])
+    try:
+        series["seriesId"] = series_id(series)
+    except (KeyError, ValueError) as error:
+        raise ContractError("invalid_input", str(error)) from None
+    return {**spec, "target": {**target, "series": series}}
+
+
+async def check_spec(spec: dict, watchlists: Watchlists, workspace: str) -> None:
     """What the wire model cannot say about a spec."""
     for condition in spec["conditions"]:
         op, kinds = condition["op"], [item["kind"] for item in operands(condition)]
@@ -75,6 +113,8 @@ def check_spec(spec: dict, watchlists: Watchlists, workspace: str) -> None:
         if "drawing" in kinds and spec["target"]["kind"] == "watchlist":
             raise ContractError("invalid_input", t("A drawing belongs to one symbol; watchlist alerts use price and indicator conditions"))
         if op in MOVING_OPS:
+            if condition["left"]["kind"] == "drawing":
+                raise ContractError("invalid_input", t("{value} is not supported on a drawing", value=OP_WORDS[op]))
             if condition.get("amount") is None or condition.get("bars") is None or condition.get("right"):
                 raise ContractError("invalid_input", t("{value} takes one operand, an amount and bars", value=OP_WORDS[op]))
         elif op in CHANNEL_OPS:
@@ -84,11 +124,39 @@ def check_spec(spec: dict, watchlists: Watchlists, workspace: str) -> None:
         elif op != "triggered" and not condition.get("right"):
             raise ContractError("invalid_input", t("{value} takes two operands", value=OP_WORDS[op]))
     target = spec["target"]
+    uses_footprint = any(
+        (operand.get("definition") or {}).get("source") == "builtin"
+        and (operand.get("definition") or {}).get("id") == "footprint"
+        for condition in spec["conditions"]
+        for operand in operands(condition)
+    )
+    if uses_footprint:
+        tf = target["series"].get("timeframe") if target["kind"] == "series" else target.get("timeframe")
+        if not supports_footprint_timeframe(tf):
+            raise ContractError("invalid_input", t("Footprint alerts support intraday and daily timeframes only"))
     if target["kind"] == "series":
         if target["series"].get("adjustmentAnchor") == "earliest":
             raise ContractError("invalid_input", t("Back-adjusted prices change with corporate actions; price and indicator alerts are not offered on them"))
     else:
-        watchlists.get(workspace, target["watchlistId"])
+        listed = await watchlists.fetch(workspace, target["watchlistId"])
+        count = member_count(listed)
+        if count > MAX_CHART_WATCHLIST_MEMBERS:
+            raise ContractError(
+                "invalid_input",
+                t("Chart supports watchlists up to {limit} symbols; this watchlist has {count}",
+                  limit=MAX_CHART_WATCHLIST_MEMBERS, count=count),
+            )
+        uses_indicators = any(
+            operand["kind"] in ("indicator", "alertcondition")
+            for condition in spec["conditions"]
+            for operand in operands(condition)
+        )
+        if uses_indicators and count > MAX_INDICATOR_MEMBERS:
+            raise ContractError(
+                "invalid_input",
+                t("An alert with indicator conditions watches at most {MAX_INDICATOR_MEMBERS} symbols; this watchlist has {value}",
+                  MAX_INDICATOR_MEMBERS=MAX_INDICATOR_MEMBERS, value=count),
+            )
 
 
 def operand_name(operand: dict | None) -> str:
@@ -126,47 +194,110 @@ class Tap:
         self.values: dict[str, list] = {}
         self.forming: tuple[int, dict] | None = None
         self.forming_seq: int | None = None
+        self.forming_by_seq: dict[int, tuple[int, dict]] = {}
         self.instance = None
         self.definition = None  # the pinned code it runs
         self.ready = False
+        self.restarting = False
+        self.meta_ids: set[str] | None = None
 
     def __call__(self, message: dict) -> None:
         op = message["op"]
         if op == "error":
             self.ready = False
+            code = message.get("code") or "unavailable"
+            if code == "worker_restarted":
+                self.restarting = True
+                self.watching.alerts.source_changed_for(self.watching.alert_id)
+                return
+            self.restarting = False
+            self.watching.on_indicator_error(
+                code,
+                message.get("message") or t("Indicator failed"),
+                message.get("line"),
+            )
             return
         if op == "replace":
             self.times = list(message["time"])
             self.values = {key: list(value) for key, value in message["values"].items()}
-            self.forming, self.forming_seq, self.ready = None, None, True
+            if "meta" in message:
+                self.meta_ids = {item["id"] for item in message["meta"] if isinstance(item, dict) and "id" in item}
+            self.forming, self.forming_seq, self.ready, self.restarting = None, None, True, False
+            self.forming_by_seq.clear()
             self.watching.rebase()
+            self.watching.alerts.source_changed_for(self.watching.alert_id)
             return
         if not self.ready:
             return
         if op == "update":
-            self.forming = (message["time"][0], {key: value[0] for key, value in message["values"].items()})
+            entry = (message["time"][0], {key: value[0] for key, value in message["values"].items()})
+            self.forming = entry
             self.forming_seq = message.get("seq")
-            self.watching.observe(message["time"][0], False, seq=self.forming_seq)
+            if self.forming_seq is not None:
+                self.forming_by_seq[self.forming_seq] = entry
+                if len(self.forming_by_seq) > 16:
+                    del self.forming_by_seq[next(iter(self.forming_by_seq))]
+            self.watching.observe(entry[0], False, seq=self.forming_seq)
             return
-        count = len(self.times)
-        self.times.extend(message["time"])
-        for key in self.values.keys() | message["values"].keys():
-            self.values.setdefault(key, [None] * count).extend(message["values"].get(key, [None] * len(message["time"])))
+        incoming_times = message["time"]
+        incoming_values = message["values"]
+        all_keys = self.values.keys() | incoming_values.keys()
+        for pos, bar_time in enumerate(incoming_times):
+            if not self.times or bar_time > self.times[-1]:
+                prev_len = len(self.times)
+                self.times.append(bar_time)
+                for key in all_keys:
+                    col = self.values.setdefault(key, [None] * prev_len)
+                    vals = incoming_values.get(key)
+                    col.append(vals[pos] if vals is not None and pos < len(vals) else None)
+                continue
+            idx = bisect_left(self.times, bar_time)
+            if idx < len(self.times) and self.times[idx] == bar_time:
+                for key in all_keys:
+                    col = self.values.setdefault(key, [None] * len(self.times))
+                    vals = incoming_values.get(key)
+                    col[idx] = vals[pos] if vals is not None and pos < len(vals) else None
+            else:
+                prev_len = len(self.times)
+                self.times.insert(idx, bar_time)
+                for key in all_keys:
+                    col = self.values.setdefault(key, [None] * prev_len)
+                    vals = incoming_values.get(key)
+                    col.insert(idx, vals[pos] if vals is not None and pos < len(vals) else None)
+        drop = len(self.times) - MAX_WINDOW
+        if drop > 0:
+            del self.times[:drop]
+            for col in self.values.values():
+                del col[:drop]
         self.forming, self.forming_seq = None, None
-        for bar_time in message["time"]:
+        self.forming_by_seq.clear()
+        for bar_time in incoming_times:
             self.watching.observe(bar_time, True)
 
+    def seqs_for(self, bar_time: int) -> set[int]:
+        """All forming sequences this tap has buffered for ``bar_time``."""
+        seqs = {seq for seq, (ts, _vals) in self.forming_by_seq.items() if ts == bar_time}
+        if self.forming is not None and self.forming[0] == bar_time and self.forming_seq is not None:
+            seqs.add(self.forming_seq)
+        return seqs
+
     def value(self, output: str, bar_time: int, closed: bool, seq: int | None = None) -> float | None | bool:
-        """The output at this bar; False when this instance has no row for it yet."""
+        """The output at this bar; False when this instance has no row aligned to ``(bar_time, seq)`` yet."""
         if closed:
             index = bisect_left(self.times, bar_time)
             if index >= len(self.times) or self.times[index] != bar_time:
                 return False
             column = self.values.get(output)
             return column[index] if column is not None and index < len(column) else None
+        if seq is not None:
+            buffered = self.forming_by_seq.get(seq)
+            if buffered is not None:
+                return buffered[1].get(output) if buffered[0] == bar_time else False
+            if self.forming_seq is not None:
+                if self.forming_seq != seq or self.forming is None or self.forming[0] != bar_time:
+                    return False
+                return self.forming[1].get(output)
         if self.forming is None or self.forming[0] != bar_time:
-            return False
-        if seq is not None and self.forming_seq is not None and self.forming_seq != seq:
             return False
         return self.forming[1].get(output)
 
@@ -182,6 +313,9 @@ class Watching:
         self.rule = Rule([{key: item.get(key) for key in ("op", "amount", "bars")} for item in self.conditions],
                          alert["frequency"], fired_bar=fired_bar, fired_at=fired_at)
         self.taps: dict[str, Tap] = {}
+        self._pending_closed: list[int] = []
+        self._last_forming_bar: int | None = None
+        self._last_forming_seq: int | None = None
         for condition in self.conditions:
             for operand in operands(condition):
                 if operand["kind"] in ("indicator", "alertcondition") and tap_key(operand) not in self.taps:
@@ -220,18 +354,48 @@ class Watching:
     def observe(self, bar_time: int, closed: bool, seq: int | None = None) -> None:
         if any(not tap.ready for tap in self.taps.values()):
             return
+        if not closed and self.taps:
+            if seq is None:
+                sequenced = [tap for tap in self.taps.values() if tap.forming_seq is not None or tap.forming_by_seq]
+                if sequenced:
+                    common = set.intersection(*(tap.seqs_for(bar_time) for tap in sequenced))
+                    if not common:
+                        return
+                    seq = max(common)
+            if seq is not None and self._last_forming_bar == bar_time and self._last_forming_seq is not None and seq < self._last_forming_seq:
+                return
         values = self.values(bar_time, closed, seq=seq)
         if values is None:
+            if closed and self.taps and self.watch.bar(bar_time, True) is None:
+                if bar_time not in self._pending_closed:
+                    self._pending_closed.append(bar_time)
+                    if len(self._pending_closed) > 16:
+                        del self._pending_closed[:-16]
             return  # an operand's row for this bar comes next
+        if closed:
+            if bar_time in self._pending_closed:
+                self._pending_closed.remove(bar_time)
+            if self._last_forming_bar is not None and bar_time >= self._last_forming_bar:
+                self._last_forming_bar = None
+                self._last_forming_seq = None
+        elif seq is not None:
+            self._last_forming_bar = bar_time
+            self._last_forming_seq = seq
         if self.rule.observe(bar_time, closed, values, self.watch.feed.realtime, now_ms()):
             self.alerts.fire(self, bar_time, values[0].left)
 
     def from_bars(self) -> bool:
         return not self.taps
 
+    def on_indicator_error(self, code: str, message: str, line: int | None = None) -> None:
+        self.alerts.schedule_indicator_failed(self.alert_id, code, message, line, watching=self)
+
     def rebase(self) -> None:
         if any(not tap.ready for tap in self.taps.values()):
             return
+        self._pending_closed.clear()
+        self._last_forming_bar = None
+        self._last_forming_seq = None
         lefts = []
         for condition in self.conditions:
             left = condition["left"]
@@ -243,8 +407,10 @@ class Watching:
                                     left["field"]) for index in range(len(columns["time"]))])
             elif left["kind"] == "indicator":
                 lefts.append(self.taps[tap_key(left)].values.get(left["output"], []))
-            else:
+            elif left["kind"] == "value":
                 lefts.append([left["value"]])
+            else:
+                lefts.append([])
         times = self.watch.feed.columns["time"]
         self.rule.rebase(lefts, self.values(times[-1], True) if times else None)
 
@@ -289,9 +455,12 @@ class SeriesWatch:
 
     def bar(self, bar_time: int, closed: bool, seq: int | None = None) -> dict | None:
         if not closed:
-            if seq is not None and seq in self.forming_by_seq:
-                snapshot = self.forming_by_seq[seq]
-                return snapshot if snapshot["time"] == bar_time else None
+            if seq is not None:
+                if seq in self.forming_by_seq:
+                    snapshot = self.forming_by_seq[seq]
+                    return snapshot if snapshot["time"] == bar_time else None
+                if getattr(self.feed, "forming_seq", 0) not in (0, seq):
+                    return None
             forming = self.feed.forming
             return forming if forming is not None and forming["time"] == bar_time else None
         times = self.feed.columns["time"]
@@ -310,10 +479,18 @@ class SeriesWatch:
 
     def on_appended(self, feed, count: int) -> None:
         times = feed.columns["time"][-count:]
+        if times:
+            last_closed = times[-1]
+            for stale_seq in [s for s, snap in self.forming_by_seq.items() if snap["time"] <= last_closed]:
+                self.forming_by_seq.pop(stale_seq, None)
         for watching in list(self.watchings):
             if watching.from_bars():
                 for bar_time in times:
                     watching.observe(bar_time, True)
+            elif watching._pending_closed:
+                for bar_time in times:
+                    if bar_time in watching._pending_closed:
+                        watching.observe(bar_time, True)
 
     def on_forming(self, feed) -> None:
         if feed.forming is not None:
@@ -342,47 +519,101 @@ class SeriesWatch:
 class Notifier:
     """The platform's notifications, per channel of an alert."""
 
-    def __init__(self, ctx):
+    def __init__(self, ctx, sound_player: SoundPlayer | None = None):
         self.ctx = ctx
+        self.sound_player = sound_player
 
-    async def deliver(self, channels: dict, title: str, body: str, notification_id: str) -> dict[str, str]:
+    async def deliver(
+        self,
+        channels: dict,
+        title: str,
+        body: str,
+        notification_id: str,
+        workspace: str | None = None,
+        navigation: dict | None = None,
+    ) -> dict[str, str]:
         delivered = {}
-        for channel, send in (("toast", lambda: self.ctx.call("platform.notifications.toast",
-                                                               {"title": title, "message": body})),
-                              ("sound", self.sound),
-                              ("mobile", lambda: self.mobile(title, body, notification_id))):
+        toast_payload: dict = {"title": title, "message": body, "silent": True}
+        if navigation is not None:
+            toast_payload["navigation"] = navigation
+        call_kwargs = {"workspace": workspace} if workspace is not None else {}
+        for channel, send in (("toast", lambda: self.ctx.call("platform.notifications.toast", toast_payload, **call_kwargs)),
+                              ("sound", lambda: self.sound(channels)),
+                              ("mobile", lambda: self.mobile(title, body, notification_id, workspace=workspace, navigation=navigation))):
             if channels.get(channel):
                 try:
                     await send()
                     delivered[channel] = "sent"
-                except (ContractError, RuntimeError) as error:  # the log shows which channel failed
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:  # noqa: BLE001 -- isolate per-channel delivery/audio/IO errors
                     LOG.warning("Alert notification by %s failed: %s", channel, error)
                     delivered[channel] = "failed"
         return delivered
 
-    @staticmethod
-    async def sound() -> None:
-        """The alert sound, played by Chart's own process on this computer."""
-        import winsound
-        await asyncio.to_thread(winsound.MessageBeep, winsound.MB_ICONASTERISK)
+    async def sound(self, channels: dict | None = None) -> None:
+        """Start local alert audio asynchronously (non-blocking so mobile delivery is never delayed)."""
+        if self.sound_player is None:
+            return
+        cfg = channels or {}
+        sound_id = cfg.get("soundId") or DEFAULT_SOUND_ID
+        volume_pct = cfg.get("soundVolume")
+        volume = DEFAULT_VOLUME if volume_pct is None else int(volume_pct)
+        duration = cfg.get("soundDuration")
+        dur = DEFAULT_DURATION if duration is None else int(duration)
+        self.sound_player.play(sound_id, volume=volume / 100.0, duration=float(dur))
 
-    async def mobile(self, title: str, body: str, notification_id: str) -> None:
+    def close(self) -> None:
+        if self.sound_player is not None:
+            self.sound_player.close()
+
+    async def mobile(
+        self,
+        title: str,
+        body: str,
+        notification_id: str,
+        *,
+        workspace: str | None = None,
+        navigation: dict | None = None,
+    ) -> None:
         channels = [item["id"] for item in await self.ctx.call("platform.notifications.channels", {})
                     if item["enabled"] and item["configured"]]
         if not channels:
-            raise RuntimeError("No mobile notification channel is set up")
-        await self.ctx.call("platform.notifications.send", {"notificationId": notification_id,
-                                                            "channelIds": channels, "title": title, "body": body})
+            raise RuntimeError("No enabled notification channel is configured")
+        payload: dict = {
+            "notificationId": notification_id,
+            "channelIds": channels,
+            "title": title,
+            "body": body,
+        }
+        if navigation is not None:
+            payload["navigation"] = navigation
+        call_kwargs = {"workspace": workspace} if workspace is not None else {}
+        await self.ctx.call("platform.notifications.send", payload, **call_kwargs)
+
+    async def read_delivery(self, notification_id: str) -> dict:
+        return await self.ctx.call("platform.notifications.read_delivery", {"notificationId": notification_id})
+
+
+MOBILE_DELIVERY_POLL_DELAYS = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 12.0)
+TERMINAL_DELIVERY_STATUSES = frozenset({"sent", "failed", "unknown", "cancelled"})
+
+
+HEALTH_CHECK_INTERVAL_S = 30.0
 
 
 class Alerts:
     def __init__(self, store: Store, hub: Hub, indicators: Indicators, pins: Pins, watchlists: Watchlists,
-                 charts: Charts, publish: Callable[[str, dict], None], notifier: Notifier):
+                 charts: Charts, publish: Callable[[str, dict], None], notifier: Notifier, *,
+                 defaults_of: Callable[[str], dict] | None = None,
+                 health_interval: float = HEALTH_CHECK_INTERVAL_S):
         self.store, self.hub, self.indicators, self.watchlists = store, hub, indicators, watchlists
         self.pins = pins
         self.charts = charts
         charts.changed.append(self.chart_changed)
         self.publish, self.notifier = publish, notifier
+        self.defaults_of = defaults_of
+        self.health_interval = health_interval
         self.open: set[str] = set()
         self.records: dict[str, tuple[str, dict]] = {}  # alert id → (workspace, alert), loaded lazily per workspace
         self.loaded: set[str] = set()
@@ -391,6 +622,11 @@ class Alerts:
         self.starting: dict[str, asyncio.Task] = {}
         self.expiry: dict[str, asyncio.TimerHandle] = {}
         self.sending: set[asyncio.Task] = set()
+        self.tracking: set[asyncio.Task] = set()
+        self._bg_tasks: set[asyncio.Task] = set()
+        self._health_task: asyncio.Task | None = None
+        self._pending_meta: dict[str, tuple[dict, dict]] = {}
+        self._watchlist_failures: dict[str, dict[str, str]] = {}
         watchlists.changed.append(self.watchlist_changed)
         store.prune_fired(now_ms() - KEEP_FIRED_MS)
 
@@ -399,7 +635,10 @@ class Alerts:
     def load(self, workspace: str) -> None:
         if workspace not in self.loaded:
             for record in self.store.objects("alert", workspace):
-                self.records[record["id"]] = (workspace, record["value"])
+                value = record["value"]
+                if value.get("updatedAt") is None and "createdAt" in value:
+                    value = {**value, "updatedAt": value["createdAt"]}
+                self.records[record["id"]] = (workspace, value)
             self.loaded.add(workspace)
 
     def all(self, workspace: str) -> list[dict]:
@@ -427,8 +666,14 @@ class Alerts:
         with self.store.transaction():
             self.store.write("DELETE FROM objects WHERE 0", ())  # goes through even with no alerts: clears the item
             for alert in alerts:
-                self.store.put_object("alert", {"id": alert["id"], "value": alert}, workspace)
+                aid = alert["id"]
+                if aid in self._pending_meta:
+                    shapes, pins = self._pending_meta[aid]
+                    self.store.put_object("alert_drawings", {"id": aid, "shapes": shapes}, workspace)
+                    self.store.put_object("alert_pins", {"id": aid, "pins": pins}, workspace)
+                self.store.put_object("alert", {"id": aid, "value": alert}, workspace)
         for alert in alerts:
+            self._pending_meta.pop(alert["id"], None)
             self.publish(workspace, {"type": "alert", "value": alert})
             self.follow(workspace, alert)
 
@@ -440,31 +685,72 @@ class Alerts:
 
     # ── routes ──
 
-    def create(self, workspace: str, spec: dict) -> dict:
-        check_spec(spec, self.watchlists, workspace)
+    async def create(self, workspace: str, spec: dict) -> dict:
+        spec = normalize_timeframe_in_spec(spec)
+        await check_spec(spec, self.watchlists, workspace)
+        spec = recompute_series_id(spec)
         shapes = self.capture(workspace, spec)
+        pins = self.pin(spec)
         self.load(workspace)
         alert_id = "al-" + uuid.uuid4().hex[:12]
-        self.store.put_object("alert_drawings", {"id": alert_id, "shapes": shapes}, workspace)
-        self.store.put_object("alert_pins", {"id": alert_id, "pins": self.pin(spec)}, workspace)
-        alert = self.put(workspace, {**spec, "id": alert_id, "revision": 1, "state": "active",
-                                     "reason": None, "source": None, "outdated": False, "createdAt": now_ms(),
-                                     "lastFiredAt": None, "fireCount": 0})
+        ts = now_ms()
+        alert = {**spec, "id": alert_id, "revision": 1, "state": "active",
+                 "reason": None, "source": None, "outdated": False, "createdAt": ts,
+                 "updatedAt": ts, "lastFiredAt": None, "fireCount": 0}
+        self.records[alert_id] = (workspace, alert)
+        self._pending_meta[alert_id] = (shapes, pins)
+        with self.store.transaction():
+            self.store.put_object("alert_drawings", {"id": alert_id, "shapes": shapes}, workspace)
+            self.store.put_object("alert_pins", {"id": alert_id, "pins": pins}, workspace)
+            self.store.put_object("alert", {"id": alert_id, "value": alert}, workspace)
+        self._pending_meta.pop(alert_id, None)
+        self.publish(workspace, {"type": "alert", "value": alert})
         self.follow(workspace, alert)
-        return alert
+        return self.records[alert_id][1]
 
-    def update(self, workspace: str, alert_id: str, revision: int, spec: dict) -> dict:
+    async def update(self, workspace: str, alert_id: str, revision: int, spec: dict) -> dict:
+        self.checked_revision(workspace, alert_id, revision)
+        spec = normalize_timeframe_in_spec(spec)
+        await check_spec(spec, self.watchlists, workspace)
+        spec = recompute_series_id(spec)
         current = self.checked_revision(workspace, alert_id, revision)
-        check_spec(spec, self.watchlists, workspace)
         shapes = self.capture(workspace, spec)
+        pins = self.pin(spec)
         self.stop(alert_id)
-        self.store.delete_object("alert_fired_bar", alert_id)
-        self.store.put_object("alert_drawings", {"id": alert_id, "shapes": shapes}, workspace)
-        self.store.put_object("alert_pins", {"id": alert_id, "pins": self.pin(spec)}, workspace)
-        alert = self.put(workspace, {**current, **spec, "revision": revision + 1, "state": "active", "reason": None,
-                                     "source": None, "outdated": False})
+        alert = {**current, **spec, "revision": revision + 1, "state": "active", "reason": None,
+                 "source": None, "outdated": False, "updatedAt": now_ms()}
+        self.records[alert_id] = (workspace, alert)
+        self._pending_meta[alert_id] = (shapes, pins)
+        with self.store.transaction():
+            self.store.delete_object("alert_fired_bar", alert_id)
+            self.store.put_object("alert_drawings", {"id": alert_id, "shapes": shapes}, workspace)
+            self.store.put_object("alert_pins", {"id": alert_id, "pins": pins}, workspace)
+            self.store.put_object("alert", {"id": alert_id, "value": alert}, workspace)
+        self._pending_meta.pop(alert_id, None)
+        self.publish(workspace, {"type": "alert", "value": alert})
         self.follow(workspace, alert)
-        return alert
+        return self.records[alert_id][1]
+
+    async def update_to_latest(self, workspace: str, alert_id: str, revision: int) -> dict:
+        """Validate latest on-disk indicator scripts first, then atomically re-pin and restart."""
+        current = self.checked_revision(workspace, alert_id, revision)
+        await validate_latest_indicators(self.pins.catalog, current["conditions"])
+        current = self.checked_revision(workspace, alert_id, revision)
+        pins = self.pin(current)
+        self.stop(alert_id)
+        reason = current.get("reason")
+        if reason and reason.get("code") in ("script_error", "missing_data", "not_found"):
+            reason = None
+        alert = {**current, "revision": revision + 1, "outdated": False,
+                 "reason": reason, "source": None, "updatedAt": now_ms()}
+        with self.store.transaction():
+            self.store.put_object("alert_pins", {"id": alert_id, "pins": pins}, workspace)
+            self.store.put_object("alert", {"id": alert_id, "value": alert}, workspace)
+        self.records[alert_id] = (workspace, alert)
+        self.publish(workspace, {"type": "alert", "value": alert})
+        if alert["state"] == "active":
+            self.follow(workspace, alert)
+        return self.records[alert_id][1]
 
     def set_state(self, workspace: str, alert_id: str, revision: int, state: str) -> dict:
         current = self.checked_revision(workspace, alert_id, revision)
@@ -483,28 +769,114 @@ class Alerts:
         alert = self.put(workspace, {**current, "revision": revision + 1, "state": state, "reason": None,
                                      "source": None})
         self.follow(workspace, alert, retry=state == "active")
-        return alert
+        return self.records[alert_id][1]
 
     def delete(self, workspace: str, alert_id: str) -> None:
         self.get(workspace, alert_id)
         self.stop(alert_id)
         del self.records[alert_id]
-        self.store.delete_object("alert", alert_id)
-        self.store.delete_object("alert_fired_bar", alert_id)
-        self.store.delete_object("alert_drawings", alert_id)
-        self.store.delete_object("alert_pins", alert_id)
+        with self.store.transaction():
+            self.store.delete_object("alert", alert_id)
+            self.store.delete_object("alert_fired_bar", alert_id)
+            self.store.delete_object("alert_drawings", alert_id)
+            self.store.delete_object("alert_pins", alert_id)
         self.publish(workspace, {"type": "alert_removed", "id": alert_id})
 
+    @staticmethod
+    def _alert_timeframe(alert: dict) -> str | None:
+        target = alert["target"]
+        return target["series"].get("timeframe") if target["kind"] == "series" else target.get("timeframe")
+
+    def _enrich_fired(self, workspace: str, event: dict) -> dict:
+        if "alertName" in event and "timeframe" in event:
+            return event
+        self.load(workspace)
+        entry = self.records.get(event["alertId"])
+        if entry is None or entry[0] != workspace:
+            return {
+                **event,
+                "alertName": event.get("alertName"),
+                "timeframe": event.get("timeframe"),
+            }
+        alert = entry[1]
+        return {
+            **event,
+            "alertName": event["alertName"] if "alertName" in event else (alert.get("name") or None),
+            "timeframe": event["timeframe"] if "timeframe" in event else self._alert_timeframe(alert),
+        }
+
     def log(self, workspace: str, alert_id: str | None, before: int | None, limit: int) -> dict:
-        events = self.store.fired(workspace, alert_id, before, limit)
+        events = [self._enrich_fired(workspace, event) for event in self.store.fired(workspace, alert_id, before, limit)]
         return {"events": events, "next": events[-1]["at"] if len(events) == limit else None}
+
+    def clear_log(self, workspace: str, firing_id: str | None = None) -> dict:
+        cleared = self.store.clear_fired(workspace, firing_id)
+        if cleared > 0 or firing_id is None:
+            self.publish(workspace, {"type": "fired_cleared", "id": firing_id})
+        return {"cleared": cleared}
 
     # ── watching while the workspace is open ──
 
     def workspace_opened(self, workspace: str) -> None:
         self.open.add(workspace)
+        self._ensure_health_loop()
         for alert in self.all(workspace):
             self.follow(workspace, alert)
+
+    def _ensure_health_loop(self) -> None:
+        if self.health_interval <= 0:
+            return
+        if self._health_task is None or self._health_task.done():
+            try:
+                self._health_task = asyncio.create_task(self._health_loop(), name="chart-alert-health")
+            except RuntimeError:
+                pass
+
+    async def _health_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self.health_interval)
+            try:
+                await self.check_health_async()
+            except Exception:  # noqa: BLE001 -- periodic check must never crash background task
+                LOG.exception("Periodic alert health check failed")
+
+    def _collect_health_items(self, workspace: str | None = None) -> list[tuple[str, str, dict, dict[str, str]]]:
+        targets = [workspace] if workspace is not None else list(self.open)
+        items: list[tuple[str, str, dict, dict[str, str]]] = []
+        for ws in targets:
+            for alert in list(self.all(ws)):
+                alert_id = alert["id"]
+                stored_pins = (self.store.object("alert_pins", alert_id) or {}).get("pins", {})
+                items.append((ws, alert_id, alert, stored_pins))
+        return items
+
+    def _apply_health_results(self, items: list[tuple[str, str, dict, dict[str, str]]], outdated_map: dict[str, bool]) -> None:
+        for ws, alert_id, _snap, _pins in items:
+            entry = self.records.get(alert_id)
+            if entry is None:
+                continue
+            latest = entry[1]
+            if alert_id in outdated_map and outdated_map[alert_id] != latest.get("outdated", False):
+                self.put(ws, {**latest, "outdated": outdated_map[alert_id]})
+                latest = self.records[alert_id][1]
+            if latest["state"] == "active" and alert_id in self.running:
+                self.source_changed_for(alert_id)
+
+    def check_health(self, workspace: str | None = None) -> None:
+        """Refresh ``outdated`` digests against disk and re-evaluate live feed & indicator health."""
+        items = self._collect_health_items(workspace)
+        outdated_map = compute_outdated_map(self.pins, [(aid, al, sp) for _, aid, al, sp in items], tap_key)
+        self._apply_health_results(items, outdated_map)
+
+    async def check_health_async(self, workspace: str | None = None) -> None:
+        """Non-blocking version of ``check_health`` that offloads disk SHA-256 hashing off the event loop."""
+        items = self._collect_health_items(workspace)
+        if not items:
+            return
+        outdated_map = await asyncio.to_thread(
+            compute_outdated_map, self.pins, [(aid, al, sp) for _, aid, al, sp in items], tap_key
+        )
+        self._apply_health_results(items, outdated_map)
 
     def workspace_closed(self, workspace: str) -> None:
         self.open.discard(workspace)
@@ -528,8 +900,14 @@ class Alerts:
         target = alert["target"]
         if target["kind"] == "series":
             return [(target["instrument"], target["series"])]
-        listed = self.watchlists.get(workspace, target["watchlistId"])
+        listed = await self.watchlists.fetch(workspace, target["watchlistId"])
         instruments = [member["instrument"] for section in listed["sections"] for member in section["members"]]
+        if len(instruments) > MAX_CHART_WATCHLIST_MEMBERS:
+            raise ContractError(
+                "invalid_input",
+                t("Chart supports watchlists up to {limit} symbols; this watchlist has {count}",
+                  limit=MAX_CHART_WATCHLIST_MEMBERS, count=len(instruments)),
+            )
         uses_indicators = any(operand["kind"] in ("indicator", "alertcondition") for condition in alert["conditions"]
                               for operand in operands(condition))
         if uses_indicators and len(instruments) > MAX_INDICATOR_MEMBERS:
@@ -545,31 +923,77 @@ class Alerts:
         fired_bars = (self.store.object("alert_fired_bar", alert_id) or {}).get("bars", {})
         fired_ats = self.store.last_fired(alert_id)  # once per minute counts from the last fire, across reopening
         shapes = self.store.object("alert_drawings", alert_id)["shapes"]
+        created_watches: list[tuple[str, SeriesWatch]] = []
+        start_done = False
         try:
+            is_watchlist = alert["target"]["kind"] == "watchlist"
             members = await self.members(workspace, alert)
             wanted = {instrument["instrumentId"] for instrument, _series in members}
             for watching in [item for item in watchings if item.member["instrumentId"] not in wanted]:
                 self.drop(watching)
             watched = {watching.member["instrumentId"] for watching in watchings}
-            added = []
-            for instrument, series in members:
-                if instrument["instrumentId"] in watched:
-                    continue
-                watch = self.watches.get(series["seriesId"])
-                if watch is None:
-                    feed = await self.hub.acquire(instrument, series)
-                    watch = self.watches.get(series["seriesId"])
+            to_add = [(inst, ser) for inst, ser in members if inst["instrumentId"] not in watched]
+            failures: dict[str, str] = {}
+            first_error: Exception | None = None
+            sem = asyncio.Semaphore(8)
+
+            async def acquire_one(inst: dict, ser: dict):
+                async with sem:
+                    sid = ser["seriesId"]
+                    watch = self.watches.get(sid)
+                    if watch is not None:
+                        return inst, watch
+                    feed = await self.hub.acquire(inst, ser)
+                    if start_done:
+                        self._track(self.hub.release(feed))
+                        raise asyncio.CancelledError
+                    watch = self.watches.get(sid)
                     if watch is None:
-                        watch = self.watches[series["seriesId"]] = SeriesWatch(self, feed)
+                        watch = self.watches[sid] = SeriesWatch(self, feed)
+                        created_watches.append((sid, watch))
                     else:
-                        await self.hub.release(feed)
+                        self._track(self.hub.release(feed))
+                    return inst, watch
+
+            acquired: list[tuple[dict, SeriesWatch]] = []
+            if to_add:
+                acq_tasks = [asyncio.create_task(acquire_one(inst, ser)) for inst, ser in to_add]
+                try:
+                    results = await asyncio.gather(*acq_tasks, return_exceptions=True)
+                except BaseException:
+                    for pending in acq_tasks:
+                        if not pending.done():
+                            pending.cancel()
+                    raise
+                for (inst, _ser), result in zip(to_add, results, strict=True):
+                    if isinstance(result, BaseException):
+                        if isinstance(result, asyncio.CancelledError) or not isinstance(result, Exception):
+                            raise result
+                        if not is_watchlist:
+                            raise result
+                        first_error = first_error or result
+                        failures[inst.get("displaySymbol") or inst["instrumentId"]] = str(result) or t("That didn't go through")
+                    else:
+                        acquired.append(result)
+
+            added = []
+            for instrument, watch in acquired:
                 watching = Watching(self, alert, instrument, watch, fired_bars.get(instrument["instrumentId"]),
                                     fired_ats.get(instrument["instrumentId"]), shapes)
                 watch.watchings.append(watching)
                 watchings.append(watching)
-                added.append(watching)
                 if retry:
-                    await watch.feed.retry()
+                    try:
+                        await watch.feed.retry()
+                    except Exception as error:  # noqa: BLE001 -- isolate per-member retry failure on watchlists
+                        if not is_watchlist:
+                            raise
+                        first_error = first_error or error
+                        sym = instrument.get("displaySymbol") or instrument["instrumentId"]
+                        failures[sym] = str(error) or t("That didn't go through")
+                        self.drop(watching)
+                        continue
+                added.append(watching)
                 if watching.from_bars() and watch.feed.ready.is_set():
                     watching.rebase()  # otherwise the feed's replace does it
             pins = self.store.object("alert_pins", alert_id)["pins"]
@@ -582,14 +1006,65 @@ class Alerts:
             outdated = any(changed for _definition, changed in codes.values())
             if codes and outdated != self.records[alert_id][1]["outdated"]:
                 self.put(workspace, {**self.records[alert_id][1], "outdated": outdated})
-            await asyncio.gather(*(self.attach(tap) for _watching, _key, tap in unattached),
-                                 *(watching.watch.ensure_future(watching.furthest()) for watching in added
-                                   if watching.shapes))
+            task_entries: list[tuple[Watching, asyncio.Task]] = [
+                *((watching, asyncio.create_task(self.attach(tap))) for watching, _key, tap in unattached),
+                *((watching, asyncio.create_task(watching.watch.ensure_future(watching.furthest())))
+                  for watching in added if watching.shapes),
+            ]
+            if task_entries:
+                tasks = [t_obj for _w, t_obj in task_entries]
+                if not is_watchlist:
+                    try:
+                        await asyncio.gather(*tasks)
+                    except BaseException:
+                        for pending in tasks:
+                            if not pending.done():
+                                pending.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        raise
+                else:
+                    try:
+                        results = await asyncio.gather(*tasks, return_exceptions=True)
+                    except BaseException:
+                        for pending in tasks:
+                            if not pending.done():
+                                pending.cancel()
+                        raise
+                    failed_watchings: set[Watching] = set()
+                    for (watching, _task), result in zip(task_entries, results, strict=True):
+                        if isinstance(result, BaseException):
+                            if isinstance(result, asyncio.CancelledError) or not isinstance(result, Exception):
+                                raise result
+                            first_error = first_error or result
+                            failed_watchings.add(watching)
+                            sym = watching.member.get("displaySymbol") or watching.member["instrumentId"]
+                            failures[sym] = str(result) or t("That didn't go through")
+                    for watching in failed_watchings:
+                        if watching in watchings:
+                            self.drop(watching)
+            if is_watchlist and failures:
+                self._watchlist_failures[alert_id] = failures
+                if not watchings and first_error is not None:
+                    raise first_error
+            else:
+                self._watchlist_failures.pop(alert_id, None)
             self.source_changed_for(alert_id)
+        except asyncio.CancelledError:
+            raise
         except ContractError as error:
             self.stop(alert_id)
             self.pause(workspace, alert_id, error.code, error.message)
+        except Exception as error:  # noqa: BLE001 -- unexpected failures must pause the alert cleanly
+            LOG.exception("Alert %s failed to start", alert_id)
+            self.stop(alert_id)
+            self.pause(workspace, alert_id, "unavailable", str(error) or t("That didn't go through"))
         finally:
+            start_done = True
+            for sid, watch in created_watches:
+                if not watch.watchings and self.watches.get(sid) is watch:
+                    watch.close()
+                    del self.watches[sid]
+                    self._track(self.hub.release(watch.feed))
             if self.starting.get(alert_id) is asyncio.current_task():
                 self.starting.pop(alert_id, None)
 
@@ -608,6 +1083,7 @@ class Alerts:
         handle = self.expiry.pop(alert_id, None)
         if handle is not None:
             handle.cancel()
+        self._watchlist_failures.pop(alert_id, None)
         for watching in list(self.running.pop(alert_id, [])):
             self.drop(watching)
 
@@ -623,12 +1099,57 @@ class Alerts:
         if not watch.watchings:
             watch.close()
             del self.watches[watch.feed.series["seriesId"]]
-            asyncio.ensure_future(self.hub.release(watch.feed))
+            self._track(self.hub.release(watch.feed))
 
-    def pause(self, workspace: str, alert_id: str, code: str, message: str) -> None:
+    def _track(self, coro) -> asyncio.Task:
+        task = asyncio.ensure_future(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    def pause(self, workspace: str, alert_id: str, code: str, message: str, line: int | None = None) -> None:
         alert = self.records[alert_id][1]
+        reason = {"code": code, "message": message, **({"line": line} if line is not None else {})}
         self.put(workspace, {**alert, "state": "paused", "revision": alert["revision"] + 1,
-                             "reason": {"code": code, "message": message}, "source": None})
+                             "reason": reason, "source": None})
+
+    def schedule_indicator_failed(
+        self,
+        alert_id: str,
+        code: str,
+        message: str,
+        line: int | None = None,
+        watching: Watching | None = None,
+    ) -> None:
+        try:
+            asyncio.get_running_loop().call_soon(self.indicator_failed, alert_id, code, message, line, watching)
+        except RuntimeError:
+            self.indicator_failed(alert_id, code, message, line, watching)
+
+    def indicator_failed(
+        self,
+        alert_id: str,
+        code: str,
+        message: str,
+        line: int | None = None,
+        watching: Watching | None = None,
+    ) -> None:
+        entry = self.records.get(alert_id)
+        if entry is None:
+            return
+        workspace, alert = entry
+        if alert["state"] != "active":
+            return
+        if alert["target"]["kind"] == "watchlist" and watching is not None and code != "script_error":
+            running = self.running.get(alert_id, [])
+            if watching in running and len(running) > 1:
+                self.drop(watching)
+                sym = watching.member.get("displaySymbol") or watching.member["instrumentId"]
+                self._watchlist_failures.setdefault(alert_id, {})[sym] = message
+                self.source_changed_for(alert_id)
+                return
+        self.stop(alert_id)
+        self.pause(workspace, alert_id, code, message, line)
 
     def expire(self, workspace: str, alert_id: str) -> None:
         self.stop(alert_id)
@@ -644,10 +1165,17 @@ class Alerts:
                     self.stop(alert["id"])
                     self.pause(workspace, alert["id"], "watchlist_deleted", t("The watchlist was deleted"))
                 elif alert["id"] in self.running or alert["id"] in self.starting:
-                    task = self.starting.pop(alert["id"], None)
-                    if task is not None:
-                        task.cancel()
-                    self.starting[alert["id"]] = asyncio.ensure_future(self.start(workspace, alert, False))
+                    prev = self.starting.pop(alert["id"], None)
+                    if prev is not None:
+                        prev.cancel()
+
+                    async def _restart(prev_task=prev, ws=workspace, current_alert=alert):
+                        if prev_task is not None:
+                            await asyncio.gather(prev_task, return_exceptions=True)
+                        if self.starting.get(current_alert["id"]) is asyncio.current_task():
+                            await self.start(ws, current_alert, False)
+
+                    self.starting[alert["id"]] = asyncio.ensure_future(_restart())
 
     def pin(self, spec: dict) -> dict[str, str]:
         """The digest of every indicator the conditions use; its code is kept."""
@@ -666,20 +1194,27 @@ class Alerts:
                 if not operand or operand["kind"] != "drawing":
                     continue
                 document = self.charts.entry(workspace, operand["chartId"]).document
-                if document.chartType in BRICK_TYPES:
+                found_group: str | None = None
+                drawing = None
+                for grp, items in document.drawings.items():
+                    hit = next((item for item in items if item.id == operand["drawingId"]), None)
+                    if hit is not None:
+                        found_group, drawing = grp, hit
+                        break
+                if drawing is None or found_group is None:
+                    raise ContractError("not_found", t("No drawing {drawingId} on chart {chartId}", drawingId=operand['drawingId'], chartId=operand['chartId']))
+                if any(found_group.endswith(f":{bt}") for bt in BRICK_TYPES):
                     raise ContractError("invalid_input", t("Drawing alerts are not offered on brick chart types"))
                 if target["kind"] == "series":
                     target_inst = target["instrument"].get("instrumentId")
-                    if target_inst and target_inst != document.instrument.get("instrumentId"):
-                        raise ContractError("invalid_input", t("The drawing belongs to a different symbol than the alert"))
                     target_basis = target["series"].get("priceBasis")
-                    doc_basis = document.series.get("priceBasis")
-                    if target_basis and doc_basis and target_basis != doc_basis:
-                        raise ContractError("invalid_input", t("The drawing belongs to a different price basis than the alert"))
-                active_drawings = document.drawings.get(drawing_group(document), [])
-                drawing = next((item for item in active_drawings if item.id == operand["drawingId"]), None)
-                if drawing is None:
-                    raise ContractError("not_found", t("No drawing {drawingId} on chart {chartId}", drawingId=operand['drawingId'], chartId=operand['chartId']))
+                    if target_inst and target_basis:
+                        if found_group != f"{target_inst}:{target_basis}":
+                            if not found_group.startswith(f"{target_inst}:"):
+                                raise ContractError("invalid_input", t("The drawing belongs to a different symbol than the alert"))
+                            raise ContractError("invalid_input", t("The drawing belongs to a different price basis than the alert"))
+                    elif target_inst and not found_group.startswith(f"{target_inst}:"):
+                        raise ContractError("invalid_input", t("The drawing belongs to a different symbol than the alert"))
                 if drawing.tool not in ALERT_TOOLS:
                     raise ContractError("invalid_input", t("Alerts are not offered on a {tool} drawing", tool=drawing.tool))
                 channel = condition["op"] in CHANNEL_OPS and side == "right" and not condition.get("right2")
@@ -720,7 +1255,7 @@ class Alerts:
             self.store.put_object("alert_drawings", stored, workspace)
             for watching in self.running.get(alert["id"], []):
                 watching.shapes.update(stored["shapes"])
-                asyncio.ensure_future(watching.watch.ensure_future(watching.furthest()))
+                self._track(watching.watch.ensure_future(watching.furthest()))
 
     # ── Market's state of the watched series ──
 
@@ -729,22 +1264,25 @@ class Alerts:
             self.source_changed_for(alert_id)
 
     def source_changed_for(self, alert_id: str) -> None:
-        """Failed pauses the alert (the user retries); recovering shows on it while it waits;
-        connecting (before the first live) is only waiting and shows nothing."""
-        workspace, alert = self.records[alert_id]
-        statuses = [watching.watch.feed.status for watching in self.running.get(alert_id, [])
-                    if watching.watch.feed.status is not None]
-        failed = next((status for status in statuses if status["state"] == "failed"), None)
-        if failed is not None:
-            self.stop(alert_id)
-            problem = failed["problem"] or {}
-            self.pause(workspace, alert_id, "source_failed", problem.get("message") or t("That didn't go through"))
+        """Evaluate feed & indicator runtime health for an active alert; failed pauses it."""
+        entry = self.records.get(alert_id)
+        if entry is None:
             return
-        recovering = next((status for status in statuses if status["state"] == "recovering"), None)
-        source = None if recovering is None else {
-            "code": "recovering", "message": (recovering["problem"] or {}).get("message") or t("Market is recovering the data")}
-        if source != alert["source"]:
-            self.put(workspace, {**alert, "source": source})
+        workspace, alert = entry
+        if alert["state"] != "active":
+            return
+        action, info = diagnose_source(
+            alert,
+            self.running.get(alert_id, []),
+            tap_key,
+            failed_members=self._watchlist_failures.get(alert_id),
+        )
+        if action == "pause" and info is not None:
+            self.stop(alert_id)
+            self.pause(workspace, alert_id, info["code"], info["message"])
+            return
+        if info != alert.get("source"):
+            self.put(workspace, {**alert, "source": info})
 
     # ── firing ──
 
@@ -758,7 +1296,9 @@ class Alerts:
         message = alert["message"] or default_message(alert, symbol)
         if alert["target"]["kind"] == "watchlist" and alert["message"]:
             message = f"{symbol}: {message}"
-        event = {"id": "fi-" + uuid.uuid4().hex[:12], "alertId": alert["id"], "at": fired_at, "barTime": bar_time,
+        event = {"id": "fi-" + uuid.uuid4().hex[:12], "alertId": alert["id"],
+                 "alertName": alert.get("name") or None, "timeframe": self._alert_timeframe(alert),
+                 "at": fired_at, "barTime": bar_time,
                  "instrumentId": member["instrumentId"], "symbol": symbol, "message": message, "value": value,
                  "delivered": {}}
         once = alert["frequency"] == "once"
@@ -778,14 +1318,97 @@ class Alerts:
         self.sending.add(task)
         task.add_done_callback(self.sending.discard)
 
+    def _chart_instrument_id(self, workspace: str, chart_id: str) -> str | None:
+        entry = self.charts.entries.get(chart_id)
+        if entry is not None:
+            return entry.document.instrument.get("instrumentId") if entry.workspace == workspace else None
+        stored = self.store.chart(chart_id)
+        if stored is not None and stored["workspace"] == workspace:
+            return stored["document"]["instrument"].get("instrumentId")
+        return None
+
+    def _navigation_for(self, workspace: str, alert: dict, event: dict) -> dict | None:
+        target = alert.get("target")
+        if not target:
+            return None
+        instrument_id = event["instrumentId"]
+        object_id: str | None = None
+        if target["kind"] == "series":
+            chart_id = target.get("chartId")
+            if chart_id and self._chart_instrument_id(workspace, chart_id) == instrument_id:
+                object_id = f"chart:{chart_id}"
+            else:
+                series = target["series"]
+                object_id = f"instrument:{instrument_id}/{series['timeframe']}"
+                price_basis = series.get("priceBasis")
+                if price_basis and price_basis != "last":
+                    object_id += f";basis={price_basis}"
+                import_id = series.get("importId")
+                if import_id:
+                    object_id += f";import={import_id}"
+        elif target["kind"] == "watchlist":
+            object_id = f"instrument:{instrument_id}/{target['timeframe']}"
+        if object_id is None:
+            return None
+        return {"workspaceId": workspace, "panel": "chart.main", "state": {"objectId": object_id}}
+
     async def notify(self, workspace: str, alert: dict, event: dict) -> None:
-        title = alert["name"] or f"Alert on {event['symbol']}"
-        event["delivered"] = await self.notifier.deliver(alert["channels"], title, event["message"], event["id"])
-        self.store.update_fired(event)
-        self.publish(workspace, {"type": "fired", "event": event})
+        title = alert["name"] or t("Alert on {symbol}", symbol=event["symbol"])
+        channels = dict(alert["channels"])
+        if self.defaults_of is not None:
+            defaults = self.defaults_of(workspace)
+            for key in ("soundId", "soundDuration", "soundVolume"):
+                if channels.get(key) is None and defaults.get(key) is not None:
+                    channels[key] = defaults[key]
+        navigation = self._navigation_for(workspace, alert, event)
+        event["delivered"] = await self.notifier.deliver(
+            channels, title, event["message"], event["id"], workspace, navigation,
+        )
+        if self.store.update_fired(event) > 0:
+            self.publish(workspace, {"type": "fired", "event": event})
+        if event["delivered"].get("mobile") == "sent" and getattr(self.notifier, "read_delivery", None) is not None:
+            task = asyncio.create_task(self._track_mobile_delivery(workspace, dict(event)))
+            self.tracking.add(task)
+            task.add_done_callback(self.tracking.discard)
+
+    async def _track_mobile_delivery(self, workspace: str, event: dict) -> None:
+        reader = getattr(self.notifier, "read_delivery", None)
+        if reader is None:
+            return
+        for delay in MOBILE_DELIVERY_POLL_DELAYS:
+            await asyncio.sleep(delay)
+            try:
+                result = await reader(event["id"])
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+            deliveries = result.get("deliveries") if isinstance(result, dict) else None
+            if not isinstance(deliveries, list) or not deliveries:
+                return
+            statuses = [item.get("status") for item in deliveries if isinstance(item, dict)]
+            if not statuses:
+                return
+            if all(status in TERMINAL_DELIVERY_STATUSES for status in statuses):
+                if any(status == "failed" for status in statuses):
+                    updated = {**event, "delivered": {**event["delivered"], "mobile": "failed"}}
+                    if self.store.update_fired(updated) > 0:
+                        self.publish(workspace, {"type": "fired", "event": updated})
+                return
 
     async def close(self) -> None:
+        if self._health_task is not None and not self._health_task.done():
+            self._health_task.cancel()
+            await asyncio.gather(self._health_task, return_exceptions=True)
+            self._health_task = None
+        close_notifier = getattr(self.notifier, "close", None)
+        if close_notifier is not None:
+            close_notifier()
         for alert_id in list(self.running) + list(self.starting):
             self.stop(alert_id)
-        for task in list(self.sending):
-            await task
+        if self.tracking:
+            for task in list(self.tracking):
+                task.cancel()
+            await asyncio.gather(*list(self.tracking), return_exceptions=True)
+        if self.sending:
+            await asyncio.gather(*list(self.sending), return_exceptions=True)

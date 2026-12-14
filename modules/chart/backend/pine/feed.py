@@ -16,11 +16,10 @@ from __future__ import annotations
 
 import json
 import math
-import re
+import os
 import threading
 from dataclasses import dataclass
 from datetime import UTC
-from pathlib import Path
 
 from pynecore.core.plugin.live_provider import LiveProviderConfig, LiveProviderPlugin
 from pynecore.core.syminfo import SymInfo
@@ -28,16 +27,9 @@ from pynecore.types.ohlcv import OHLCV
 from talyx_sdk.atomic import open_shared_read
 
 from modules.chart.backend.pine import history
+from modules.chart.backend.pine.symbols import feed_file, forming_file, row_line, split_symbol
 
-
-def feed_file(directory: str | Path, symbol: str, timeframe: str) -> Path:
-    return Path(directory) / (re.sub(r"[^A-Za-z0-9]+", "_", f"{symbol}@{timeframe}") + ".jsonl")
-
-
-def row_line(kind: str, bar: dict) -> list:
-    volume = bar["volume"]
-    return [kind, bar["time"], bar["closeTime"], bar["open"], bar["high"], bar["low"], bar["close"],
-            None if volume is None else volume]
+__all__ = ["TalyxFeed", "TalyxFeedConfig", "feed_file", "forming_file", "row_line", "split_symbol"]
 
 
 @dataclass
@@ -60,6 +52,7 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
         self.history: tuple[str, int] | None = None  # the history file the first rows of ``closed`` come from
         self.forming: list | None = None
         self.offset = 0
+        self._file_id: tuple[int, int] | None = None
         self.connected = False
         self.warmup_start: int | None = None  # older rows were never part of this child's run
         self.sent = 0  # closed rows before this index were handed to the child already
@@ -68,10 +61,19 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
 
     def read(self) -> None:
         path = feed_file(self.config.directory, self.symbol, self.timeframe)
+        prev_sent_time: int | None = None
         with open_shared_read(path, "rb") as stream:
+            stat = os.fstat(stream.fileno())
+            file_id = (stat.st_dev, stat.st_ino) if stat.st_ino else None
             stream.seek(0, 2)
-            if stream.tell() < self.offset:
+            replaced = stream.tell() < self.offset or (
+                file_id is not None and self._file_id is not None and file_id != self._file_id
+            )
+            if replaced:
+                if 0 < self.sent <= len(self.closed):
+                    prev_sent_time = self.closed[self.sent - 1][1]
                 self.closed, self.forming, self.offset, self.sent = [], None, 0, 0
+            self._file_id = file_id
             stream.seek(self.offset)
             chunk = stream.read()
         end = chunk.rfind(b"\n") + 1  # a line still being written waits for the next read
@@ -89,6 +91,27 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
                     self.forming = None
             else:
                 self.forming = row
+        if prev_sent_time is not None:
+            while self.sent < len(self.closed) and self.closed[self.sent][1] <= prev_sent_time:
+                self.sent += 1
+        fpath = forming_file(self.config.directory, self.symbol, self.timeframe)
+        try:
+            with open_shared_read(fpath, "rb") as stream:
+                raw = stream.read().strip()
+        except FileNotFoundError:
+            raw = b""
+        if raw:
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                row = None
+            if isinstance(row, list) and len(row) >= 8 and row[0] == "f":
+                if not self.closed or row[1] > self.closed[-1][1]:
+                    self.forming = row
+                else:
+                    self.forming = None
+        elif self.forming is not None and self.closed and self.forming[1] <= self.closed[-1][1]:
+            self.forming = None
 
     @staticmethod
     def candle(row: list, closed: bool) -> OHLCV:
@@ -146,7 +169,7 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
         need = getattr(threading.current_thread(), "need", None)  # in the worker: an instance's thread
         if need is not None:
             need(self.symbol, self.timeframe)
-        prefix, _, ticker = self.symbol.partition(":")
+        prefix, ticker = split_symbol(self.symbol.split("\x1f", 1)[0])
         self.syminfo = SymInfo(prefix=prefix, ticker=ticker, description=ticker, period=self.timeframe,
                                currency="", basecurrency=None, type="crypto", mintick=1e-8, pricescale=100_000_000,
                                pointvalue=1, mincontract=1, opening_hours=[], session_starts=[], session_ends=[],

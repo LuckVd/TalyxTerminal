@@ -15,68 +15,550 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from functools import lru_cache
+from itertools import repeat
+from operator import attrgetter
 from zoneinfo import ZoneInfo
 
 import numpy as np
+import orjson
 from talyx_sdk.i18n import t
 
 from vocabulary.instruments import MarketInstrument, MarketSeries, ohlcv_series
 
 from . import bars, calendars
-from .common import DAY_NS, NS, MarketError, now_ns
-from .data import MAX_PAGE, READ_REQUEST_LIMIT, _rebase
+from .common import MarketError, now_ns
+from .data import READ_REQUEST_LIMIT, _problem_error, _rebase
 from .routing import in_worker
 from .sources.hkex import URL as HKEX_LIST
+from .sources.precious import precious_price_increment
 from .store import DocumentStore, SeriesKey
 
 RULES = "https://www.sse.com.cn/lawandrules/sselawsrules2025/fund/trading/c/c_20260424_10817739.shtml"
 TAX = "https://shanxi.chinatax.gov.cn/web/detail/sx-11400-545-1780448"
 COMMISSION = "https://www.interactivebrokers.com/en/pricing/commissions-stocks.php"
 US_TICK_RELIEF = "https://www.sec.gov/files/rules/exorders/2026/34-105656.pdf"
-VERSION = "equity-rules-2026-11-20-v5"
+VERSION = "equity-rules-2026-12-12-v7"
 FIELDS = ("fees", "minQuantity", "quantityIncrement", "quantityUnit", "contractMultiplier", "priceIncrement")
 HK_SPREADS = "https://www.hkex.com.hk/Services/Circulars-and-Notices/Participant-and-Members-Circulars/SEHK/2026/20260731_LSD_046_2026"
 # Minimum price steps by price, the one place for them.
 # US, Regulation NMS Rule 612: $0.01 at $1.00 and above, $0.0001 below; SEC release 34-105656 keeps this regime
 # through the first business day of November 2027 (US_TICK_RELIEF); after it, stocks with narrow quoted spreads may trade
 # in $0.005 steps, which this does not tell apart yet, so $0.01 stays (a coarser step never makes a price unreachable).
-# Hong Kong, HKEX spread table for stocks, REITs and equity warrants after phase 2 of the minimum spread reduction
-# (2026-08-03, HKEX notice LSD 046 2026): "from 0.01 to 0.25", then "over" each bound "up to" the next, so a price
-# on a bound takes the lower band's step. Exchange traded products use another table, not held here.
-_HK_STEPS = ((Decimal("0.25"), Decimal("0.001")), (Decimal("10"), Decimal("0.005")), (Decimal("20"), Decimal("0.01")),
-             (Decimal("50"), Decimal("0.02")), (Decimal("100"), Decimal("0.05")), (Decimal("200"), Decimal("0.1")),
-             (Decimal("500"), Decimal("0.2")), (Decimal("1000"), Decimal("0.5")), (Decimal("2000"), Decimal("1")),
-             (Decimal("5000"), Decimal("2")), (Decimal("9995"), Decimal("5")))
+# Hong Kong, HKEX Second Schedule spread tables:
+# - Part A ("01"): Stocks, REITs, closed-end investment companies, DRs — three historical phases:
+#   * Before 2025-08-04: original Part A (10-20 HKD -> 0.02; 20-100 HKD -> 0.05; 0.50-10 HKD -> 0.01)
+#   * 2025-08-04..2026-08-02 (Phase 1): 10-20 HKD -> 0.01; 20-50 HKD -> 0.02
+#   * From 2026-08-03 (Phase 2, LSD 046 2026): 0.25-10 HKD -> 0.005
+# - Part B ("03"): Debt securities & fixed-income/money-market ETPs — uniform 0.05
+# - Part D ("05"): Exchange Traded Products (ETFs & L&I products) from 2020-06-01 (before that, Part A pre-Phase 1).
+# "from 0.01 to ...", then "over" each bound "up to" the next, so a price on a bound takes the lower band's step.
+_HK_PART_A_PRE = (
+    (Decimal("0.25"), Decimal("0.001")), (Decimal("0.5"), Decimal("0.005")), (Decimal("10"), Decimal("0.01")),
+    (Decimal("20"), Decimal("0.02")), (Decimal("100"), Decimal("0.05")), (Decimal("200"), Decimal("0.1")),
+    (Decimal("500"), Decimal("0.2")), (Decimal("1000"), Decimal("0.5")), (Decimal("2000"), Decimal("1")),
+    (Decimal("5000"), Decimal("2")), (Decimal("9995"), Decimal("5")),
+)
+_HK_PART_A_P1 = (
+    (Decimal("0.25"), Decimal("0.001")), (Decimal("0.5"), Decimal("0.005")), (Decimal("10"), Decimal("0.01")),
+    (Decimal("20"), Decimal("0.01")), (Decimal("50"), Decimal("0.02")), (Decimal("100"), Decimal("0.05")),
+    (Decimal("200"), Decimal("0.1")), (Decimal("500"), Decimal("0.2")), (Decimal("1000"), Decimal("0.5")),
+    (Decimal("2000"), Decimal("1")), (Decimal("5000"), Decimal("2")), (Decimal("9995"), Decimal("5")),
+)
+_HK_PART_A_P2 = (
+    (Decimal("0.25"), Decimal("0.001")), (Decimal("10"), Decimal("0.005")), (Decimal("20"), Decimal("0.01")),
+    (Decimal("50"), Decimal("0.02")), (Decimal("100"), Decimal("0.05")), (Decimal("200"), Decimal("0.1")),
+    (Decimal("500"), Decimal("0.2")), (Decimal("1000"), Decimal("0.5")), (Decimal("2000"), Decimal("1")),
+    (Decimal("5000"), Decimal("2")), (Decimal("9995"), Decimal("5")),
+)
+_HK_PART_D = (
+    (Decimal("1"), Decimal("0.001")), (Decimal("5"), Decimal("0.002")), (Decimal("10"), Decimal("0.005")),
+    (Decimal("20"), Decimal("0.01")), (Decimal("100"), Decimal("0.02")), (Decimal("200"), Decimal("0.05")),
+    (Decimal("500"), Decimal("0.1")), (Decimal("1000"), Decimal("0.2")), (Decimal("2000"), Decimal("0.5")),
+    (Decimal("9999"), Decimal("1")),
+)
+_HK_PART_A_P1_START = "2025-08-04"
+_HK_PART_A_P2_START = "2026-08-03"
+_HK_PART_D_START = "2020-06-01"
+_HK_PART_A_P1_DT = np.datetime64(_HK_PART_A_P1_START, "D")
+_HK_PART_A_P2_DT = np.datetime64(_HK_PART_A_P2_START, "D")
+_HK_PART_D_DT = np.datetime64(_HK_PART_D_START, "D")
 
 
-def tick(market: str, price: float, day: str) -> Decimal:
-    """The minimum price step of a US or Hong Kong stock trading at ``price`` on ``day`` (ISO date)."""
+def _compile_spread_table(table: tuple[tuple[Decimal, Decimal], ...]) -> tuple[np.ndarray, np.ndarray, tuple[str, ...]]:
+    bounds = np.asarray([float(bound) for bound, _ in table], dtype=np.float64)
+    steps_f = np.asarray([float(step) for _, step in table], dtype=np.float64)
+    steps_s = tuple(str(step) for _, step in table)
+    return bounds, steps_f, steps_s
+
+
+_HK_PART_A_PRE_VEC = _compile_spread_table(_HK_PART_A_PRE)
+_HK_PART_A_P1_VEC = _compile_spread_table(_HK_PART_A_P1)
+_HK_PART_A_P2_VEC = _compile_spread_table(_HK_PART_A_P2)
+_HK_PART_D_VEC = _compile_spread_table(_HK_PART_D)
+_IDENTITY_PRICE_MAP = {"scale": "1", "offset": "0", "maxError": "0"}
+
+
+def tick(market: str, price: float, day: str, spread_table: str | None = None) -> Decimal:
+    """The minimum price step of a US or Hong Kong listing trading at ``price`` on ``day`` (ISO date)."""
     value = Decimal(_price(price))
     if market == "US":
         return Decimal("0.01") if value >= 1 else Decimal("0.0001")
-    return next((step for bound, step in _HK_STEPS if value <= bound), _HK_STEPS[-1][1])
+    code = (spread_table or "01").strip().upper()
+    if code in ("03", "3", "B", "PART B"):
+        return Decimal("0.05")
+    if code in ("05", "5", "D", "PART D"):
+        if day >= _HK_PART_D_START:
+            return next((step for bound, step in _HK_PART_D if value <= bound), _HK_PART_D[-1][1])
+        table = _HK_PART_A_PRE
+    elif day >= _HK_PART_A_P2_START:
+        table = _HK_PART_A_P2
+    elif day >= _HK_PART_A_P1_START:
+        table = _HK_PART_A_P1
+    else:
+        table = _HK_PART_A_PRE
+    return next((step for bound, step in table if value <= bound), table[-1][1])
+
+
+def _lookup_table_vec(
+    prices_r: np.ndarray,
+    compiled: tuple[np.ndarray, np.ndarray, tuple[str, ...]],
+) -> tuple[np.ndarray, list[str]]:
+    bounds, steps_f, steps_s = compiled
+    idx = np.minimum(np.searchsorted(bounds, prices_r, side="left"), len(bounds) - 1)
+    return steps_f[idx], [steps_s[i] for i in idx.tolist()]
+
+
+def tick_vec(
+    market: str,
+    prices: np.ndarray,
+    days: np.ndarray,
+    spread_table: str | None = None,
+) -> tuple[np.ndarray, list[str]]:
+    """Vectorized minimum price steps for US or Hong Kong listings, matching ``tick`` exactly."""
+    prices_r = np.round(np.asarray(prices, dtype=np.float64), 9)
+    n = len(prices_r)
+    if n == 0:
+        return np.empty(0, dtype=np.float64), []
+    finite_mask = np.isfinite(prices_r)
+    if not finite_mask.all():
+        out_f = np.full(n, np.nan, dtype=np.float64)
+        out_s: list[str] = [""] * n
+        valid_pos = np.flatnonzero(finite_mask)
+        if len(valid_pos):
+            days_arr = days if isinstance(days, np.ndarray) else np.asarray(days)
+            vf, vs = tick_vec(market, prices_r[valid_pos], days_arr[valid_pos], spread_table)
+            out_f[valid_pos] = vf
+            for p, text in zip(valid_pos.tolist(), vs, strict=True):
+                out_s[p] = text
+        return out_f, out_s
+    if market == "US":
+        ge1 = prices_r >= 1.0
+        if ge1.all():
+            return np.full(n, 0.01, dtype=np.float64), ["0.01"] * n
+        if not ge1.any():
+            return np.full(n, 0.0001, dtype=np.float64), ["0.0001"] * n
+        return np.where(ge1, 0.01, 0.0001), ["0.01" if flag else "0.0001" for flag in ge1.tolist()]
+    code = (spread_table or "01").strip().upper()
+    if code in ("03", "3", "B", "PART B"):
+        return np.full(n, 0.05, dtype=np.float64), ["0.05"] * n
+    days_d = days if isinstance(days, np.ndarray) and days.dtype == np.dtype("datetime64[D]") else np.asarray(days, dtype="datetime64[D]")
+    if code in ("05", "5", "D", "PART D"):
+        mask_d = days_d >= _HK_PART_D_DT
+        if mask_d.all():
+            return _lookup_table_vec(prices_r, _HK_PART_D_VEC)
+        if not mask_d.any():
+            return _lookup_table_vec(prices_r, _HK_PART_A_PRE_VEC)
+        out_f = np.empty(n, dtype=np.float64)
+        out_s: list[str] = [""] * n
+        for mask, compiled in ((mask_d, _HK_PART_D_VEC), (~mask_d, _HK_PART_A_PRE_VEC)):
+            pos = np.flatnonzero(mask)
+            sf, ss = _lookup_table_vec(prices_r[pos], compiled)
+            out_f[pos] = sf
+            for p, text in zip(pos.tolist(), ss, strict=True):
+                out_s[p] = text
+        return out_f, out_s
+    # Part A ("01"): 3 historical phases
+    mask_p2 = days_d >= _HK_PART_A_P2_DT
+    if mask_p2.all():
+        return _lookup_table_vec(prices_r, _HK_PART_A_P2_VEC)
+    mask_p1 = (~mask_p2) & (days_d >= _HK_PART_A_P1_DT)
+    mask_pre = (~mask_p2) & (~mask_p1)
+    if mask_pre.all():
+        return _lookup_table_vec(prices_r, _HK_PART_A_PRE_VEC)
+    if mask_p1.all():
+        return _lookup_table_vec(prices_r, _HK_PART_A_P1_VEC)
+    out_f = np.empty(n, dtype=np.float64)
+    out_s = [""] * n
+    for mask, compiled in (
+        (mask_pre, _HK_PART_A_PRE_VEC),
+        (mask_p1, _HK_PART_A_P1_VEC),
+        (mask_p2, _HK_PART_A_P2_VEC),
+    ):
+        if mask.any():
+            pos = np.flatnonzero(mask)
+            sf, ss = _lookup_table_vec(prices_r[pos], compiled)
+            out_f[pos] = sf
+            for p, text in zip(pos.tolist(), ss, strict=True):
+                out_s[p] = text
+    return out_f, out_s
 
 
 def _cn_tick(record: dict) -> str:
     return "0.001" if record["assetClass"] == "fund" else "0.01"
 
 
+_CN_20PCT_ETF_START = "2020-08-24"
+_SZ_20PCT_ETFS = frozenset({
+    "159915", "159948", "159952", "159957", "159958", "159964", "159967", "159977",
+    "159781", "159782", "159783", "159784", "159785", "159786", "159787", "159788", "159789",
+    "159810", "159820", "159853", "159887", "159500", "159509",
+})
+_CN_20PCT_ETF_NAME_TOKENS = ("科创", "创业板", "双创", "创50", "创成长", "创蓝筹", "star 50", "star50", "chinext")
+
+
+def _is_cn_20pct_etf(number: str, exchange: str, name: str | None) -> bool:
+    """True for STAR / ChiNext / Dual-Innovation ETFs eligible for 20% daily limits from 2020-08-24."""
+    if exchange == "SH" and number.startswith(("588", "589")):
+        return True
+    if exchange == "SZ" and number in _SZ_20PCT_ETFS:
+        return True
+    if name:
+        lowered = name.lower()
+        return any(token in lowered for token in _CN_20PCT_ETF_NAME_TOKENS)
+    return False
+
+
+def cn_limit_pct(
+    code: str,
+    asset_class: str,
+    day: str,
+    is_st: bool | None,
+    *,
+    listed_date: str | None = None,
+    trading_days_since_listing: int | None = None,
+    name: str | None = None,
+) -> tuple[Decimal | None, str]:
+    """Return ``(limit_ratio, evidence)`` for an A-share session, or ``(None, reason)`` if unlimited or ST missing."""
+    upper_code = code.strip().upper()
+    number, _, exchange = upper_code.partition(".")
+    if asset_class == "fund":
+        if _is_cn_20pct_etf(number, exchange, name):
+            if day >= _CN_20PCT_ETF_START:
+                return Decimal("0.20"), "A-share STAR/ChiNext ETF 20% daily price limit (effective 2020-08-24)"
+            return Decimal("0.10"), "A-share ETF/fund 10% daily price limit (pre-2020-08-24)"
+        return Decimal("0.10"), "A-share ETF/fund 10% daily price limit"
+    if exchange == "BJ":
+        if listed_date is not None and day == listed_date:
+            return None, "BSE IPO first trading day has no daily price limit"
+        if trading_days_since_listing is not None and trading_days_since_listing == 0:
+            return None, "BSE IPO first trading day has no daily price limit"
+        return Decimal("0.30"), "BSE 30% daily price limit from second trading day"
+    if exchange == "SH" and number.startswith(("688", "689")):
+        if trading_days_since_listing is not None and trading_days_since_listing < 5:
+            return None, "STAR Market first 5 trading days have no daily price limit"
+        return Decimal("0.20"), "STAR Market 20% daily price limit"
+    if exchange == "SZ" and number.startswith(("300", "301")):
+        if day >= "2020-08-24":
+            if trading_days_since_listing is not None and trading_days_since_listing < 5:
+                return None, "ChiNext first 5 trading days have no daily price limit"
+            return Decimal("0.20"), "ChiNext 20% daily price limit (effective 2020-08-24)"
+        if is_st is None:
+            return None, "ChiNext pre-2020-08-24 daily limit requires ST status for this date"
+        return (Decimal("0.05"), "ChiNext ST 5% daily price limit (pre-2020-08-24)") if is_st else (
+            Decimal("0.10"), "ChiNext 10% daily price limit (pre-2020-08-24)"
+        )
+    # Shanghai / Shenzhen Main Board (60*, 00*, 002*):
+    if trading_days_since_listing is not None:
+        if day >= "2023-04-10" and trading_days_since_listing < 5:
+            return None, "Main board registration-system IPO first 5 trading days have no daily price limit"
+        if trading_days_since_listing == 0:
+            return None, "Main board IPO first trading day has no standard 10% price limit"
+    if is_st is None:
+        return None, "A-share mainboard daily limits require ST status, which is not available for this date"
+    if is_st:
+        if day >= "2026-07-06":
+            return Decimal("0.10"), "Main board ST 10% daily price limit (effective 2026-07-06)"
+        return Decimal("0.05"), "Main board ST 5% daily price limit"
+    return Decimal("0.10"), "Main board 10% daily price limit"
+
+
+def cn_price_limits(
+    code: str,
+    asset_class: str,
+    day: str,
+    reference: Decimal | None,
+    increment: Decimal,
+    is_st: bool | None,
+    *,
+    listed_date: str | None = None,
+    trading_days_since_listing: int | None = None,
+    raw_high: Decimal | None = None,
+    raw_low: Decimal | None = None,
+    name: str | None = None,
+) -> tuple[Decimal | None, Decimal | None, str]:
+    """Compute ``(rawLower, rawUpper, evidence)`` using ``ROUND_HALF_UP`` to ``increment``."""
+    if reference is None:
+        return None, None, "No previous close reference for daily price limit"
+    pct, evidence = cn_limit_pct(
+        code, asset_class, day, is_st,
+        listed_date=listed_date, trading_days_since_listing=trading_days_since_listing, name=name,
+    )
+    if pct is None:
+        return None, None, evidence
+    raw_upper = (reference * (Decimal("1") + pct)).quantize(increment, rounding=ROUND_HALF_UP)
+    raw_lower = (reference * (Decimal("1") - pct)).quantize(increment, rounding=ROUND_HALF_UP)
+    if (raw_high is not None and raw_high > raw_upper) or (raw_low is not None and raw_low < raw_lower):
+        return None, None, "Traded range exceeded standard daily percentage limit (no-limit session)"
+    return raw_lower, raw_upper, evidence
+
+
+_CN_20PCT_ETF_DT = np.datetime64(_CN_20PCT_ETF_START, "D")
+_CN_CHINEXT_20PCT_DT = np.datetime64("2020-08-24", "D")
+_CN_MAIN_REG_IPO_DT = np.datetime64("2023-04-10", "D")
+_CN_ST_10PCT_DT = np.datetime64("2026-07-06", "D")
+
+_CN_EVIDENCE: tuple[str, ...] = (
+    "No previous close reference for daily price limit",                                       # 0
+    "A-share STAR/ChiNext ETF 20% daily price limit (effective 2020-08-24)",                   # 1
+    "A-share ETF/fund 10% daily price limit (pre-2020-08-24)",                                 # 2
+    "A-share ETF/fund 10% daily price limit",                                                  # 3
+    "BSE IPO first trading day has no daily price limit",                                      # 4
+    "BSE 30% daily price limit from second trading day",                                       # 5
+    "STAR Market first 5 trading days have no daily price limit",                              # 6
+    "STAR Market 20% daily price limit",                                                       # 7
+    "ChiNext first 5 trading days have no daily price limit",                                  # 8
+    "ChiNext 20% daily price limit (effective 2020-08-24)",                                    # 9
+    "ChiNext pre-2020-08-24 daily limit requires ST status for this date",                     # 10
+    "ChiNext ST 5% daily price limit (pre-2020-08-24)",                                        # 11
+    "ChiNext 10% daily price limit (pre-2020-08-24)",                                          # 12
+    "Main board registration-system IPO first 5 trading days have no daily price limit",       # 13
+    "Main board IPO first trading day has no standard 10% price limit",                        # 14
+    "A-share mainboard daily limits require ST status, which is not available for this date",  # 15
+    "Main board ST 10% daily price limit (effective 2026-07-06)",                              # 16
+    "Main board ST 5% daily price limit",                                                      # 17
+    "Main board 10% daily price limit",                                                        # 18
+    "Traded range exceeded standard daily percentage limit (no-limit session)",                # 19
+)
+
+
+@lru_cache(maxsize=1)
+def _ticks2_table() -> tuple[str, ...]:
+    return tuple(f"{i // 100}.{i % 100:02d}" for i in range(20000))
+
+
+@lru_cache(maxsize=1)
+def _ticks3_table() -> tuple[str, ...]:
+    return tuple(f"{i // 1000}.{i % 1000:03d}" for i in range(10000))
+
+
+@lru_cache(maxsize=1)
+def _ticks2_strip_table() -> tuple[str, ...]:
+    return tuple((f"{i // 100}.{i % 100:02d}".rstrip("0").rstrip(".") or "0") for i in range(50000))
+
+
+def _ns_to_local_date(ns: int, zone: ZoneInfo) -> str:
+    """Convert epoch nanoseconds to local ISO date safely across Windows pre-1970 timestamps."""
+    return (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=ns // 1000)).astimezone(zone).date().isoformat()
+
+
+def _format_ticks(ticks: np.ndarray, scale_int: int) -> list[str | None]:
+    if len(ticks) == 0:
+        return []
+    vals = ticks.tolist()
+    if scale_int == 100:
+        tbl = _ticks2_table()
+        lim = len(tbl)
+        return [None if v < 0 else (tbl[v] if v < lim else f"{v // 100}.{v % 100:02d}") for v in vals]
+    tbl = _ticks3_table()
+    lim = len(tbl)
+    return [None if v < 0 else (tbl[v] if v < lim else f"{v // 1000}.{v % 1000:03d}") for v in vals]
+
+
+def _format_ticks_triple(
+    ref_ticks: np.ndarray,
+    lo_ticks: np.ndarray,
+    hi_ticks: np.ndarray,
+    scale_int: int,
+) -> tuple[list[str | None], list[str | None], list[str | None]]:
+    if len(ref_ticks) == 0:
+        return [], [], []
+    return (
+        _format_ticks(ref_ticks, scale_int),
+        _format_ticks(lo_ticks, scale_int),
+        _format_ticks(hi_ticks, scale_int),
+    )
+
+
+def _lookup_st_array(st_map: dict[str, bool] | None, day_strs: list[str], n: int) -> np.ndarray | None:
+    """Return int8 array (-1 missing, 0 False, 1 True), or None if every day is known non-ST (False)."""
+    if not st_map:
+        return np.full(n, -1, dtype=np.int8)
+    vals = list(map(st_map.get, day_strs))
+    if None not in vals and True not in vals:
+        return None
+    return np.asarray([-1 if v is None else (1 if v else 0) for v in vals], dtype=np.int8)
+
+
+def cn_price_limits_vec(
+    code: str,
+    asset_class: str,
+    days: np.ndarray,
+    day_strs: list[str],
+    raw_close: np.ndarray,
+    raw_high: np.ndarray,
+    raw_low: np.ndarray,
+    steps: np.ndarray,
+    increment_str: str,
+    st_map: dict[str, bool] | None = None,
+    *,
+    listed_date: str | None = None,
+    days_since_listing: np.ndarray | None = None,
+    name: str | None = None,
+) -> tuple[list[str | None], list[str | None], list[str | None], np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[str]]:
+    """Vectorized A-share daily price limits using exact integer ``ROUND_HALF_UP`` arithmetic.
+
+    Returns ``(rawReference, rawLower, rawUpper, ref_ticks, lower_ticks, upper_ticks, ev_codes, evidences)``.
+    """
+    n = len(days)
+    if n == 0:
+        empty_i = np.empty(0, dtype=np.int64)
+        return [], [], [], empty_i, empty_i, empty_i, np.empty(0, dtype=np.int8), []
+    days_d = days if isinstance(days, np.ndarray) and days.dtype == np.dtype("datetime64[D]") else np.asarray(days, dtype="datetime64[D]")
+    scale_int = 1000 if increment_str == "0.001" else 100
+    div_1e9 = 1_000_000 if scale_int == 1000 else 10_000_000
+
+    ref_ticks = np.full(n, -1, dtype=np.int64)
+    has_ref = np.zeros(n, dtype=bool)
+    if n > 1:
+        ref_scaled = np.round(raw_close[:-1] * steps[1:], 9)
+        finite = np.isfinite(ref_scaled) & (ref_scaled >= 0.0)
+        ref_1e9 = np.rint(np.where(finite, ref_scaled, 0.0) * 1_000_000_000.0).astype(np.int64)
+        ref_ticks[1:] = np.where(finite, (ref_1e9 + (div_1e9 // 2)) // div_1e9, -1)
+        has_ref[1:] = finite
+
+    upper_code = code.strip().upper()
+    number, _, exchange = upper_code.partition(".")
+    pct = np.zeros(n, dtype=np.int64)
+    ev = np.zeros(n, dtype=np.int8)
+
+    if asset_class == "fund":
+        if _is_cn_20pct_etf(number, exchange, name):
+            post = days_d >= _CN_20PCT_ETF_DT
+            pct = np.where(post, 20, 10)
+            ev = np.where(post, 1, 2).astype(np.int8)
+        else:
+            pct.fill(10)
+            ev.fill(3)
+    elif exchange == "BJ":
+        no_lim = np.zeros(n, dtype=bool)
+        if listed_date is not None:
+            no_lim |= days_d == np.datetime64(listed_date, "D")
+        if days_since_listing is not None:
+            no_lim |= days_since_listing == 0
+        pct = np.where(no_lim, 0, 30)
+        ev = np.where(no_lim, 4, 5).astype(np.int8)
+    elif exchange == "SH" and number.startswith(("688", "689")):
+        no_lim = (days_since_listing < 5) if days_since_listing is not None else np.zeros(n, dtype=bool)
+        pct = np.where(no_lim, 0, 20)
+        ev = np.where(no_lim, 6, 7).astype(np.int8)
+    elif exchange == "SZ" and number.startswith(("300", "301")):
+        post = days_d >= _CN_CHINEXT_20PCT_DT
+        if post.any():
+            ipo5 = post & (days_since_listing < 5) if days_since_listing is not None else np.zeros(n, dtype=bool)
+            pct = np.where(post & ~ipo5, 20, pct)
+            ev = np.where(ipo5, 8, np.where(post, 9, ev)).astype(np.int8)
+        pre = ~post
+        if pre.any():
+            st_arr = _lookup_st_array(st_map, day_strs, n)
+            if st_arr is None:
+                pct = np.where(pre, 10, pct)
+                ev = np.where(pre, 12, ev).astype(np.int8)
+            else:
+                pre_st_none = pre & (st_arr == -1)
+                pre_st_true = pre & (st_arr == 1)
+                pre_st_false = pre & (st_arr == 0)
+                pct = np.where(pre_st_true, 5, np.where(pre_st_false, 10, pct))
+                ev = np.where(pre_st_none, 10, np.where(pre_st_true, 11, np.where(pre_st_false, 12, ev))).astype(np.int8)
+    else:
+        # Shanghai / Shenzhen Main Board
+        ipo5 = (
+            (days_d >= _CN_MAIN_REG_IPO_DT) & (days_since_listing < 5)
+            if days_since_listing is not None
+            else np.zeros(n, dtype=bool)
+        )
+        ipo1 = (
+            (~ipo5) & (days_since_listing == 0)
+            if days_since_listing is not None
+            else np.zeros(n, dtype=bool)
+        )
+        rem = (~ipo5) & (~ipo1)
+        st_arr = _lookup_st_array(st_map, day_strs, n)
+        if st_arr is None:
+            pct = np.where(rem, 10, 0)
+            ev = np.where(ipo5, 13, np.where(ipo1, 14, 18)).astype(np.int8)
+        else:
+            st_none = rem & (st_arr == -1)
+            st_true = rem & (st_arr == 1)
+            st_false = rem & (st_arr == 0)
+            st_10 = st_true & (days_d >= _CN_ST_10PCT_DT)
+            st_5 = st_true & (~st_10)
+            pct = np.where(st_10 | st_false, 10, np.where(st_5, 5, 0))
+            ev = np.where(
+                ipo5, 13,
+                np.where(
+                    ipo1, 14,
+                    np.where(
+                        st_none, 15,
+                        np.where(st_10, 16, np.where(st_5, 17, 18)),
+                    ),
+                ),
+            ).astype(np.int8)
+
+    # Session 0 (or any row with no previous close reference) always has no limit.
+    ev = np.where(has_ref, ev, 0).astype(np.int8)
+    valid = has_ref & (pct > 0)
+    upper_ticks = np.where(valid, (ref_ticks * (100 + pct) + 50) // 100, -1)
+    lower_ticks = np.where(valid, (ref_ticks * (100 - pct) + 50) // 100, -1)
+    if valid.any():
+        hi_r = np.round(raw_high, 9)
+        lo_r = np.round(raw_low, 9)
+        hi_ok = np.isfinite(hi_r)
+        lo_ok = np.isfinite(lo_r)
+        high_1e9 = np.rint(np.where(hi_ok, hi_r, 0.0) * 1_000_000_000.0).astype(np.int64)
+        low_1e9 = np.rint(np.where(lo_ok, lo_r, 0.0) * 1_000_000_000.0).astype(np.int64)
+        exceeded = valid & ((hi_ok & (high_1e9 > upper_ticks * div_1e9)) | (lo_ok & (low_1e9 < lower_ticks * div_1e9)))
+        if exceeded.any():
+            ev = np.where(exceeded, 19, ev).astype(np.int8)
+            upper_ticks = np.where(exceeded, -1, upper_ticks)
+            lower_ticks = np.where(exceeded, -1, lower_ticks)
+
+    raw_ref_s, raw_lo_s, raw_hi_s = _format_ticks_triple(ref_ticks, lower_ticks, upper_ticks, scale_int)
+    ev_table = _CN_EVIDENCE
+    evidences = [ev_table[c] for c in ev.tolist()]
+    return raw_ref_s, raw_lo_s, raw_hi_s, ref_ticks, lower_ticks, upper_ticks, ev, evidences
+
+
 def static_terms(record: dict) -> dict:
-    """Dated execution rules of a US or A-share (Shanghai, Shenzhen) listing."""
+    """Dated execution rules of a US or A-share (Shanghai, Shenzhen, Beijing) listing."""
     market, code = record["venueId"], record["symbol"]
-    china = market == "CN" and code.endswith((".SH", ".SZ"))
+    china = market == "CN" and code.endswith((".SH", ".SZ", ".BJ"))
     us = market == "US"
     if not china and not us:
         raise MarketError("unsupported", t("Market has no verified stock trading rules for {code}", code=code))
     currency = record.get("currency") or ("CNY" if china else "USD")
-    star = china and code.startswith("688")
+    star = china and code.startswith(("688", "689"))
+    bse = china and code.endswith(".BJ")
     return {
         "version": VERSION, "currency": currency,
-        "orderSize": {"minimum": 200 if star else 100 if china else 1, "increment": 1 if star or us else 100,
+        "timezone": calendars.timezone(record["calendarId"]),
+        "dayStart": calendars.day_start(record["calendarId"]) or "00:00",
+        "orderSize": {"minimum": 200 if star else 100 if china else 1, "increment": 1 if star or bse or us else 100,
                       "oddLotSellOnly": china, "oddLotSellAll": china,
-                      "effectiveFrom": "2019-07-22" if star else "1990-01-01", "evidence": RULES if china else COMMISSION},
+                      "effectiveFrom": "2021-11-15" if bse else "2019-07-22" if star else "1990-01-01",
+                      "evidence": RULES if china else COMMISSION},
         "settlement": {"sellAfterTradingDays": 1 if china else 0, "calendarId": record["calendarId"],
                        "evidence": RULES if china else
                        "US cash-share resale assumption; broker settlement restrictions excluded"},
@@ -85,11 +567,10 @@ def static_terms(record: dict) -> dict:
                        "assumption": "Research commission assumption; override in account settings",
                        "evidence": "TALYX research assumption" if china else COMMISSION},
         "taxes": ([{"effectiveFrom": "2008-09-19", "effectiveUntil": "2023-08-27", "buyRate": "0", "sellRate": "0.001",
-                    "evidence": TAX},
+                    "roundUpTo": None, "taxCurrency": record["currency"], "evidence": TAX},
                    {"effectiveFrom": "2023-08-28", "effectiveUntil": None, "buyRate": "0", "sellRate": "0.0005",
-                    "evidence": TAX}] if china and record["assetClass"] != "fund" else []),
-        "limitations": ["Free source histories may omit delisted constituents (survivorship bias).",
-                        "Adjusted backtests use simulated share quantities and adjusted notional for cash and fees."]
+                    "roundUpTo": None, "taxCurrency": record["currency"], "evidence": TAX}] if china and record["assetClass"] != "fund" else []),
+        "limitations": ["Free source histories may omit delisted constituents (survivorship bias)."]
         + ([] if china else ["US default commission excludes separately billed regulatory/venue fees; "
                              "broker-specific fees require an account override."]),
         "sessions": [],
@@ -98,8 +579,12 @@ def static_terms(record: dict) -> dict:
 
 def hk_terms(record, board, observed):
     fees = "https://www.hkex.com.hk/Services/Rules-and-Forms-and-Fees/Fees/Securities-(Hong-Kong)/Trading/Transaction"
+    spread_table = board.get("spreadTable") or ("05" if record.get("assetClass") == "fund" else "01")
     return {
         "version": VERSION, "currency": record["currency"],
+        "timezone": calendars.timezone(record["calendarId"]),
+        "dayStart": calendars.day_start(record["calendarId"]) or "00:00",
+        "spreadTable": spread_table,
         "orderSize": {"minimum": board["size"], "increment": board["size"], "oddLotSellOnly": True,
                       "oddLotSellAll": True, "effectiveFrom": observed, "evidence": HKEX_LIST},
         "settlement": {"sellAfterTradingDays": 0, "calendarId": record["calendarId"],
@@ -109,7 +594,7 @@ def hk_terms(record, board, observed):
                        "maximumRate": None, "assumption": t("Hong Kong stock commission assumption"),
                        "evidence": COMMISSION},
         "taxes": [{"effectiveFrom": start, "effectiveUntil": end, "buyRate": rate, "sellRate": rate,
-                   "evidence": fees} for start, end, rate in (
+                   "roundUpTo": "1", "taxCurrency": "HKD", "evidence": fees} for start, end, rate in (
                        ("2001-09-01", "2021-07-31", "0.001"), ("2021-08-01", "2023-11-16", "0.0013"),
                        ("2023-11-17", None, "0.001"))] if board["stampDuty"] else [],
         "limitations": [], "sessions": [],
@@ -130,74 +615,266 @@ def _price(value: float) -> str:
     return _text(round(float(value), 9))
 
 
-# ── CN daily price limits ────────────────────────────────────────────────────
-# The exchange's rule: a session trades between ±fraction of its reference
-# price, the previous close times the day's ex-rights step, rounded half up to
-# the tick. Boards: ±10% main board (ST ±5%), ±20% STAR (ST too) and ChiNext
-# since its 2020-08-24 reform (±10% before, ST ±5%), ±30% BSE. Sessions without
-# a percentage limit: the first five after listing on STAR, reformed ChiNext
-# and the 2023-02-16 registration-system main board, the listing day on BSE.
-# The old first day was capped ±44% of the issue price, which Market does not
-# hold, so that session stays unlimited with its own evidence note. The
-# fractions are the exchanges' static board rules, not per-session source data.
-
-_CN_ST_UNKNOWN = "A-share daily limits need each day's ST status, which Market does not hold yet"
-
-
-def _st_at(spans, day: str) -> bool:
-    return any(span["from"] <= day <= span["until"] for span in spans)
-
-
-def _beijing_day(moment: int) -> str:
-    return str(np.datetime64(moment + 8 * 3600 * NS, "ns").astype("datetime64[D]"))
-
-
-def _st_covers(doc, start: int, end: int) -> bool:
-    if not doc:
-        return False
-    return any(span["from"] <= _beijing_day(start) and _beijing_day(end) <= span["until"]
-               for span in doc.get("spans", []))
+def _format_floats(arr: np.ndarray) -> list[str]:
+    """Vectorized float64 -> shortest positional decimal strings without scientific notation."""
+    a = np.ascontiguousarray(arr, dtype=np.float64)
+    if len(a) == 0:
+        return []
+    raw = orjson.dumps(a, option=orjson.OPT_SERIALIZE_NUMPY)
+    if b"-0.0" in raw:
+        raw = raw.replace(b"-0.0,", b"0,").replace(b"-0.0]", b"0]")
+    if b".0," in raw:
+        raw = raw.replace(b".0,", b",")
+    if raw.endswith(b".0]"):
+        raw = raw[:-3] + b"]"
+    out = raw[1:-1].decode("ascii").split(",")
+    if b"e" in raw:
+        vals = a.tolist()
+        for i, text in enumerate(out):
+            if "e" in text:
+                val = vals[i]
+                if val == 0.0:
+                    out[i] = "0"
+                elif abs(val) < 1.0:
+                    out[i] = f"{val:.15f}".rstrip("0").rstrip(".") or "0"
+                else:
+                    out[i] = np.format_float_positional(val, trim="-")
+    return out
 
 
-def _cn_limit(symbol: str, day: str, st: bool, since_listing: int | None):
-    """(fraction, free reason) for one CN session: a None fraction means no percentage limit applies."""
-    code = symbol.split(".", 1)[0]
-    if code.startswith(("43", "83", "87", "920")):  # Beijing Stock Exchange
-        if since_listing == 0:
-            return None, "No daily limit: the listing day on the Beijing exchange trades without one"
-        return Decimal("0.30"), None
-    if code.startswith(("688", "689")):  # STAR Market
-        if since_listing is not None and since_listing < 5:
-            return None, "No daily limit: within the first five sessions of listing"
-        return Decimal("0.20"), None
-    if code.startswith(("300", "301")):  # ChiNext
-        if day >= "2020-08-24":
-            if since_listing is not None and since_listing < 5:
-                return None, "No daily limit: within the first five sessions of listing"
-            return Decimal("0.20"), None
-        if since_listing == 0:
-            return None, "IPO day: the first-day cap is ±44% of the issue price, which Market does not hold"
-        return (Decimal("0.05") if st else Decimal("0.10")), None
-    # Main board (600/601/603/605, 000/001/002/003, B shares) and listed funds: ±10%, ST ±5%.
-    if day >= "2023-02-16":
-        if since_listing is not None and since_listing < 5:
-            return None, "No daily limit: within the first five sessions of listing"
-    elif since_listing == 0:
-        return None, "IPO day: the first-day cap is ±44% of the issue price, which Market does not hold"
-    return (Decimal("0.05") if st else Decimal("0.10")), None
+def _format_prices_fast(arr: np.ndarray) -> list[str]:
+    """Fast 2-decimal lookup table path for typical stock prices, falling back to ``_format_floats``."""
+    if len(arr) == 0:
+        return []
+    if np.isfinite(arr).all():
+        scaled = arr * 100.0
+        as_int = np.rint(scaled).astype(np.int64)
+        if np.all(np.abs(scaled - as_int) < 1e-9):
+            lo = int(as_int.min())
+            hi = int(as_int.max())
+            tbl = _ticks2_strip_table()
+            if lo >= 0 and hi < len(tbl):
+                return [tbl[i] for i in as_int.tolist()]
+    return _format_floats(arr)
 
 
-def _cn_limit_bounds(reference: Decimal, fraction: Decimal, increment: Decimal):
-    upper = (reference * (1 + fraction)).quantize(increment, rounding=ROUND_HALF_UP)
-    lower = (reference * (1 - fraction)).quantize(increment, rounding=ROUND_HALF_UP)
-    return lower, upper
+def _format_volumes(arr: np.ndarray) -> list[str]:
+    """Fast integer path for whole-share volumes (avoids float ``.0`` stripping), falling back to ``_format_floats``."""
+    a = np.ascontiguousarray(arr, dtype=np.float64)
+    if len(a) == 0:
+        return []
+    if np.isfinite(a).all():
+        as_int = a.astype(np.int64)
+        if np.array_equal(as_int, a):
+            return orjson.dumps(as_int, option=orjson.OPT_SERIALIZE_NUMPY)[1:-1].decode("ascii").split(",")
+    return _format_floats(a)
+
+
+def _format_small_errors(err_f: np.ndarray) -> list[str]:
+    """Vectorized formatting for non-negative price-map rounding errors without scientific notation."""
+    n = len(err_f)
+    if n == 0:
+        return []
+    r = np.where(err_f < 1e-15, 0.0, np.round(err_f, 12))
+    if float(r.max()) >= 1.0:
+        return ["0" if x == 0.0 else (f"{x:.12f}".rstrip("0").rstrip(".") or "0") for x in r.tolist()]
+    if float(r.max()) == 0.0:
+        return ["0"] * n
+    # Adding 1.0 keeps every value in [1.0, 2.0), so orjson emits zero scientific notation.
+    raw = orjson.dumps(np.ascontiguousarray(r + 1.0, dtype=np.float64), option=orjson.OPT_SERIALIZE_NUMPY)
+    if raw == b"[1.0]":
+        return ["0"]
+    if b"1.0" in raw:
+        raw = (
+            raw.replace(b"[1.0,", b"[0,")
+            .replace(b",1.0,", b",0,")
+            .replace(b",1.0,", b",0,")
+            .replace(b",1.0]", b",0]")
+        )
+    raw = raw.replace(b"[1.", b"[0.").replace(b",1.", b",0.")
+    return raw[1:-1].decode("ascii").split(",")
+
+
+def _format_piecewise_floats(arr: np.ndarray) -> list[str]:
+    """Fast exact positional formatting for piecewise-constant arrays (e.g. price multipliers)."""
+    n = len(arr)
+    if n == 0:
+        return []
+    changes = np.flatnonzero(arr[1:] != arr[:-1]) + 1
+    if len(changes) == 0:
+        val = float(arr[0])
+        return ["1" if val == 1.0 else _text(val)] * n
+    starts = np.concatenate(([0], changes))
+    ends = np.concatenate((changes, [n]))
+    out: list[str] = []
+    for a, b in zip(starts.tolist(), ends.tolist(), strict=True):
+        val = float(arr[a])
+        out.extend(["1" if val == 1.0 else _text(val)] * (b - a))
+    return out
+
+
+def _format_scaled_increments(
+    inc_s: list[str],
+    inc_f: np.ndarray,
+    pm: np.ndarray,
+    pm_s: list[str],
+    unadjusted: bool,
+) -> list[str]:
+    """Exact Decimal ``increment * scale`` computed once per piecewise-constant run."""
+    n = len(inc_f)
+    if n == 0 or unadjusted:
+        return inc_s
+    changes = np.flatnonzero((inc_f[1:] != inc_f[:-1]) | (pm[1:] != pm[:-1])) + 1
+    if len(changes) == 0:
+        if not inc_s[0] or not np.isfinite(inc_f[0]):
+            return [""] * n
+        return [str(Decimal(inc_s[0]) * Decimal(pm_s[0]))] * n
+    starts = np.concatenate(([0], changes))
+    ends = np.concatenate((changes, [n]))
+    out: list[str] = []
+    for a, b in zip(starts.tolist(), ends.tolist(), strict=True):
+        if not inc_s[a] or not np.isfinite(inc_f[a]):
+            text = ""
+        else:
+            text = inc_s[a] if pm[a] == 1.0 else str(Decimal(inc_s[a]) * Decimal(pm_s[a]))
+        out.extend([text] * (b - a))
+    return out
+
+
+_GET_DICT = attrgetter("__dict__")
+
+
+class _SessionSame:
+    """Key-sharing dict builder for unadjusted non-CN sessions."""
+
+    def __init__(self, d, op, cl, pm, o, h, lo, c, rv, rinc, ev):
+        rohlc = [o, h, lo, c]
+        self.sessionDate = d
+        self.openAt = op
+        self.closeAt = cl
+        self.priceMap = pm
+        self.rawOHLC = rohlc
+        self.adjustedOHLC = rohlc
+        self.sourceOHLC = rohlc
+        self.rawRestorationFactor = "1"
+        self.rawVolume = rv
+        self.adjustedVolume = rv
+        self.rawReference = None
+        self.rawLower = None
+        self.rawUpper = None
+        self.lower = None
+        self.upper = None
+        self.rawPriceIncrement = rinc
+        self.priceIncrement = rinc
+        self.priceLimitEvidence = ev
+
+
+class _SessionAdj:
+    """Key-sharing dict builder for adjusted non-CN sessions."""
+
+    def __init__(self, d, op, cl, pm, ro, rh, rl, rc, ao, ah, al, ac, rv, av, rinc, ainc, ev):
+        rohlc = [ro, rh, rl, rc]
+        self.sessionDate = d
+        self.openAt = op
+        self.closeAt = cl
+        self.priceMap = pm
+        self.rawOHLC = rohlc
+        self.adjustedOHLC = [ao, ah, al, ac]
+        self.sourceOHLC = rohlc
+        self.rawRestorationFactor = "1"
+        self.rawVolume = rv
+        self.adjustedVolume = av
+        self.rawReference = None
+        self.rawLower = None
+        self.rawUpper = None
+        self.lower = None
+        self.upper = None
+        self.rawPriceIncrement = rinc
+        self.priceIncrement = ainc
+        self.priceLimitEvidence = ev
+
+
+class _SessionCnSame:
+    """Key-sharing dict builder for unadjusted CN sessions with daily price limits."""
+
+    def __init__(self, d, op, cl, pm, o, h, lo, c, rv, rref, rlo, rhi, rinc, ev):
+        rohlc = [o, h, lo, c]
+        self.sessionDate = d
+        self.openAt = op
+        self.closeAt = cl
+        self.priceMap = pm
+        self.rawOHLC = rohlc
+        self.adjustedOHLC = rohlc
+        self.sourceOHLC = rohlc
+        self.rawRestorationFactor = "1"
+        self.rawVolume = rv
+        self.adjustedVolume = rv
+        self.rawReference = rref
+        self.rawLower = rlo
+        self.rawUpper = rhi
+        self.lower = rlo
+        self.upper = rhi
+        self.rawPriceIncrement = rinc
+        self.priceIncrement = rinc
+        self.priceLimitEvidence = ev
+
+
+class _SessionCnAdj:
+    """Key-sharing dict builder for adjusted CN sessions with daily price limits."""
+
+    def __init__(self, d, op, cl, pm, ro, rh, rl, rc, ao, ah, al, ac, rv, av, rref, rlo, rhi, alo, ahi, rinc, ainc, ev):
+        rohlc = [ro, rh, rl, rc]
+        self.sessionDate = d
+        self.openAt = op
+        self.closeAt = cl
+        self.priceMap = pm
+        self.rawOHLC = rohlc
+        self.adjustedOHLC = [ao, ah, al, ac]
+        self.sourceOHLC = rohlc
+        self.rawRestorationFactor = "1"
+        self.rawVolume = rv
+        self.adjustedVolume = av
+        self.rawReference = rref
+        self.rawLower = rlo
+        self.rawUpper = rhi
+        self.lower = alo
+        self.upper = ahi
+        self.rawPriceIncrement = rinc
+        self.priceIncrement = ainc
+        self.priceLimitEvidence = ev
+
+
+def _build_price_maps(scales: list[str], errors: list[str]) -> list[dict[str, str]]:
+    """Deduplicate identical ``(scale, maxError)`` priceMap dicts within a series."""
+    cache: dict[tuple[str, str], dict[str, str]] = {("1", "0"): _IDENTITY_PRICE_MAP}
+    out: list[dict[str, str]] = []
+    append = out.append
+    get = cache.get
+    for sc, er in zip(scales, errors):
+        key = (sc, er)
+        pm = get(key)
+        if pm is None:
+            pm = {"scale": sc, "offset": "0", "maxError": er}
+            cache[key] = pm
+        append(pm)
+    return out
+
+
+@lru_cache(maxsize=32)
+def _schedule_cache(calendar_id: str):
+    days, opens, closes, _, _ = calendars._schedule(calendar_id)
+    mids = calendars._session_midnights(calendar_id)
+    day_strs = [str(d) for d in days]
+    open_strs = [str(int(x)) for x in opens]
+    close_strs = [str(int(x)) for x in closes]
+    zone = ZoneInfo(calendars.timezone(calendar_id))
+    return days, mids, opens, closes, day_strs, open_strs, close_strs, zone
 
 
 class Terms:
     def __init__(self, market):
         self.market = market
         self.board_lots = DocumentStore(market.root, "board-lots")
-        self.cn_st = DocumentStore(market.root, "cn-st")
 
     async def read(self, value: dict) -> dict:
         records = [self.market.instrument_record(item) for item in value["instruments"]]
@@ -231,19 +908,59 @@ class Terms:
         return {"items": items, "asOf": str(now_ns())}
 
     async def _terms(self, record: dict) -> dict:
-        item = {"instrumentId": record["instrumentId"], **{name: None for name in FIELDS}, "unavailable": {}}
+        cal_id = record.get("calendarId") or calendars.CONTINUOUS
+        try:
+            tz = calendars.timezone(cal_id)
+            day_start = calendars.day_start(cal_id) or "00:00"
+        except MarketError:
+            tz = "UTC"
+            day_start = "00:00"
+        item = {
+            "instrumentId": record["instrumentId"],
+            "timezone": tz,
+            "dayStart": day_start,
+            **{name: None for name in FIELDS},
+            "unavailable": {},
+        }
         if record["identityVersion"] == 2:
+            if record["venueId"].lower().startswith("mt5:") or record.get("marketType") == "cfd":
+                mt5_entry = self.market.registry.entries.get("mt5")
+                cfd = await in_worker(mt5_entry.source.cfd_terms, record) if mt5_entry else None
+                if cfd is None:
+                    reason = f"No cached MetaTrader 5 specification for {record['symbol']}"
+                    item["unavailable"].update({name: reason for name in (*FIELDS, "cfd")})
+                    return item
+                if cfd.get("timezone"):
+                    item["timezone"] = cfd["timezone"]
+                if cfd.get("dayStart") is not None:
+                    item["dayStart"] = cfd["dayStart"]
+                item.update(
+                    cfd=cfd,
+                    minQuantity=cfd["volumeMin"],
+                    quantityIncrement=cfd["volumeStep"],
+                    quantityUnit="lots",
+                    contractMultiplier=cfd["contractSize"],
+                    priceIncrement=cfd["tickSize"],
+                )
+                item["unavailable"]["fees"] = "CFD spread and swap terms are in cfd; maker/taker does not represent them"
+                return item
             if record["assetClass"] not in ("equity", "fund"):
                 reason = f"Market has no trading terms for {record['assetClass']} listings"
+                if record["venueId"] == "FX" and record["assetClass"] == "precious_metal":
+                    inc = precious_price_increment(record["symbol"])
+                    if inc is not None:
+                        item["priceIncrement"] = inc
+                        item["unavailable"].update({name: reason for name in FIELDS if name != "priceIncrement"})
+                        return item
                 item["unavailable"].update({name: reason for name in FIELDS})
                 return item
             try:
-                if record["venueId"] == "HK" and record["assetClass"] == "equity":
+                if record["venueId"] == "HK" and record["assetClass"] in ("equity", "fund"):
                     lots = await in_worker(self.board_lots.read, "HK")
                     if lots is None:  # the HKEX list was last read by a version that kept no board lots: read it now
                         await self.market.instruments.load("hkex", "HK", "listings")
                         lots = await in_worker(self.board_lots.read, "HK")
-                    board =lots["listings"].get(record["symbol"]) if lots and record["active"] else None
+                    board = lots["listings"].get(record["symbol"]) if lots and record["active"] else None
                     if board is None:
                         raise MarketError("no_data", t("No HKEX board lot for {symbol}", symbol=record["symbol"]))
                     stock = hk_terms(record, board, lots["date"])
@@ -270,20 +987,30 @@ class Terms:
         item["unavailable"].update(found.get("unavailable") or {})
         return item
 
+    def _hk_spread_table(self, record: dict, lots: dict | None = None) -> str:
+        if lots is None:
+            lots = self.board_lots.read("HK")
+        board = (lots or {}).get("listings", {}).get(record["symbol"])
+        if board and board.get("spreadTable"):
+            return board["spreadTable"]
+        sec = record.get("securityType")
+        if sec in ("reit", "closed_end_fund", "common_stock", "depositary_receipt"):
+            return "01"
+        if record.get("assetClass") == "fund":
+            return "05"
+        return "01"
+
     async def _price_increment(self, record: dict, item: dict) -> None:
         """US and Hong Kong steps depend on the price: the step at the latest stored daily close."""
         item["priceIncrement"] = None
-        if record["venueId"] == "HK" and record["assetClass"] != "equity":
-            item["unavailable"]["priceIncrement"] = "Hong Kong exchange traded products use a spread table Market " \
-                                                    "does not hold"
-            return
         latest = await in_worker(self._latest_close, record)
         if latest is None:
             item["unavailable"]["priceIncrement"] = (f"{record['symbol']}'s step depends on its price and no daily "
                                                      "close is stored yet")
             return
+        spread_table = await in_worker(self._hk_spread_table, record) if record["venueId"] == "HK" else None
         try:
-            item["priceIncrement"] = str(tick(record["venueId"], *latest))
+            item["priceIncrement"] = str(tick(record["venueId"], latest[0], latest[1], spread_table))
         except MarketError as exc:
             item["unavailable"]["priceIncrement"] = exc.message
             return
@@ -308,20 +1035,22 @@ class Terms:
             raise MarketError("unsupported", t("Stock sessions are daily: give a 1d price series"))
         data = self.market.data
         instrument_id = record["instrumentId"]
-        # Fill bars and actions for the window, then read both sides from the same stored rows.
-        await data.page(record, series, start=start, end=end, limit=MAX_PAGE)
+        # Fill without constructing a wire page which this calculation would discard.
+        plan = await in_worker(data.plan, record, series, start)
+        filled = await data.fill(plan, start, end, limit=READ_REQUEST_LIMIT)
+        await data.fill_actions(plan, start, end, READ_REQUEST_LIMIT, "production")
         raw_series = ohlcv_series(MarketInstrument.from_wire(record), "1d", session_scope=series.sessionScope,
                                   adjustment="raw")
         raw_plan = data.plan(record, raw_series, start, local_only=True)
-        adjusted_plan = data.plan(record, series, start, local_only=True)
+        adjusted_plan = raw_plan if series.adjustment == "raw" else data.plan(record, series, start, local_only=True)
+        revision = data.revision(adjusted_plan)
         raw = await in_worker(data.local_rows, raw_plan, start, end)
-        if series.adjustment == "raw":
-            await data.fill_actions(raw_plan, start, end, READ_REQUEST_LIMIT, "production")
-            adjusted = raw
-        else:
-            adjusted = await in_worker(data.local_rows, adjusted_plan, start, end)
         if not raw or not bars.length(raw):
+            problem = filled.problem or await in_worker(data.waiting_problem, plan, start, end)
+            if problem:
+                raise _problem_error(problem)
             raise MarketError("no_data", t("{symbol}: no closed sessions in the window", symbol=record['symbol']))
+        adjusted = raw if adjusted_plan is raw_plan else await in_worker(data.local_rows, adjusted_plan, start, end)
         if not np.array_equal(raw["time"], adjusted["time"]):
             raise MarketError("source_unavailable", t("{symbol}: raw and adjusted sessions differ", symbol=record['symbol']))
         closed_end = min(end, data.closed_until(record, "1d", data.published_through(raw_plan, now_ns())))
@@ -336,121 +1065,373 @@ class Terms:
                                                   end if series.adjustmentAnchor == "earliest" else None)
         actions = self._actions(record, raw, start, end, ZoneInfo(calendars.timezone(record["calendarId"])))
         source = self.market.store.pointer(raw_plan.key) or {}
-        revision = data.revision(adjusted_plan)
-        china = record["venueId"] == "CN"
-        st_doc = None
-        if china:
-            st_doc = await in_worker(self.cn_st.read, record["symbol"])
-            if not _st_covers(st_doc, start, end):
-                filled = await self._st_from_source(record, start, end)
-                if filled is not None:
-                    st_doc = filled
-        before = await self._reference_close(raw_plan, start) if china else None
+        if revision != data.revision(adjusted_plan):
+            raise MarketError("conflict", t("The series changed during the read. Retry the request."))
+        hk_spread = await in_worker(self._hk_spread_table, record) if record["venueId"] == "HK" else None
+        st_by_day: dict[str, bool] = {}
+        if record["venueId"] == "CN" and record["assetClass"] == "equity" and not record["symbol"].endswith(".BJ"):
+            doc = await in_worker(self.market.research.stored, instrument_id, "st")
+            if doc is None and self.market.research.source_for(record, "st"):
+                try:
+                    doc = await self.market.research.ensure(record, "st", start=start, end=end)
+                except MarketError:
+                    doc = None
+            elif doc is not None and self.market.research.source_for(record, "st"):
+                # Ensure any missing 5-year chunks in [start, end) are filled if source is available.
+                try:
+                    doc = await self.market.research.ensure(record, "st", start=start, end=end)
+                except MarketError:
+                    pass
+            if doc and doc.get("rows"):
+                zone = ZoneInfo(calendars.timezone(record["calendarId"]))
+                for row in doc["rows"]:
+                    raw_d = row.get("date")
+                    if raw_d is None:
+                        continue
+                    d_str = _ns_to_local_date(int(raw_d), zone) if str(raw_d).lstrip("-").isdigit() else str(raw_d)[:10]
+                    st_by_day[d_str] = bool(row.get("isST"))
         # Each session's Decimal arithmetic and text (some 2,500 a name over ten years) runs off the event loop: done on it, a
         # 500-name index held the whole Host for tens of seconds in 65 ms pieces (MK-09).
         return await in_worker(self._session_material, record, series, stock, raw, adjusted, times, ratios, dividends,
-                               actions, source, revision, st_doc=st_doc, listed_from=record.get("listedFrom"),
-                               prev_close=Decimal(_price(before[0])) if before else None,
-                               prev_time=int(before[1]) if before else None)
-
-    async def _st_from_source(self, record: dict, start: int, end: int) -> dict | None:
-        """A window whose bars were stored before the ST flag existed gets one backfill query for it."""
-        sources = [source_id for source_id, _row in self.market.registry.rank(record, "bars", history=False)
-                   if hasattr(self.market.registry.entry(source_id).source, "st_history")]
-        if not sources:
-            return None
-        target = self.market.data.target(record, "production", sources[0])
-        try:
-            found = await self.market.registry.call(sources[0], "st_history", target, start, end)
-        except Exception:  # a backfill must never fail the run: the evidence says the limit is unknown instead
-            return None
-        return found if isinstance(found, dict) and found.get("spans") else None
-
-    async def _reference_close(self, plan, start: int) -> tuple[float, int] | None:
-        """The last stored daily close before the window: the first session's limit reference."""
-        rows = await in_worker(self.market.data.local_rows, plan, start - 40 * DAY_NS, start)
-        if not rows or not bars.length(rows):
-            return None
-        return float(rows["close"][-1]), int(rows["time"][-1])
+                               actions, source, revision, hk_spread, st_by_day)
 
     @staticmethod
     def _session_material(record, series, stock, raw, adjusted, times, ratios, dividends, actions, source, revision,
-                          *, st_doc=None, listed_from=None, prev_close=None, prev_time=None) -> dict:
-        price_mult, _volume_mult = bars.multipliers(raw["time"], times, ratios, dividends, series.adjustment,
+                          hk_spread: str | None = None, st_by_day: dict[str, bool] | None = None) -> dict:
+        raw_times = raw["time"]
+        n = len(raw_times)
+        price_mult, _volume_mult = bars.multipliers(raw_times, times, ratios, dividends, series.adjustment,
                                                     series.adjustmentAnchor)
         china = record["venueId"] == "CN"
-        st_spans = (st_doc or {}).get("st") or []
-        steps: dict[int, float] = {}
-        for moment, factor in zip(times.tolist(), (dividends / ratios).tolist(), strict=True):
-            steps[moment] = steps.get(moment, 1.0) * factor
-        days, session_opens, _, _, _ = calendars._schedule(record["calendarId"])
-        dates = calendars.trading_day(record["calendarId"], raw["time"])
-        positions = np.searchsorted(days, dates)
-        if np.any(positions == len(days)) or np.any(days[positions] != dates):
-            raise MarketError("no_data", t("No exchange session for a stored trading date"))
-        listed_position = None
-        if china and listed_from:
-            listed_day = str(calendars.trading_day(record["calendarId"], np.asarray([int(listed_from)], dtype=np.int64))[0])
-            found = int(np.searchsorted(days, np.datetime64(listed_day, "D")))
-            listed_position = found if found < len(days) else None
-        sessions = []
-        previous_close, previous_time = prev_close, prev_time
-        for index in range(bars.length(raw)):
-            opened = int(raw["time"][index])
-            day = str(dates[index])
-            rv = [float(raw[name][index]) for name in ("open", "high", "low", "close")]
-            av = [float(adjusted[name][index]) for name in ("open", "high", "low", "close")]
-            scale = Decimal(_text(price_mult[index]))
-            error = max(abs(Decimal(_text(a)) - Decimal(_price(r)) * scale) for r, a in zip(rv, av, strict=True))
-            increment = Decimal(_cn_tick(record)) if china else tick(record["venueId"], min(rv), day)
-            reference = None
-            if china and previous_close is not None:
-                factor = Decimal("1")
-                for moment, step_value in steps.items():
-                    if previous_time < moment <= opened:
-                        factor *= Decimal(str(step_value))
-                reference = (previous_close * factor).quantize(increment, rounding=ROUND_HALF_UP)
-            raw_lower = raw_upper = adj_lower = adj_upper = None
-            if china:
-                since_listing = None if listed_position is None else int(positions[index]) - listed_position
-                fraction, free = _cn_limit(record["symbol"], day, _st_at(st_spans, day), since_listing)
-                if free is not None:
-                    limit_evidence = free
-                elif reference is None:
-                    limit_evidence = "No daily limit modeled: the session has no previous close to reference"
-                else:
-                    raw_lower, raw_upper = _cn_limit_bounds(reference, fraction, increment)
-                    raw_lower, raw_upper = str(raw_lower), str(raw_upper)
-                    # The session's own raw→adjusted mapping (offset 0) maps the bounds the way it maps the closes.
-                    adj_lower = format((Decimal(raw_lower) * scale).quantize(Decimal(1).scaleb(-8), rounding=ROUND_HALF_UP), "f")
-                    adj_upper = format((Decimal(raw_upper) * scale).quantize(Decimal(1).scaleb(-8), rounding=ROUND_HALF_UP), "f")
-                    limit_evidence = (f"CN daily limit ±{int(fraction * 100)}% of the exchange's reference price"
-                                      + (" (ST)" if _st_at(st_spans, day) else ""))
+        cal_id = record["calendarId"]
+        days, mids, _opens, sched_closes, day_strs_all, open_strs_all, close_strs_all, cal_zone = _schedule_cache(cal_id)
+
+        positions = np.searchsorted(mids, raw_times)
+        if n and np.all(positions < len(mids)) and np.array_equal(mids[positions], raw_times):
+            dates = days[positions]
+        else:
+            dates = calendars.trading_day(cal_id, raw_times)
+            positions = np.searchsorted(days, dates)
+            if np.any(positions == len(days)) or np.any(days[positions] != dates):
+                raise MarketError("no_data", t("No exchange session for a stored trading date"))
+
+        contiguous = bool(n > 0 and int(positions[-1]) - int(positions[0]) + 1 == n
+                          and np.array_equal(positions, np.arange(int(positions[0]), int(positions[-1]) + 1)))
+        if contiguous:
+            p0, p1 = int(positions[0]), int(positions[-1]) + 1
+            day_strs = day_strs_all[p0:p1]
+            open_strs = open_strs_all[p0:p1]
+            if np.array_equal(raw["close_time"], sched_closes[p0:p1]):
+                close_strs = close_strs_all[p0:p1]
             else:
-                limit_evidence = ("Hong Kong stocks have no daily fixed percentage limit"
-                                  if record["venueId"] == "HK" else
-                                  "US listed equities: daily fixed percentage limit not applicable; intraday "
-                                  "LULD excluded")
-            sessions.append({
-                "sessionDate": day, "openAt": str(int(session_opens[positions[index]])), "closeAt": str(int(raw["close_time"][index])),
-                "priceMap": {"scale": str(scale), "offset": "0", "maxError": str(error)},
-                "rawOHLC": [_price(x) for x in rv], "adjustedOHLC": [_text(x) for x in av],
-                "sourceOHLC": [_price(x) for x in rv], "rawRestorationFactor": "1",
-                "rawVolume": _text(raw["volume"][index]), "adjustedVolume": _text(adjusted["volume"][index]),
-                "rawReference": None if reference is None else str(reference), "rawLower": raw_lower, "rawUpper": raw_upper,
-                "lower": adj_lower, "upper": adj_upper, "rawPriceIncrement": str(increment),
-                "priceIncrement": str(increment * scale),
-                "priceLimitEvidence": limit_evidence,
-            })
-            if china:
-                previous_close, previous_time = Decimal(_price(raw["close"][index])), opened
-        material = {**stock, "sessions": sessions, "corporateActions": actions, "series": series.to_dict(),
-                    "sourcePriceBasis": "raw",
-                    "sourceVersion": digest({"source": source.get("source"), "revision": revision,
-                                             "sessions": [s["rawOHLC"] for s in sessions]}),
-                    "acquiredAt": str(now_ns())}
-        material["materialVersion"] = digest({key: value for key, value in material.items() if key != "acquiredAt"})
-        return material
+                close_strs = orjson.dumps(
+                    np.ascontiguousarray(raw["close_time"], dtype=np.int64),
+                    option=orjson.OPT_SERIALIZE_NUMPY,
+                )[1:-1].decode("ascii").split(",")
+        elif n:
+            pos_list = positions.tolist()
+            day_strs = [day_strs_all[p] for p in pos_list]
+            open_strs = [open_strs_all[p] for p in pos_list]
+            if np.array_equal(raw["close_time"], sched_closes[positions]):
+                close_strs = [close_strs_all[p] for p in pos_list]
+            else:
+                close_strs = orjson.dumps(
+                    np.ascontiguousarray(raw["close_time"], dtype=np.int64),
+                    option=orjson.OPT_SERIALIZE_NUMPY,
+                )[1:-1].decode("ascii").split(",")
+        else:
+            day_strs, open_strs, close_strs = [], [], []
+
+        raw_ohlc_buf = (
+            np.round(
+                np.concatenate((
+                    np.asarray(raw["open"], dtype=np.float64),
+                    np.asarray(raw["high"], dtype=np.float64),
+                    np.asarray(raw["low"], dtype=np.float64),
+                    np.asarray(raw["close"], dtype=np.float64),
+                )),
+                9,
+            )
+            if n
+            else np.empty(0, dtype=np.float64)
+        )
+        ro_f = raw_ohlc_buf[0:n]
+        rh_f = raw_ohlc_buf[n:2 * n]
+        rl_f = raw_ohlc_buf[2 * n:3 * n]
+        rc_f = raw_ohlc_buf[3 * n:4 * n]
+        rv_f = np.asarray(raw["volume"], dtype=np.float64)
+
+        same_prices = adjusted is raw or (
+            series.adjustment == "raw"
+            and np.array_equal(price_mult, np.ones(n, dtype=np.float64))
+        )
+        unadjusted = bool(same_prices or np.all(price_mult == 1.0))
+
+        # Find the adjusted slice [adj_lo:adj_hi) where price_mult != 1.0 (or adjusted != raw).
+        adj_lo = 0
+        adj_hi = 0
+        adj_ohlc_buf = np.empty(0, dtype=np.float64)
+        raw_packed: list[str] = []
+        if same_prices:
+            ao_f, ah_f, al_f, ac_f, av_f = ro_f, rh_f, rl_f, rc_f, rv_f
+            if n:
+                raw_packed = _format_prices_fast(raw_ohlc_buf)
+                rv_s = _format_volumes(rv_f)
+            else:
+                rv_s = []
+            ao_s = ah_s = al_s = ac_s = av_s = []
+            pm_s = ["1"] * n
+            err_s = ["0"] * n
+            ao_sub = ah_sub = al_sub = ac_sub = av_sub = err_sub_s = []
+        else:
+            ao_f = np.asarray(adjusted["open"], dtype=np.float64)
+            ah_f = np.asarray(adjusted["high"], dtype=np.float64)
+            al_f = np.asarray(adjusted["low"], dtype=np.float64)
+            ac_f = np.asarray(adjusted["close"], dtype=np.float64)
+            av_f = np.asarray(adjusted["volume"], dtype=np.float64)
+            non_unit = np.flatnonzero(price_mult != 1.0)
+            if len(non_unit):
+                adj_lo = int(non_unit[0])
+                adj_hi = int(non_unit[-1]) + 1
+            elif not (
+                np.array_equal(ao_f, ro_f)
+                and np.array_equal(ah_f, rh_f)
+                and np.array_equal(al_f, rl_f)
+                and np.array_equal(ac_f, rc_f)
+                and np.array_equal(av_f, rv_f)
+            ):
+                adj_lo, adj_hi = 0, n
+            k = adj_hi - adj_lo
+            if n:
+                if k == 0:
+                    raw_packed = _format_prices_fast(raw_ohlc_buf)
+                    rv_s = _format_volumes(rv_f)
+                    ao_s = ah_s = al_s = ac_s = av_s = []
+                    pm_s = ["1"] * n
+                    err_s = ["0"] * n
+                    ao_sub = ah_sub = al_sub = ac_sub = av_sub = err_sub_s = []
+                    same_prices = True
+                    unadjusted = True
+                else:
+                    raw_packed = _format_prices_fast(raw_ohlc_buf)
+                    adj_ohlc_buf = np.concatenate((
+                        ao_f[adj_lo:adj_hi], ah_f[adj_lo:adj_hi],
+                        al_f[adj_lo:adj_hi], ac_f[adj_lo:adj_hi],
+                    ))
+                    adj_packed = _format_floats(adj_ohlc_buf)
+                    ao_sub = adj_packed[0:k]
+                    ah_sub = adj_packed[k:2 * k]
+                    al_sub = adj_packed[2 * k:3 * k]
+                    ac_sub = adj_packed[3 * k:4 * k]
+                    vol_packed = _format_volumes(np.concatenate((rv_f, av_f[adj_lo:adj_hi])))
+                    rv_s = vol_packed[0:n]
+                    av_sub = vol_packed[n:n + k]
+                    pm_s = _format_piecewise_floats(price_mult)
+                    pm_sub = price_mult[adj_lo:adj_hi]
+                    err_sub = np.maximum(
+                        np.maximum(np.abs(ao_f[adj_lo:adj_hi] - ro_f[adj_lo:adj_hi] * pm_sub),
+                                   np.abs(ah_f[adj_lo:adj_hi] - rh_f[adj_lo:adj_hi] * pm_sub)),
+                        np.maximum(np.abs(al_f[adj_lo:adj_hi] - rl_f[adj_lo:adj_hi] * pm_sub),
+                                   np.abs(ac_f[adj_lo:adj_hi] - rc_f[adj_lo:adj_hi] * pm_sub)),
+                    )
+                    err_sub_s = _format_small_errors(err_sub)
+                    if adj_lo == 0 and adj_hi == n:
+                        ao_s, ah_s, al_s, ac_s, av_s, err_s = ao_sub, ah_sub, al_sub, ac_sub, av_sub, err_sub_s
+                    elif china:
+                        ao_s = raw_packed[0:adj_lo] + ao_sub + raw_packed[adj_hi:n]
+                        ah_s = raw_packed[n:n + adj_lo] + ah_sub + raw_packed[n + adj_hi:2 * n]
+                        al_s = raw_packed[2 * n:2 * n + adj_lo] + al_sub + raw_packed[2 * n + adj_hi:3 * n]
+                        ac_s = raw_packed[3 * n:3 * n + adj_lo] + ac_sub + raw_packed[3 * n + adj_hi:4 * n]
+                        av_s = rv_s[:adj_lo] + av_sub + rv_s[adj_hi:]
+                        err_s = ["0"] * adj_lo + err_sub_s + ["0"] * (n - adj_hi)
+                    else:
+                        ao_s = ah_s = al_s = ac_s = av_s = err_s = []
+            else:
+                rv_s = []
+                ao_s = ah_s = al_s = ac_s = av_s = pm_s = err_s = []
+                ao_sub = ah_sub = al_sub = ac_sub = av_sub = err_sub_s = []
+
+        if china:
+            cn_inc_str = _cn_tick(record)
+            inc_f = np.full(n, float(cn_inc_str), dtype=np.float64)
+            inc_s = [cn_inc_str] * n
+            adj_inc_s = _format_scaled_increments(inc_s, inc_f, price_mult, pm_s, unadjusted)
+            step_arr = np.ones(n, dtype=np.float64)
+            if len(times):
+                step_map: dict[int, float] = {}
+                for moment, factor in zip(times.tolist(), (dividends / ratios).tolist(), strict=True):
+                    step_map[moment] = step_map.get(moment, 1.0) * factor
+                ev_moments = np.asarray(sorted(step_map), dtype=np.int64)
+                ev_idx = np.searchsorted(raw_times, ev_moments)
+                for m_val, idx_val in zip(ev_moments.tolist(), ev_idx.tolist(), strict=True):
+                    if idx_val < n and int(raw_times[idx_val]) == m_val:
+                        step_arr[idx_val] = step_map[m_val]
+            listed_date: str | None = None
+            days_since_listing: np.ndarray | None = None
+            if record.get("listedFrom"):
+                listed_ns = int(record["listedFrom"])
+                listed_date = _ns_to_local_date(listed_ns, cal_zone)
+                listed_dt = np.datetime64(listed_date, "D")
+                if len(days) and listed_dt >= days[0]:
+                    lp = int(np.searchsorted(days, listed_dt))
+                    if lp < len(days):
+                        days_since_listing = positions - lp
+                elif len(days):
+                    cal_gap = int((days[0] - listed_dt).astype("timedelta64[D]").astype(np.int64))
+                    days_since_listing = positions + max(cal_gap, 1)
+            raw_ref_s, raw_lo_s, raw_hi_s, ref_ticks, lo_ticks, hi_ticks, ev_codes, evidences = cn_price_limits_vec(
+                record["symbol"],
+                record["assetClass"],
+                dates,
+                day_strs,
+                rc_f,
+                rh_f,
+                rl_f,
+                step_arr,
+                cn_inc_str,
+                st_by_day,
+                listed_date=listed_date,
+                days_since_listing=days_since_listing,
+                name=record.get("name"),
+            )
+            if unadjusted:
+                adj_lo_s = raw_lo_s
+                adj_hi_s = raw_hi_s
+            else:
+                scale_int = 1000 if cn_inc_str == "0.001" else 100
+                lo_valid = lo_ticks >= 0
+                hi_valid = hi_ticks >= 0
+                if lo_valid.any():
+                    lo_pos = np.flatnonzero(lo_valid)
+                    lo_fmt = _format_floats((lo_ticks[lo_pos] / scale_int) * price_mult[lo_pos])
+                    adj_lo_s: list[str | None] = [None] * n
+                    for p, val_s in zip(lo_pos.tolist(), lo_fmt, strict=True):
+                        adj_lo_s[p] = raw_lo_s[p] if price_mult[p] == 1.0 else val_s
+                else:
+                    adj_lo_s = [None] * n
+                if hi_valid.any():
+                    hi_pos = np.flatnonzero(hi_valid)
+                    hi_fmt = _format_floats((hi_ticks[hi_pos] / scale_int) * price_mult[hi_pos])
+                    adj_hi_s: list[str | None] = [None] * n
+                    for p, val_s in zip(hi_pos.tolist(), hi_fmt, strict=True):
+                        adj_hi_s[p] = raw_hi_s[p] if price_mult[p] == 1.0 else val_s
+                else:
+                    adj_hi_s = [None] * n
+        else:
+            min_raw = np.minimum(np.minimum(ro_f, rh_f), np.minimum(rl_f, rc_f))
+            inc_f, inc_s = tick_vec(record["venueId"], min_raw, dates, hk_spread)
+            adj_inc_s = _format_scaled_increments(inc_s, inc_f, price_mult, pm_s, unadjusted)
+            ev_const = (
+                t("Hong Kong stocks have no daily fixed percentage limit")
+                if record["venueId"] == "HK"
+                else "US listed equities: daily fixed percentage limit not applicable; intraday LULD excluded"
+            )
+            ref_ticks = lo_ticks = hi_ticks = ev_codes = None
+
+        get_dict = _GET_DICT
+        if china:
+            ro_s = raw_packed[0:n]
+            rh_s = raw_packed[n:2 * n]
+            rl_s = raw_packed[2 * n:3 * n]
+            rc_s = raw_packed[3 * n:4 * n]
+            if same_prices:
+                sessions = list(map(get_dict, map(
+                    _SessionCnSame,
+                    day_strs, open_strs, close_strs, repeat(_IDENTITY_PRICE_MAP),
+                    ro_s, rh_s, rl_s, rc_s, rv_s,
+                    raw_ref_s, raw_lo_s, raw_hi_s, inc_s, evidences,
+                )))
+            else:
+                pms_all = _build_price_maps(pm_s, err_s)
+                sessions = list(map(get_dict, map(
+                    _SessionCnAdj,
+                    day_strs, open_strs, close_strs, pms_all,
+                    ro_s, rh_s, rl_s, rc_s, ao_s, ah_s, al_s, ac_s,
+                    rv_s, av_s, raw_ref_s, raw_lo_s, raw_hi_s,
+                    adj_lo_s, adj_hi_s, inc_s, adj_inc_s, evidences,
+                )))
+        elif same_prices:
+            sessions = list(map(get_dict, map(
+                _SessionSame,
+                day_strs, open_strs, close_strs, repeat(_IDENTITY_PRICE_MAP),
+                raw_packed[0:n], raw_packed[n:2 * n], raw_packed[2 * n:3 * n], raw_packed[3 * n:4 * n],
+                rv_s, inc_s, repeat(ev_const),
+            )))
+        else:
+            id_pm_rep = repeat(_IDENTITY_PRICE_MAP)
+            ev_rep = repeat(ev_const)
+            sessions = []
+            if adj_lo > 0:
+                sessions.extend(map(get_dict, map(
+                    _SessionSame,
+                    day_strs[:adj_lo], open_strs[:adj_lo], close_strs[:adj_lo], id_pm_rep,
+                    raw_packed[0:adj_lo], raw_packed[n:n + adj_lo],
+                    raw_packed[2 * n:2 * n + adj_lo], raw_packed[3 * n:3 * n + adj_lo],
+                    rv_s[:adj_lo], inc_s[:adj_lo], ev_rep,
+                )))
+            pms_mid = _build_price_maps(pm_s[adj_lo:adj_hi], err_sub_s)
+            sessions.extend(map(get_dict, map(
+                _SessionAdj,
+                day_strs[adj_lo:adj_hi], open_strs[adj_lo:adj_hi], close_strs[adj_lo:adj_hi], pms_mid,
+                raw_packed[adj_lo:adj_hi], raw_packed[n + adj_lo:n + adj_hi],
+                raw_packed[2 * n + adj_lo:2 * n + adj_hi], raw_packed[3 * n + adj_lo:3 * n + adj_hi],
+                ao_sub, ah_sub, al_sub, ac_sub,
+                rv_s[adj_lo:adj_hi], av_sub, inc_s[adj_lo:adj_hi], adj_inc_s[adj_lo:adj_hi], ev_rep,
+            )))
+            if adj_hi < n:
+                sessions.extend(map(get_dict, map(
+                    _SessionSame,
+                    day_strs[adj_hi:], open_strs[adj_hi:], close_strs[adj_hi:], id_pm_rep,
+                    raw_packed[adj_hi:n], raw_packed[n + adj_hi:2 * n],
+                    raw_packed[2 * n + adj_hi:3 * n], raw_packed[3 * n + adj_hi:4 * n],
+                    rv_s[adj_hi:], inc_s[adj_hi:], ev_rep,
+                )))
+
+        series_dict = series.to_dict()
+        src_hasher = hashlib.blake2b(
+            orjson.dumps({"source": source.get("source"), "revision": revision}, option=orjson.OPT_SORT_KEYS),
+            digest_size=32,
+        )
+        src_hasher.update(memoryview(raw_ohlc_buf))
+        source_version = src_hasher.hexdigest()
+
+        meta_without_sessions = {
+            **stock,
+            "sessions": [],
+            "corporateActions": actions,
+            "series": series_dict,
+            "sourcePriceBasis": "raw",
+            "sourceVersion": source_version,
+        }
+        mat_hasher = hashlib.blake2b(
+            orjson.dumps(meta_without_sessions, option=orjson.OPT_SORT_KEYS),
+            digest_size=32,
+        )
+        mat_hasher.update(memoryview(np.ascontiguousarray(raw_times, dtype=np.int64)))
+        mat_hasher.update(memoryview(np.ascontiguousarray(raw["close_time"], dtype=np.int64)))
+        mat_hasher.update(memoryview(np.ascontiguousarray(price_mult, dtype=np.float64)))
+        if not same_prices and len(adj_ohlc_buf):
+            mat_hasher.update(memoryview(adj_ohlc_buf))
+            mat_hasher.update(memoryview(np.ascontiguousarray(av_f[adj_lo:adj_hi], dtype=np.float64)))
+        mat_hasher.update(memoryview(np.ascontiguousarray(rv_f, dtype=np.float64)))
+        mat_hasher.update(memoryview(np.ascontiguousarray(inc_f, dtype=np.float64)))
+        if china and ref_ticks is not None:
+            mat_hasher.update(memoryview(ref_ticks))
+            mat_hasher.update(memoryview(lo_ticks))
+            mat_hasher.update(memoryview(hi_ticks))
+            mat_hasher.update(memoryview(ev_codes))
+        material_version = mat_hasher.hexdigest()
+
+        return {
+            **stock,
+            "sessions": sessions,
+            "corporateActions": actions,
+            "series": series_dict,
+            "sourcePriceBasis": "raw",
+            "sourceVersion": source_version,
+            "acquiredAt": str(now_ns()),
+            "materialVersion": material_version,
+        }
 
     def _actions(self, record: dict, raw: bars.Columns, start: int, end: int, zone: ZoneInfo) -> list[dict]:
         """Splits and cash dividends with ex-dates in the window, with the close each dividend step used."""
@@ -460,15 +1441,15 @@ class Terms:
             ex = int(row["exDate"])
             if not start <= ex < end or row["kind"] == "factor":
                 continue
-            day = datetime.fromtimestamp(ex / 1e9, zone).date().isoformat()
+            day = _ns_to_local_date(ex, zone)
             dividend = row["kind"] == "cash_dividend"
             evidence = {key: str(value) for key, value in row.items() if value is not None}
             if dividend:
                 index = int(np.searchsorted(raw["time"], ex, "left")) - 1
                 if index >= 0 and row.get("amount"):
                     close = _price(raw["close"][index])
-                    evidence.update(referenceClose=close, referenceDate=datetime.fromtimestamp(
-                        int(raw["time"][index]) / 1e9, zone).date().isoformat(),
+                    evidence.update(referenceClose=close, referenceDate=_ns_to_local_date(
+                        int(raw["time"][index]), zone),
                         dividendFactor=str(1 - Decimal(str(row["amount"])) / Decimal(close)))
             item = {"factId": f"{record['instrumentId']}:{ex}:{row['kind']}", "rowVersion": digest(row),
                     "assetId": record["instrumentId"], "effectiveTime": str(ex),

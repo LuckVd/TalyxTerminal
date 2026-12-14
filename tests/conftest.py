@@ -15,12 +15,40 @@ from pathlib import Path
 
 import pytest
 
+_TESTS_DIR = Path(__file__).resolve().parent
+_SLOW_SUBDIRS = frozenset({"platform", "native"})
+
+
+def _is_slow_dir(folder: Path, cache: dict[Path, bool]) -> bool:
+    cached = cache.get(folder)
+    if cached is not None:
+        return cached
+    try:
+        rel = folder.resolve().relative_to(_TESTS_DIR)
+        result = bool(rel.parts) and rel.parts[0] in _SLOW_SUBDIRS
+    except ValueError:
+        result = False
+    cache[folder] = result
+    return result
+
 
 def pytest_configure(config):
     # Anything that builds the app from defaults lands in a disposable root, never in data/store or user/.
     base = Path(config.option.basetemp) if config.option.basetemp else Path(tempfile.gettempdir()) / "talyx-tests"
     os.environ["TALYX_DATA_DIR"] = str(base.parent / f"{base.name}-default-root")
+    config.addinivalue_line(
+        "markers",
+        "slow: tests that start real Host/module processes, servers, or browsers (skipped by fast_check)",
+    )
     sys.meta_path.insert(0, _AfterImport(_GUARDS))
+
+
+def pytest_collection_modifyitems(config, items):
+    slow_mark = pytest.mark.slow
+    dir_cache: dict[Path, bool] = {}
+    for item in items:
+        if item.get_closest_marker("slow") is None and _is_slow_dir(Path(str(item.path)).parent, dir_cache):
+            item.add_marker(slow_mark)
 
 
 class _AfterImport(importlib.abc.MetaPathFinder):
@@ -113,7 +141,23 @@ def _no_recycle_bin(workspaces):
     workspaces.recycle_directory = shutil.rmtree
 
 
+def _offline_toasts(toast_mod):
+    """Tests never pop real Windows toasts or load WinRT (`windows_toasts`), whose C++/WinRT runtime
+    conflicts with native C++ extensions (`qdldl`, `lightgbm`) if loaded in the same worker process."""
+    from types import SimpleNamespace
+
+    real_import = toast_mod.importlib.import_module
+
+    def guarded_import(name, package=None):
+        if name == "windows_toasts":
+            raise ImportError("windows_toasts is disabled in tests")
+        return real_import(name, package)
+
+    toast_mod.importlib = SimpleNamespace(import_module=guarded_import)
+
+
 _GUARDS = {
+    "host.notifications.toast": _offline_toasts,
     "host.workspaces": _no_recycle_bin,
     "modules.market.backend.network": _offline_market,
     "modules.agent.backend.providers.service": _offline_model_info,
@@ -126,6 +170,9 @@ def real_market_egress(request, monkeypatch):
         return
     from modules.market.backend import network
 
+    real = getattr(network, "_real_for_tests", None)
+    if real is None:
+        return
     for name in ("request", "probe", "websocket"):
-        monkeypatch.setattr(network.Egress, name, network._real_for_tests[name])
-    monkeypatch.setattr(network, "ccxt_client", network._real_for_tests["ccxt_client"])
+        monkeypatch.setattr(network.Egress, name, real[name])
+    monkeypatch.setattr(network, "ccxt_client", real["ccxt_client"])

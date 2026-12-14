@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import logging
 import os
 import secrets
@@ -41,10 +42,20 @@ class ModuleEndpoint(Endpoint):
         self.name = f"module:{self.module}"
         self.writer = writer
         self.pid = pid  # The interpreter on this connection; a Windows venv launcher has a different PID.
+        self._drain_lock = asyncio.Lock()
 
     def deliver(self, envelope: dict, body: bytes = b"") -> None:
         if not self.writer.is_closing():
             self.writer.write(wire.frame(envelope, body))
+
+    async def flush(self, timeout: float = 1.0) -> None:
+        async with self._drain_lock:
+            if self.writer.is_closing():
+                return
+            try:
+                await asyncio.wait_for(self.writer.drain(), timeout)
+            except (ConnectionError, OSError, TimeoutError):
+                return
 
     def caller(self, envelope: dict) -> dict:
         if "from" in envelope:
@@ -97,7 +108,7 @@ class ModuleProcess:
                i18n.LANGUAGE_ENV: i18n.language(), **self.supervisor.environment}
         self.started_at = time.monotonic()
         self.process, self.job = await spawn(
-            [self.python, "-B", "-X", "utf8", "-m", "talyx_sdk.process"], env=env, cwd=str(root),
+            [self.python, "-B", "-X", "utf8", "-m", "talyx_sdk.process"], allow_breakaway=True, env=env, cwd=str(root),
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         self.watcher = asyncio.create_task(self._watch(self.process))
 
@@ -137,7 +148,9 @@ class ModuleProcess:
     def _log_line(self, raw: bytes) -> None:
         line = raw.decode("utf-8", "replace").rstrip()
         self.output.append(line)
-        print(line, file=sys.stderr, flush=True)
+        if sys.stderr is not None:
+            with contextlib.suppress(OSError, ValueError):
+                print(line, file=sys.stderr, flush=True)
 
     def _disconnected(self, *, stopped: bool) -> None:
         """The process's connection is gone: from now on calls wait for the next start (or fail, when stopped)
@@ -188,6 +201,8 @@ class ModuleProcess:
 
     async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, pid: int) -> None:
         self.endpoint = endpoint = ModuleEndpoint(self, writer, pid)
+        if self.supervisor.on_connected is not None:
+            self.supervisor.on_connected(self)
         router = self.supervisor.router
         try:
             while True:
@@ -256,9 +271,10 @@ class ModuleProcess:
 
 class Supervisor:
     def __init__(self, router: Router, platform_root: Path, check_workspace: Callable[[str], None],
-                 on_change: Callable[[ModuleProcess], None], on_module_frame: Callable):
+                 on_change: Callable[[ModuleProcess], None], on_module_frame: Callable,
+                 on_connected: Callable[[ModuleProcess], None] | None = None):
         self.router, self.platform_root, self.check_workspace = router, platform_root, check_workspace
-        self.changed, self.on_module_frame = on_change, on_module_frame
+        self.changed, self.on_module_frame, self.on_connected = on_change, on_module_frame, on_connected
         self.processes: dict[str, ModuleProcess] = {}
         self.tokens: dict[str, ModuleProcess] = {}
         self.environment: dict[str, str] = {}

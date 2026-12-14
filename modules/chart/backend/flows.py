@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 from bisect import bisect_right
 
 from talyx_sdk import ContractError
@@ -27,6 +28,7 @@ from .streams import Outbox
 
 PROJECTED = ("heikin_ashi", *BRICK_TYPES)
 DEFAULT_VIEW = {"bars": 200}  # a chart opens on about its newest 200 bars; it sends its own range at once
+VIEW_GRACE_SECONDS = 0.15     # wait briefly for the frontend's initial /charts/view before running visible-range indicators
 LOG = logging.getLogger(__name__)
 
 
@@ -49,6 +51,8 @@ def bars_item(feed, op: str, start: int, end: int | None = None, replay: bool = 
     if op == "replace":
         item.update(priceFormat=feed.price_format, hasMoreBefore=feed.has_more_before,
                     limitReached=feed.limit_reached)
+        if not feed.raw.whole.is_set():
+            item["partial"] = True
         if feed.projected and feed.spec is not None:
             item["boxSize"] = feed.spec.box_size
     return item
@@ -78,7 +82,7 @@ class IndicatorBinding:
                 "time": message["time"], "colors": message["colors"],
                 "values": {key: value for key, value in message["values"].items()
                            if not key.startswith(ALERT_CONDITION)}}  # alertcondition values are for alerts
-        for key in ("meta", "behindChart", "noScale", "drawings", "drawingChanges"):
+        for key in ("meta", "behindChart", "noScale", "drawings", "drawingChanges", "barIndexOffset"):
             if key in message:
                 item[key] = message[key]
         self.flow.out.put(item)
@@ -202,6 +206,8 @@ class ComparisonBinding:
 
 
 class ChartFlow:
+    _view_grace: asyncio.Task | None = None
+
     def __init__(self, charts: Charts, hub: Hub, indicators: Indicators, workspace: str, chart_id: str):
         self.charts, self.hub, self.indicators = charts, hub, indicators
         self.workspace, self.chart_id = workspace, chart_id
@@ -226,9 +232,12 @@ class ChartFlow:
         self._closed = False
         self._tasks: set[asyncio.Task] = set()
         self.following: asyncio.Task | None = None
+        self._acquire_task: asyncio.Task | None = None
         self.replay: Replay | None = None
         self.replay_bindings: dict[str, IndicatorBinding] = {}
         self.view: dict = DEFAULT_VIEW
+        self._view_received: bool = False
+        self._view_grace: asyncio.Task | None = None
         self.viewing: asyncio.Task | None = None
         self.failure: str | None = None  # why the document's bars did not open (its chart type, Market), while they have not
 
@@ -267,6 +276,8 @@ class ChartFlow:
             self.wanted_spec = spec
             self.wanted_revision = entry.revision
             self.replaced_sent = False
+            if self._acquire_task is not None and not self._acquire_task.done():
+                self._acquire_task.cancel()
         self.latest_document = entry.document
         self.latest_revision = entry.revision
         self.out.put(self.document_item(entry))
@@ -295,7 +306,7 @@ class ChartFlow:
                 self.failed("unavailable", str(error))
         task = asyncio.create_task(run())
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        task.add_done_callback(lambda done: (self._tasks.discard(done), work.close()))
         return task
 
     def failed(self, code: str, message: str) -> None:
@@ -329,7 +340,8 @@ class ChartFlow:
                         self.end_replay(announce=True)  # another series or chart type ends the replay
                         if spec[0] != (self.feed_spec or (None,))[0]:
                             self.extended = False  # a new series starts from the shared window
-                        await self.switch_feed(document, spec, wanted_revision)
+                        if not await self.switch_feed(document, spec, wanted_revision):
+                            continue
                     elif self.feed_revision != wanted_revision:
                         # A -> B -> A coalesced before leaving A: the frontend reset on the new revision,
                         # so re-emit the window, indicator and comparison snapshots for this revision.
@@ -365,10 +377,10 @@ class ChartFlow:
             if self.latest_revision == revision and not self.reload_requested:
                 return
 
-    async def switch_feed(self, document: ChartDocument, spec: tuple, wanted_revision: int) -> None:
+    async def switch_feed(self, document: ChartDocument, spec: tuple, wanted_revision: int) -> bool:
         """The old feed is let go of whether or not the new one opens: a failed switch leaves no feed,
         and the next document switches from none. It is released after the new one is held, which
-        may share its raw feed."""
+        may share its raw feed. Returns False when superseded by a newer spec while acquiring."""
         old, self.feed, self.feed_spec, self.feed_revision = self.feed, None, None, 0
         self.replaced_sent = False
         for binding in self.bindings.values():
@@ -376,14 +388,44 @@ class ChartFlow:
         self.bindings.clear()
         if old is not None:
             old.listeners.remove(self)
+        acquire_task = asyncio.create_task(self.hub.acquire(
+            document.instrument, document.series, window_of=self.chart_id if self.extended else None,
+            chart_type=document.chartType,
+            projection=document.projection.model_dump() if document.chartType in PROJECTED else None))
+        self._acquire_task = acquire_task
+        new_feed: Feed | ProjectedFeed | None = None
+        superseded = False
         try:
-            self.feed = await self.hub.acquire(
-                document.instrument, document.series, window_of=self.chart_id if self.extended else None,
-                chart_type=document.chartType,
-                projection=document.projection.model_dump() if document.chartType in PROJECTED else None)
+            if self.wanted_spec != spec and not acquire_task.done():
+                acquire_task.cancel()
+            new_feed = await acquire_task
+        except asyncio.CancelledError:
+            current_task = asyncio.current_task()
+            outer_cancelling = self._closed or (current_task is not None and current_task.cancelling() > 0)
+            if not acquire_task.done():
+                acquire_task.cancel()
+                try:
+                    new_feed = await acquire_task
+                except BaseException:
+                    new_feed = None
+            elif not acquire_task.cancelled() and acquire_task.exception() is None:
+                new_feed = acquire_task.result()
+            if new_feed is not None:
+                await self.hub.release(new_feed)
+                new_feed = None
+            if outer_cancelling:
+                raise
+            superseded = True
         finally:
+            if self._acquire_task is acquire_task:
+                self._acquire_task = None
             if old is not None:
                 await self.hub.release(old)
+        if superseded or self._closed or self.wanted_spec != spec:
+            if new_feed is not None:
+                await self.hub.release(new_feed)
+            return False
+        self.feed = new_feed
         self.feed_spec, self.feed_revision, self.failure = spec, wanted_revision, None
         self.feed.listeners.append(self)
         if self.feed.ready.is_set():
@@ -393,6 +435,7 @@ class ChartFlow:
         if self.current:
             base = self.feed.raw
             await base.retry()  # opening a chart on a failed series is the user's retry
+        return True
 
     def _current_digest(self, ref: dict) -> str | None:
         try:
@@ -411,12 +454,81 @@ class ChartFlow:
             bindings.pop(indicator_id).unbind()
         for indicator_id, (ref, params) in wanted.items():
             if indicator_id not in bindings:
+                if not replay and not self._view_received:
+                    try:
+                        defn = self.indicators.catalog.definition(ref)
+                    except ContractError:
+                        defn = None
+                    if defn is not None and self.indicators.catalog.reads_view(defn):
+                        self._schedule_view_grace()
+                        continue
                 binding = bindings[indicator_id] = IndicatorBinding(self, indicator_id, ref, params, replay)
                 try:
                     await binding.bind(feed)
+                    err = getattr(binding.instance, "error", None)
+                    if err is not None and err.get("code") != "worker_restarted":
+                        await self.indicators.retry(feed, binding.instance)
                 except ContractError as error:  # a definition that is gone fails only itself
                     self.out.put({"type": "indicator_error", "instanceId": indicator_id, "code": error.code,
                                   "message": error.message})
+
+    async def retry_indicator(self, instance_id: str | None = None) -> None:
+        """Recompute one indicator (or all indicators when ``instance_id`` is None) on this chart."""
+        async with self.lock:
+            if self._closed or self.document is None:
+                raise self.no_feed()
+            targets = [item for item in self.document.indicators if instance_id is None or item.id == instance_id]
+            if instance_id is not None and not targets:
+                raise ContractError("not_found", t("No indicator {id} on this chart", id=instance_id))
+            replay = self.replay is not None
+            feed = self.replay.feed if replay else self.feed
+            bindings = self.replay_bindings if replay else self.bindings
+            if feed is None:
+                raise self.no_feed()
+            if not feed.ready.is_set():
+                if not replay:
+                    await feed.raw.retry()
+                return
+            for item in targets:
+                binding = bindings.get(item.id)
+                ref = item.definition.model_dump()
+                current_digest = self._current_digest(ref)
+                same = (
+                    binding is not None
+                    and binding.instance is not None
+                    and binding.feed is feed
+                    and binding.ref == ref
+                    and binding.params == item.params
+                    and (ref.get("source") != "user" or binding.digest == current_digest)
+                )
+                if same:
+                    await self.indicators.retry(feed, binding.instance)
+                    continue
+                if binding is not None:
+                    bindings.pop(item.id, None)
+                    binding.unbind()
+                fresh = bindings[item.id] = IndicatorBinding(self, item.id, ref, item.params, replay)
+                try:
+                    await fresh.bind(feed)
+                    err = getattr(fresh.instance, "error", None)
+                    if err is not None and err.get("code") != "worker_restarted":
+                        await self.indicators.retry(feed, fresh.instance)
+                except ContractError as error:
+                    self.out.put({"type": "indicator_error", "instanceId": item.id, "code": error.code,
+                                  "message": error.message})
+
+    def _schedule_view_grace(self) -> None:
+        if self._view_grace is not None and not self._view_grace.done():
+            return
+
+        async def fallback():
+            await asyncio.sleep(VIEW_GRACE_SECONDS)
+            if not self._closed and not self._view_received:
+                self._view_received = True
+                self.reload_requested = True
+                self.schedule_follow()
+
+        self._view_grace = self.spawn(fallback())
 
     async def follow_comparisons(self, document: ChartDocument) -> None:
         wanted = {item.id: item.model_dump() for item in document.comparisons}
@@ -493,7 +605,14 @@ class ChartFlow:
         """The chart's visible range: ``{"left", "right"}`` bar times, or ``{"bars"}``, the newest bars.
         The indicators that read it start again on it; while the chart is dragged only the newest range
         runs (an instance on an older one is stopped when the next starts)."""
+        first_view = not self._view_received
+        self._view_received = True
+        if self._view_grace is not None and not self._view_grace.done():
+            self._view_grace.cancel()
         self.view = view
+        if first_view:
+            self.reload_requested = True
+            self.schedule_follow()
         if self.viewing is None or self.viewing.done():
             self.viewing = self.spawn(self.follow_view())
 
@@ -513,21 +632,70 @@ class ChartFlow:
                     return
 
     async def backfill(self, to: int | None, bars: int | None) -> dict:
-        async with self.lock:
-            if not self.current:
-                raise self.no_feed()
-            base = self.feed.raw
+        pinned: list = []
+        try:
+            async with self.lock:
+                if self._closed or not self.current or self.feed is None:
+                    raise self.no_feed()
+                base = self.feed.raw
+                revision = self.feed_revision
+                spec = self.feed_spec
+                base.users += 1
+                pinned.append(base)
+            # Wait for the initial window outside self.lock so symbol switches and updates never block on I/O.
             await base.wait_whole(latest_rows=1)
-            if not base.has_more_before or base.limit_reached:  # nothing older: no window of its own, no resend
-                return {"loaded": 0, "reachedStart": not base.has_more_before, "limitReached": base.limit_reached}
-            if not self.extended:
-                self.extended = True
-                await self.switch_feed(self.document, self.feed_spec, self.feed_revision)
-                if self.feed is not None and self.feed.ready.is_set() and self.current:
-                    await self.follow_indicators(self.document)
-            base = self.feed.raw
-            await base.wait_whole(latest_rows=1)
-            return await base.backfill(to=to, bars=bars)
+            async with self.lock:
+                if (self._closed or not self.current or self.feed is None
+                        or self.feed.raw is not base or self.feed_revision != revision or self.feed_spec != spec):
+                    raise self.no_feed()
+                if not base.has_more_before or base.limit_reached:  # nothing older: no window of its own, no resend
+                    return {"loaded": 0, "reachedStart": not base.has_more_before, "limitReached": base.limit_reached}
+                if not self.extended:
+                    self.extended = True
+                    if not await self.switch_feed(self.document, self.feed_spec, self.feed_revision) or not self.current:
+                        raise self.no_feed()
+                    if self.feed is not None and self.feed.ready.is_set() and self.current:
+                        await self.follow_indicators(self.document)
+                extended_base = self.feed.raw
+                revision = self.feed_revision
+                spec = self.feed_spec
+                if extended_base is not base:
+                    extended_base.users += 1
+                    pinned.append(extended_base)
+            # Perform network/disk backfill outside self.lock, then re-verify generation before returning.
+            await extended_base.wait_whole(latest_rows=1)
+            result = await extended_base.backfill(to=to, bars=bars)
+            async with self.lock:
+                if (self._closed or not self.current or self.feed is None
+                        or self.feed.raw is not extended_base or self.feed_revision != revision or self.feed_spec != spec):
+                    raise self.no_feed()
+                return result
+        finally:
+            cancelled = False
+            first_error: BaseException | None = None
+            for feed in pinned:
+                task = asyncio.ensure_future(self.hub.release(feed))
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                    except Exception as exc:
+                        LOG.warning("Failed to release pinned feed %s during backfill cleanup: %s", getattr(feed, "key", feed), exc)
+                        if first_error is None:
+                            first_error = exc
+                        break
+                else:
+                    if not task.cancelled():
+                        exc = task.exception()
+                        if exc is not None:
+                            LOG.warning("Failed to release pinned feed %s during backfill cleanup: %s", getattr(feed, "key", feed), exc)
+                            if first_error is None:
+                                first_error = exc
+            if cancelled:
+                raise asyncio.CancelledError
+            if first_error is not None and sys.exc_info()[0] is None:
+                raise first_error
 
     # ── feed events ──
 
@@ -572,22 +740,26 @@ class ChartFlow:
 
     async def close(self) -> None:
         self._closed = True
-        tasks = [task for task in (*self._tasks, self.viewing) if task is not None and not task.done()]
+        tasks = [task for task in (*self._tasks, self.viewing, self._acquire_task, self._view_grace) if task is not None and not task.done()]
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         async with self.lock:
             if self.unlisten is not None:
-                self.unlisten()
+                unlisten, self.unlisten = self.unlisten, None
+                unlisten()
             self.end_replay()
             for binding in self.bindings.values():
                 binding.unbind()
             for binding in self.comparisons.values():
                 await binding.unbind()
             if self.feed is not None:
-                self.feed.listeners.remove(self)
-                await self.hub.release(self.feed)
+                feed = self.feed
+                self.feed = None
+                if self in feed.listeners:
+                    feed.listeners.remove(self)
+                await self.hub.release(feed)
 
 
 class ReplayListener:

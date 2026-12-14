@@ -22,7 +22,8 @@ TOOLS = {
     "flat_top_bottom": (3, "exact", "none"), "pitchfork": (3, "exact", "none"), "schiff_pitchfork": (3, "exact", "none"),
     "fib": (2, "exact", "generated"), "fib_extension": (3, "exact", "generated"), "fib_channel": (3, "exact", "generated"),
     "fib_time": (2, "exact", "generated"), "gann_box": (2, "exact", "generated"), "gann_fan": (2, "exact", "generated"),
-    "brush": (2, "minimum", "none"), "highlighter": (2, "minimum", "none"), "rect": (2, "exact", "optional"),
+    "brush": (2, "minimum", "none"), "line_brush": (2, "exact", "none"), "highlighter": (2, "minimum", "none"),
+    "rect": (2, "exact", "optional"),
     "rotated_rect": (3, "exact", "none"), "ellipse": (2, "exact", "none"), "triangle": (3, "exact", "none"),
     "arc": (3, "exact", "none"), "polyline": (2, "minimum", "none"), "text": (1, "exact", "required"),
     "anchored_text": (2, "exact", "required"), "note": (1, "exact", "required"), "callout": (2, "exact", "required"),
@@ -33,10 +34,10 @@ TOOLS = {
     "measure": (2, "exact", "generated"), "date_range": (2, "exact", "generated"), "price_range": (2, "exact", "generated"),
     "date_price_range": (2, "exact", "generated"), "anchored_vwap": (1, "exact", "generated"),
     "forecast": (3, "exact", "generated"), "long_position": (3, "exact", "generated"),
-    "short_position": (3, "exact", "generated"),
+    "short_position": (3, "exact", "generated"), "volume_profile": (2, "exact", "none"),
 }
 # Tools that read OHLCV over their span belong to the price pane.
-PRICE_PANE_TOOLS = {"regression_trend", "anchored_vwap"}
+PRICE_PANE_TOOLS = {"regression_trend", "anchored_vwap", "volume_profile"}
 PRICE_PANE = "price"
 BRICK_TYPES = ("renko", "kagi", "point_figure", "line_break", "range")
 MAX_UNDO = 100
@@ -49,7 +50,7 @@ Json = dict[str, JsonValue]
 Direction = Literal[-1, 1]
 ChartType = Literal[
     "candles", "hollow_candles", "bars", "line", "line_markers", "step_line", "area", "hlc_area",
-    "baseline", "columns", "high_low", "heikin_ashi", *BRICK_TYPES,
+    "baseline", "columns", "high_low", "heikin_ashi", "footprint", *BRICK_TYPES,
 ]
 
 
@@ -206,8 +207,8 @@ class ChartDocument(Model):
     @model_validator(mode="after")
     def consistent(self):
         panes = [pane.id for pane in self.panes]
-        if not panes or panes[0] != PRICE_PANE or len(set(panes)) != len(panes):
-            raise ValueError("Panes start with the price pane and are unique")
+        if PRICE_PANE not in panes or len(set(panes)) != len(panes):
+            raise ValueError("Panes include the price pane and are unique")
         for kind, ids in (("indicator", [item.id for item in self.indicators]),
                           ("comparison", [item.id for item in self.comparisons]),
                           ("layer", [item.id for item in self.layers]),
@@ -405,6 +406,7 @@ class SelectionSet(Model):
     priceBasis: Literal["last", "mark", "index"] | None = None
     adjustment: Literal["raw", "split", "split_dividend"] | None = None
     adjustmentAnchor: Literal["latest", "earliest"] | None = None
+    importId: str | None = None
 
 
 class ChartTypeSet(Model):

@@ -21,9 +21,18 @@ from talyx_sdk.i18n import t
 from ..derived import PRICE_SUFFIXES, PointsFeed, derived_of
 from ..feeds import Feed, Hub, ProjectedFeed
 from ..marketdata import market_timeframe
+from ..orderflow import (
+    NativeInstance,
+    NativeOrderFlowManager,
+    is_native_builtin,
+    native_catalog_entry,
+    native_definition,
+    native_refs,
+)
 from . import visible
 from .engine import Definition, Instance, PineEngine, series_unavailable
 from .history import FIELDS as PINE_FIELDS
+from .symbols import split_symbol
 
 BUILTIN = Path(__file__).parents[1] / "builtin"
 INTRABARS = 200_000  # bars a request.security feed holds at most: TradingView's lower-timeframe limit
@@ -61,6 +70,8 @@ class Catalog:
         self.described: dict[tuple[str, str, str], dict] = {}
 
     def definition(self, ref: dict) -> Definition:
+        if is_native_builtin(ref):
+            return native_definition(ref)
         if ref["source"] == "builtin":
             path = BUILTIN / f"{ref['id']}.py"
             if not path.is_file() or path.parent != BUILTIN:
@@ -79,15 +90,27 @@ class Catalog:
     @staticmethod
     def reads_view(definition: Definition) -> bool:
         """Whether the code reads the chart's visible range: it runs on charts only."""
+        if definition.digest.startswith("native:"):
+            return False
         return visible.uses(definition.digest, definition.path, definition.root)
 
+    # Built-in Pine scripts superseded by native backend implementations stay resolvable by id
+    # for saved charts, but are hidden from catalog listings to avoid duplicate entries (e.g. CVD).
+    _HIDDEN_BUILTINS = frozenset({"cumulative_volume_delta"})
+
     def refs(self) -> list[dict]:
-        builtin = [{"source": "builtin", "id": path.stem} for path in sorted(BUILTIN.glob("*.py"))]
+        builtin = [
+            {"source": "builtin", "id": path.stem}
+            for path in sorted(BUILTIN.glob("*.py"))
+            if path.stem not in self._HIDDEN_BUILTINS
+        ] + native_refs()
         user = [{"source": "user", "id": path.name} for path in sorted(self.user_dir.iterdir())
                 if path.suffix == ".py" or path.is_dir() and (path / "main.py").is_file()]
         return builtin + user
 
     async def describe(self, ref: dict) -> dict:
+        if is_native_builtin(ref):
+            return native_catalog_entry(ref)
         definition = self.definition(ref)
         key = (ref["source"], ref["id"], definition.digest)
         cached = self.described.get(key)
@@ -150,13 +173,16 @@ class PineLink:
             forming,
             whole=feed.raw.whole.is_set(),
             replay=bool(getattr(feed.raw, "replay", False)),
+            forming_seq=getattr(feed, "forming_seq", None) if not feed.projected and feed.forming is not None else None,
         )
         self.fed = closed
         self.last = pine_bar(feed.columns, closed - 1) if closed else None
 
     def on_appended(self, feed, count: int) -> None:
-        for index in range(len(feed.columns["time"]) - count, len(feed.columns["time"])):
-            self.engine.bar(feed.key, pine_bar(feed.columns, index), True)
+        start = max(0, len(feed.columns["time"]) - count)
+        rows = [pine_bar(feed.columns, index) for index in range(start, len(feed.columns["time"]))]
+        if rows:
+            self.engine.bars(feed.key, rows)
         self.fed = len(feed.columns["time"])
 
     def on_forming(self, feed) -> None:
@@ -173,8 +199,9 @@ class PineLink:
         if closed < self.fed or self.fed and pine_bar(feed.columns, self.fed - 1) != self.last:
             self.on_replaced(feed)
             return
-        for index in range(self.fed, closed):
-            self.engine.bar(feed.key, pine_bar(feed.columns, index), True)
+        rows = [pine_bar(feed.columns, index) for index in range(self.fed, closed)]
+        if rows:
+            self.engine.bars(feed.key, rows)
         self.fed = closed
         self.last = pine_bar(feed.columns, closed - 1) if closed else None
         if forming is not None:
@@ -236,36 +263,69 @@ class Pins:
     def __init__(self, catalog: Catalog, directory: Path):
         self.catalog, self.directory = catalog, directory
 
+    def _pinned_entry(self, ref: dict, copy: Path) -> Definition:
+        if ref["source"] == "user" and not ref["id"].endswith(".py"):  # a project folder
+            return Definition(digest=copy.name, path=copy / "main.py", root=copy)
+        return Definition(digest=copy.name, path=copy / (ref["id"] if ref["source"] == "user" else f"{ref['id']}.py"))
+
     def pin(self, ref: dict) -> str:
         definition = self.catalog.definition(ref)
+        if definition.digest.startswith("native:"):
+            return definition.digest
         if self.catalog.reads_view(definition):
             raise ContractError("unsupported", t("{id} reads the chart's visible range, so it runs on charts only", id=ref['id']))
         copy = self.directory / definition.digest
+        expected = self._pinned_entry(ref, copy)
         if not copy.exists():
-            sources = [definition.path] if definition.root is None else \
-                [item for item in definition.root.rglob("*.py") if "__pycache__" not in item.parts]
-            base = definition.path.parent if definition.root is None else definition.root
             staging = copy.with_name(copy.name + ".tmp")
             shutil.rmtree(staging, ignore_errors=True)
-            for source in sources:
-                target = staging / source.relative_to(base)
+            if definition.root is None:
+                target = staging / expected.path.relative_to(copy)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source, target)
+                shutil.copyfile(definition.path, target)
+            else:
+                sources = [item for item in definition.root.rglob("*.py") if "__pycache__" not in item.parts]
+                for source in sources:
+                    target = staging / source.relative_to(definition.root)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, target)
             staging.rename(copy)
+        elif not expected.path.exists():
+            if definition.root is None:
+                expected.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = expected.path.with_name(expected.path.name + ".tmp")
+                shutil.copyfile(definition.path, tmp)
+                tmp.replace(expected.path)
+            else:
+                sources = [item for item in definition.root.rglob("*.py") if "__pycache__" not in item.parts]
+                for source in sources:
+                    target = copy / source.relative_to(definition.root)
+                    if target.exists():
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = target.with_name(target.name + ".tmp")
+                    shutil.copyfile(source, tmp)
+                    tmp.replace(target)
         return definition.digest
 
     def definition(self, ref: dict, digest: str) -> tuple[Definition, bool]:
-        """The code to run for this pin, and whether the indicator changed since."""
+        """The immutable pinned code to run for this alert, and whether the indicator changed since."""
+        if is_native_builtin(ref):
+            return native_definition(ref), False
         try:
             current = self.catalog.definition(ref)
         except ContractError:  # the indicator is gone; its copy still runs
             current = None
-        if current is not None and current.digest == digest:
-            return current, False
+        changed = current is None or current.digest != digest
         copy = self.directory / digest
-        if ref["source"] == "user" and not ref["id"].endswith(".py"):  # a project folder
-            return Definition(digest=digest, path=copy / "main.py", root=copy), True
-        return Definition(digest=digest, path=copy / (ref["id"] if ref["source"] == "user" else f"{ref['id']}.py")), True
+        pinned = self._pinned_entry(ref, copy)
+        if not pinned.path.exists() and current is not None and current.digest == digest:
+            self.pin(ref)
+        if pinned.path.exists():
+            return pinned, changed
+        if current is not None:
+            return current, changed
+        return pinned, True
 
 
 class Indicators:
@@ -275,6 +335,7 @@ class Indicators:
     def __init__(self, engine: PineEngine, catalog: Catalog, hub: Hub):
         self.engine, self.catalog, self.hub = engine, catalog, hub
         self.links: dict[str, PineLink] = {}
+        self.native = NativeOrderFlowManager()
         engine.supply = self.supply
 
     def supply(self, symbol: str, timeframe: str, start: int | None) -> Callable[[], None]:
@@ -286,20 +347,18 @@ class Indicators:
         go back that far, up to ``INTRABARS``."""
         need = (symbol, timeframe)
         market = self.hub.market
-        derived = derived_of(symbol)
+        clean_symbol = symbol.split("\x1f", 1)[0]
+        derived = derived_of(clean_symbol)
 
         def failed(message: str) -> None:
-            self.engine.secondary_failed(need, series_unavailable(symbol, timeframe, message))
+            self.engine.secondary_failed(need, series_unavailable(clean_symbol, timeframe, message))
         points = derived is not None and derived[1] not in PRICE_SUFFIXES
         feed = None
         try:
             try:
-                base = derived[0] if derived else symbol
-                if ":" in base:
-                    venue, _, code = base.partition(":")
-                    lookup = f"{venue.lower()}:{code}"
-                else:
-                    lookup = base
+                base = derived[0] if derived else clean_symbol
+                venue, code = split_symbol(base)
+                lookup = f"{venue.lower()}:{code}" if venue else code
                 instrument, = await market.records([lookup])
                 series_timeframe = market_timeframe(timeframe)
                 if derived and derived[1] in PRICE_SUFFIXES and instrument["marketType"] not in ("swap", "future"):
@@ -337,8 +396,14 @@ class Indicators:
 
     async def attach(self, feed: Feed | ProjectedFeed, ref: dict, params: dict,
                      listener: Callable[[dict], None], definition: Definition | None = None
-                     ) -> Instance:
+                     ) -> Instance | NativeInstance:
         """``definition``: exact code to run instead of the catalog's current one (an alert's pin)."""
+        if is_native_builtin(ref):
+            if not await feed.wait_ready():
+                problem = (feed.status or {}).get("problem") or {}
+                raise ContractError(problem.get("code", "unavailable"),
+                                    problem.get("message") or t("That didn't go through"), execution="failed")
+            return await self.native.attach(feed, ref, params, listener)
         definition = definition or self.catalog.definition(ref)
         link = self.links.get(feed.key)
         if link is None:
@@ -358,7 +423,17 @@ class Indicators:
                 link.close()
             raise
 
-    def detach(self, feed: Feed | ProjectedFeed, instance: Instance, listener: Callable[[dict], None]) -> None:
+    async def retry(self, feed: Feed | ProjectedFeed, instance: Instance | NativeInstance) -> None:
+        """Restart one indicator instance on ``feed`` (clears stuck/error state and recomputes)."""
+        if isinstance(instance, NativeInstance):
+            instance.restart()
+            return
+        await self.engine.retry_instance(instance)
+
+    def detach(self, feed: Feed | ProjectedFeed, instance: Instance | NativeInstance, listener: Callable[[dict], None]) -> None:
+        if isinstance(instance, NativeInstance):
+            self.native.detach(instance, listener)
+            return
         self.engine.detach(instance, listener)
         link = self.links[feed.key]
         link.users -= 1

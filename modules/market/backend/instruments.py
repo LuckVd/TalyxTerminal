@@ -12,9 +12,10 @@ from talyx_sdk.i18n import t
 
 from vocabulary.instruments import MarketInstrument
 
-from .codes import MARKET_CALENDARS, fx_canonical, parse_typed
+from .codes import MARKET_CALENDARS, fx_canonical, market_codes, parse_typed
 from .common import MarketError, now_ns
 from .display import place_name, presented
+from .network import localize_problem
 from .routing import in_worker
 
 DISCOVERY_MEMORY = 600.0
@@ -53,12 +54,12 @@ class Instruments:
         for source_id, entry in self.market.registry.entries.items():
             if "catalog" not in entry.descriptor["supports"] or not self.market.registry.usable(entry):
                 continue
-            for item in entry.coverage["rows"]:
-                scope = item["scope"]
-                for venue in scope.get("venues", []):
+            for item in ((entry.coverage or {}).get("rows") or ()):
+                scope = item.get("scope") or {}
+                for venue in (scope.get("venues") or ()):
                     found.append((source_id, venue, "contracts"))
                 if item["kind"] == "listings":
-                    for market in scope.get("markets", []):
+                    for market in (scope.get("markets") or ()):
                         family = entry.source.catalog_family
                         found.append((source_id, market, family))
         return sorted(set(found))
@@ -137,14 +138,28 @@ class Instruments:
         query = value["query"].strip()
         limit = value.get("limit", 50)
         offset = _uncursor(value.get("cursor")).get("offset", 0)
-        environment = value.get("environment", "production")
+        environment = value.get("environment") or "production"
         constraint = value.get("constraint")
         if constraint:
             environment = constraint["environment"]
         if environment != "production" or constraint:
             return await self._environment_search(value, query, limit, offset, environment, constraint)
-        venue, _, rest = query.partition(":")
-        if rest and venue.lower() in self._venues():
+        venue, sep, rest = query.partition(":")
+        mt5_query = False
+        if sep and venue.lower() == "mt5":
+            mt5_query = True
+            rest_clean = rest.strip()
+            if ":" in rest_clean:
+                server, _, sym = rest_clean.partition(":")
+                market_key = f"mt5:{server.strip()}"
+                if value.get("markets") and market_key.lower() not in {m.lower() for m in value["markets"]}:
+                    return {"results": [], "venues": self.venue_states(value), "nextCursor": None}
+                sym_clean = sym.strip()
+                value = {**value, "markets": [market_key]}
+                query = sym_clean if sym_clean else f"{market_key}:"
+            # Otherwise keep `mt5:` or `mt5:<symbol>` intact for IdentityStore.search() so it never
+            # falls through to `_venues()` (which filters identityVersion==1 crypto venues).
+        elif rest and venue.lower() in self._venues():
             # EXCHANGE:SYMBOL, as TradingView's search box takes it (OKX:BTCUSDT.P): only that exchange.
             if value.get("venues") and venue.lower() not in value["venues"]:
                 return {"results": [], "venues": self.venue_states(value), "nextCursor": None}
@@ -168,19 +183,27 @@ class Instruments:
         kwargs.update(limit=limit + 1, offset=offset)
         results = await in_worker(self.identity.search, query, discovered=hits if cached else (), **kwargs)
         # A local code prefix is enough while typing, EXCEPT crypto-only prefix matches (identityVersion 1)
-        # must not suppress remote listing discovery (Yahoo) when searching equities/FX without a venue filter.
+        # and broker MT5 CFDs must not suppress remote primary-listing discovery (Yahoo) when searching equities/FX.
         asset_classes = value.get("assetClasses")
         crypto_only = bool(asset_classes) and set(asset_classes).issubset({"crypto", "tokenized_equity"})
+        mt5_only = mt5_query or (bool(value.get("markets")) and all(m.lower().startswith("mt5:") for m in value["markets"]))
         want_listing = not value.get("venues") and not crypto_only and "/" not in query
-        pool = [r for r in results if r["instrument"]["identityVersion"] == 2] if want_listing else results
-        exact_any = bool(results and results[0]["rank"] == 0) and not value.get("markets")
+        pool = [
+            r for r in results
+            if r["instrument"]["identityVersion"] == 2
+            and (mt5_only or not str(r["instrument"].get("venueId") or "").lower().startswith("mt5:"))
+        ] if want_listing else results
+        non_mt5 = results if mt5_only else [
+            r for r in results if not str(r["instrument"].get("venueId") or "").lower().startswith("mt5:")
+        ]
+        exact_any = bool(non_mt5 and non_mt5[0]["rank"] == 0) and not value.get("markets")
         if exact_code or query.startswith("^"):
             local_match = bool(pool and pool[0]["rank"] == 0) or exact_any
         else:
             local_match = bool(pool and (pool[0]["rank"] <= 1.5 or len(query) < 3)) or exact_any or (
                 not want_listing and bool(results and (results[0]["rank"] <= 1.5 or len(query) < 3))
             )
-        if sources and query and not cached and not offset and not value.get("venues") and not local_match:
+        if sources and query and not cached and not offset and not value.get("venues") and not local_match and not mt5_only:
             lock = self._discovery_locks.setdefault(key, asyncio.Lock())
             try:
                 async with lock:
@@ -245,8 +268,11 @@ class Instruments:
                 continue
             if value.get("venues") and catalog["venue"] not in value["venues"] and family != "listings":
                 continue
+            problem = catalog["problem"]
+            if isinstance(problem, dict):
+                problem = {**problem, "message": localize_problem(problem)}
             states.append({"venue": catalog["venue"], "venueName": place_name(catalog["venue"]), "family": family,
-                           "state": catalog["state"], "problem": catalog["problem"]})
+                           "state": catalog["state"], "problem": problem})
         return states
 
     async def discover(self, query: str, markets: list[str] | None, sources: tuple[str, ...]) -> list[str]:
@@ -271,29 +297,56 @@ class Instruments:
                 hits.extend(await in_worker(self.ingest, listings, source_id, names="fill"))
         return hits
 
+    async def _ensure_catalog(self, market: str) -> None:
+        """Load a listing market's directory (including cold-start ``mt5:*``) if not yet ready."""
+        low = market.lower()
+        is_mt5 = low.startswith("mt5:")
+        states = {(c["venue"].lower(), c["family"]): c for c in self.identity.catalogs()}
+        for source_id, venue, family in self.directories():
+            if family != "listings":
+                continue
+            v_low = venue.lower()
+            if v_low == low or (is_mt5 and v_low == "mt5:*"):
+                state = states.get((v_low, family))
+                if state is None or state["state"] == "loading":
+                    await self.load(source_id, venue, family)
+
     async def resolve(self, value: dict) -> dict:
         text = value["text"].strip()
         at = int(value["at"]) if value.get("at") else None
-        environment = value.get("environment", "production")
-        if ":" in text and text.split(":", 1)[0].lower() not in {m.lower() for m in MARKET_CALENDARS}:
+        environment = value.get("environment") or "production"
+        if ":" in text and not text.lower().startswith("mt5:") and text.split(":", 1)[0].lower() not in {m.lower() for m in MARKET_CALENDARS}:
             venue, symbol = text.split(":", 1)
             return await self._resolve_contract(venue.lower(), symbol.upper(), environment)
         if value.get("venueId"):
             return await self._resolve_base(text.upper(), value)
-        market, code = parse_typed(text)
-        if value.get("market"):
-            market = value["market"]
+        explicit_market = value.get("market")
+        if explicit_market and ":" not in text and explicit_market.upper() in MARKET_CALENDARS:
+            market, code = parse_typed(f"{explicit_market}:{text}")
+        else:
+            market, code = parse_typed(text)
+            if explicit_market:
+                market = explicit_market
         candidates = []
         markets = [market] if market else list(MARKET_CALENDARS)
         for name in markets:
-            found = self.identity.find_code(name, code, at)
-            if found:
-                candidates.append(found)
+            for variant in market_codes(name, code):
+                found = self.identity.find_code(name, variant, at)
+                if found:
+                    candidates.append(found)
+        if not candidates and market:
+            await self._ensure_catalog(market)
+            for variant in market_codes(market, code):
+                found = self.identity.find_code(market, variant, at)
+                if found:
+                    candidates.append(found)
+        wanted = {variant.upper() for name in markets for variant in market_codes(name, code)}
         if not candidates and at is None:
             result = await self.search({"query": code, "markets": [market] if market else None, "limit": 10},
                                        exact_code=True)
-            exact = [r for r in result["results"] if r["instrument"]["symbol"].upper() == code.upper()
-                     or (r["formerCode"] or {}).get("code", "").upper() == code.upper()]
+            exact = [r for r in result["results"] if r["instrument"]["symbol"].upper() in wanted
+                     or (r["instrument"].get("displaySymbol") or "").upper() in wanted
+                     or (r["formerCode"] or {}).get("code", "").upper() in wanted]
             candidates = [r["instrument"]["instrumentId"] for r in exact]
         candidates = list(dict.fromkeys(candidates))
         if not candidates:
@@ -302,7 +355,8 @@ class Instruments:
             raise MarketError("ambiguous", t("{text} matches several instruments", text=text),
                               details={"candidates": [self.identity.record(c) for c in candidates[:10]]})
         record = self.identity.record(candidates[0])
-        matched = "code" if record["symbol"].upper() == code.upper() else "former_code"
+        matched = "code" if (record["symbol"].upper() in wanted
+                             or (record.get("displaySymbol") or "").upper() in wanted) else "former_code"
         return {"instrument": record, "matched": matched}
 
     async def _resolve_contract(self, venue: str, symbol: str, environment: str) -> dict:
@@ -358,7 +412,7 @@ class Instruments:
         state = next((c for c in self.identity.catalogs() if (c["venue"], c["family"]) == (venue, "contracts")), None)
         if state is not None and state["state"] == "failed" and state["problem"]:
             problem = state["problem"]
-            raise MarketError(problem["code"], problem["message"], source_id=problem.get("sourceId"),
+            raise MarketError(problem["code"], localize_problem(problem), source_id=problem.get("sourceId"),
                               status=problem.get("status"))
 
     # ── get ─────────────────────────────────────────────────────────────────
@@ -404,7 +458,7 @@ class Instruments:
     # ── catalog ─────────────────────────────────────────────────────────────
 
     async def catalog(self, value: dict) -> dict:
-        venue, environment = value["venueId"], value.get("environment", "production")
+        venue, environment = value["venueId"], value.get("environment") or "production"
         cursor, limit = _uncursor(value.get("cursor")), value["limit"]
         products = value.get("products")
         if environment != "production":
@@ -417,14 +471,19 @@ class Instruments:
                     "revision": f"{environment}:{len(records)}", "complete": True, "loadedAt": str(now_ns()),
                     "environment": environment}
         states = {(c["venue"], c["family"]): c for c in self.identity.catalogs()}
-        family = "listings" if venue in MARKET_CALENDARS else "contracts"
+        is_mt5 = venue.lower().startswith("mt5:")
+        family = "listings" if (venue in MARKET_CALENDARS or is_mt5) else "contracts"
         state = states.get((venue, family))
         if state is None or state["state"] == "loading":
-            sources = [s for s, v, f in self.directories() if v == venue and f == family]
-            if not sources:
+            matches = [
+                (s, v) for s, v, f in self.directories()
+                if f == family and (v == venue or (is_mt5 and (v.lower() == venue.lower() or v == "mt5:*")))
+            ]
+            if not matches:
                 raise MarketError("not_found", t("No directory for {venue}", venue=venue))
-            await self.load(sources[0], venue, family)
-            state = {(c["venue"], c["family"]): c for c in self.identity.catalogs()}[(venue, family)]
+            await self.load(matches[0][0], matches[0][1], family)
+            states = {(c["venue"], c["family"]): c for c in self.identity.catalogs()}
+            state = states.get((venue, family)) or states.get((matches[0][1], family))
         if cursor and cursor.get("revision") != state["revision"]:
             raise MarketError("invalid_input", t("The directory changed; start again without a cursor"))
         kinds = ("listing",) if family == "listings" else ("contract",)

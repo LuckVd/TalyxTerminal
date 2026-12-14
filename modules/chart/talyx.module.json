@@ -1,48 +1,30 @@
 {
   "manifestVersion": 5,
   "id": "chart",
-  "locales": {
-    "zh-CN": "locales/zh-CN.json"
-  },
+  "locales": {"zh-CN": "locales/zh-CN.json"},
   "name": "Chart",
   "version": "0.3.0",
-  "ai": {
-    "guide": "GUIDE.md",
-    "docs": [
-      {
-        "topic": "indicators",
-        "title": "Write a chart indicator: the Pine-style API, where it goes, saving and checking",
-        "file": "backend/authoring.md"
-      },
-      {
-        "topic": "editing",
-        "title": "Chart editing commands, templates, history, replay and file export",
-        "file": "backend/editing.md"
-      },
-      {
-        "topic": "pine",
-        "title": "Bring over a TradingView Pine script: how to turn it into a Chart indicator",
-        "file": "backend/pine.md"
-      }
-    ]
-  },
-  "description": "Charts, indicators, drawings, alerts, watchlists and screens. Charts by TradingView Lightweight Charts™ (Apache-2.0), https://www.tradingview.com/",
+  "ai": {"guide": "GUIDE.md", "docs": [
+    {"topic": "indicators", "title": "Write a chart indicator: the Pine-style API, where it goes, saving and checking", "file": "backend/authoring.md"},
+    {"topic": "editing", "title": "Chart editing commands, templates, history, replay and file export", "file": "backend/editing.md"},
+    {"topic": "pine", "title": "Bring over a TradingView Pine script: how to turn it into a Chart indicator", "file": "backend/pine.md"},
+    {"topic": "mql5", "title": "Bring over an MQL5 indicator (.mq5): how to rewrite it as a Chart indicator", "file": "backend/mql5.md"}
+  ]},
+  "description": "Charts, indicators, drawings and alerts. Charts by TradingView Lightweight Charts™ (Apache-2.0), https://www.tradingview.com/",
   "entries": {
     "backend": "backend.entry",
     "frontend": "frontend/installed.js"
   },
   "requires": {
     "market": {},
-    "developer": {
-      "optional": true
-    }
+    "developer": {"optional": true}
   },
   "panels": {
     "main": {
       "title": "Chart",
       "icon": "chart",
       "launcher": true,
-      "description": "Charts. Open targets: objectId \"instrument:<instrumentId>/<timeframe>@<YYYY-MM-DD>\" opens a new chart of that instrument on that timeframe with that day in view; \";import=<importId>\" may follow for an imported dataset."
+      "description": "Charts. Open targets: objectId \"instrument:<instrumentId>/<timeframe>@<YYYY-MM-DD>\" opens a new chart of that instrument on that timeframe with that day in view; \";basis=last|mark|index\" or \";import=<importId>\" may follow."
     }
   },
   "views": {
@@ -50,24 +32,11 @@
       "props": {
         "type": "object",
         "properties": {
-          "layer": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/ResearchLayer"
-              },
-              {
-                "$ref": "#/$defs/FileRef"
-              }
-            ]
-          },
-          "focusTime": {
-            "type": "string",
-            "description": "ISO-8601 time of the bar to center and highlight."
-          }
+          "layer": {"anyOf": [{"$ref": "#/$defs/ResearchLayer"}, {"$ref": "#/$defs/FileRef"}]},
+          "focusTime": {"type": "string", "description": "ISO-8601 time of the bar to center and highlight."},
+          "showOpen": {"type": "boolean", "description": "Whether to render the built-in Open in Chart action (defaults to true)."}
         },
-        "required": [
-          "layer"
-        ],
+        "required": ["layer"],
         "additionalProperties": false
       },
       "emits": {}

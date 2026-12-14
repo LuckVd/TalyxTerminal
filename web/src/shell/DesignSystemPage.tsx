@@ -4,11 +4,11 @@
     for anchors and section screenshots. The assembled screens are specimens only; they are not in the SDK. */
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  TxAlert, TxButton, TxCheckbox, TxColorInput, TxCompare, TxDetails, TxDialog, TxDisclosure, TxEmpty, TxField,
-  TxFieldLayout, TxIcon, TxIconButton, TxInput, TxKeyNumbers, TxMenu, TxObjectTitle, TxPanel,
-  TxPopover, TxProgress, TxRoot, TxRow, TxRunButton, TxRunPicker, TxRunStrip, TxSearch, TxSegmented, TxSelect, TxSheet,
-  TxSkeleton, TxSpacer, TxStateWord, TxStatus, TxSwitch, TxTable, TxTabs, TxTag, TxTd, TxTextarea, TxTh, TxToastProvider,
-  TxToolbar, TxToolbarDivider, TxTooltip, TxTooltipProvider, TxChecks, TxSettingsGroup, txDelta, txIconNames, tokenValue, useTxToast,
+  TxAlert, TxButton, TxCheckbox, TxColorInput, TxDetails, TxDialog, TxDisclosure, TxEmpty, TxField,
+  TxFieldLayout, TxIcon, TxIconButton, TxInput, TxKeyNumbers, TxMenu, TxPanel,
+  TxPopover, TxProgress, TxRoot, TxRow, TxSearch, TxSegmented, TxSelect, TxSheet,
+  TxSkeleton, TxSlider, TxStateWord, TxStatus, TxSwitch, TxTable, TxTabs, TxTag, TxTd, TxTextarea, TxTh, TxToastProvider,
+  TxToolbar, TxToolbarDivider, TxTooltip, TxTooltipProvider, TxSettingsGroup, txDelta, txIconNames, tokenValue, useTxToast,
   type IconName, type TxDensity, type TxMenuItem, type TxOverlaySize,
 } from "@talyx/sdk";
 import { setUpColor, useUpColor } from "../design/upColor";
@@ -166,6 +166,8 @@ function Buttons() {
 function Inputs() {
   const [colour, setColour] = useState("#4F98EF");
   const [search, setSearch] = useState("BTC");
+  const [opacity, setOpacity] = useState(65);
+  const [sensitivity, setSensitivity] = useState(1.0);
   const columns = ["Normal", "Hover", "Focus", "Error", "Disabled", "Read-only"];
   const row = (make: (extra: Record<string, unknown>) => ReactNode) => [
     make({}), make({ "data-force": "hover" }), make({ "data-force": "focus" }), make({ "aria-invalid": true }), make({ disabled: true }), make({ readOnly: true }),
@@ -177,6 +179,15 @@ function Inputs() {
       ["Number, unit", row(extra => <TxInput aria-label="Holding" numeric suffix="days" defaultValue="5" {...extra} />)],
       ["Large number", row(extra => <TxInput aria-label="Capital" numeric suffix="USDT" defaultValue="12,480,000.00" {...extra} />)],
       ["Select", row(extra => <TxSelect aria-label="Source" defaultValue="backup" {...extra}><option value="primary">Primary feed</option><option value="backup">Backup feed, fifteen minutes late</option></TxSelect>)],
+    ]} />
+    <Matrix columns={["Normal", "Hover", "Pressed", "Focus", "Disabled"]} rows={[
+      ["Slider", [
+        <TxSlider key="a" aria-label="Scale normal" min={80} max={150} value={115} suffix="%" onValueChange={none} />,
+        <TxSlider key="b" aria-label="Scale hover" min={80} max={150} value={115} suffix="%" data-force="hover" onValueChange={none} />,
+        <TxSlider key="c" aria-label="Scale active" min={80} max={150} value={115} suffix="%" data-force="active" onValueChange={none} />,
+        <TxSlider key="d" aria-label="Scale focus" min={80} max={150} value={115} suffix="%" data-force="focus" onValueChange={none} />,
+        <TxSlider key="e" aria-label="Scale disabled" min={80} max={150} value={115} suffix="%" disabled onValueChange={none} />,
+      ]],
     ]} />
     <div className="ds-fieldgrid">
       <Block title="Stacked fields">
@@ -196,6 +207,8 @@ function Inputs() {
           <TxField label="Borrow"><TxInput numeric suffix="% a year" defaultValue="0.3" /></TxField>
           <TxField label="Leave out names listed under 60 days, and those halted"><TxSwitch hideLabel label="Leave out" checked onCheckedChange={none} /></TxField>
           <TxField label="Line colour"><TxColorInput aria-label="Line colour" value={colour} onValueChange={setColour} /></TxField>
+          <TxField label="Fill opacity"><TxSlider min={0} max={100} step={1} suffix="%" value={opacity} onValueChange={setOpacity} /></TxField>
+          <TxField label="Wheel sensitivity"><TxSlider min={0.1} max={3.0} step={0.1} suffix="×" value={sensitivity} onValueChange={setSensitivity} /></TxField>
         </TxFieldLayout></div>
         <div className="ds-search-row"><TxSearch value={search} onValueChange={setSearch} placeholder="Code or name" aria-label="Search series" /></div>
       </Block>
@@ -423,14 +436,13 @@ function Tables() {
 function Feedback() {
   const toast = useTxToast();
   return <div className="ds-feedback">
-    <Block title="Status words">
-      <div className="tx-col"><TxStatus tone="off" label="Not producing" /><TxStatus tone="busy" /><TxStatus tone="done" /><TxStatus tone="review" /><TxStatus tone="failed" /></div>
+    <Block title="Status">
+      <div className="tx-col"><TxStatus tone="off" label="Paused" /><TxStatus tone="busy" /><TxStatus tone="done" /><TxStatus tone="review" /><TxStatus tone="failed" /></div>
     </Block>
-    <Block title="Tags and states">
+    <Block title="Metadata and shortcuts">
       <div className="tx-col">
-        <div className="tx-row"><TxTag tone="version">v2</TxTag><TxTag icon="lock">Held-out</TxTag><TxTag>Walk-forward</TxTag><TxTag>Sweep</TxTag></div>
-        <div className="tx-row"><TxTag tone="fix">Failed</TxTag><TxTag tone="fix">Future data</TxTag><TxTag tone="watch">Late</TxTag><TxTag tone="muted">Queued</TxTag><TxTag tone="muted">Stopped</TxTag></div>
-        <div className="tx-row ds-states"><TxStateWord tone="fix">Missing</TxStateWord><TxStateWord tone="watch">Weakening</TxStateWord><TxStateWord tone="ok">On time</TxStateWord><TxStateWord tone="muted">Paused</TxStateWord></div>
+        <div className="tx-row"><TxTag tone="version">v2</TxTag><TxTag>Walk-forward</TxTag><TxTag>Sweep</TxTag><TxTag tone="muted">Delayed</TxTag><TxTag tone="muted">Queued</TxTag></div>
+        <div className="tx-row"><TxTag tone="fix">Needs approval</TxTag><TxTag tone="watch">Missing data</TxTag><TxTag onClick={none}>BTCUSDT 1h</TxTag></div>
         <div className="tx-row"><span className="tx-kbd">Ctrl</span><span className="tx-kbd">↵</span><span className="tx-muted">runs</span></div>
       </div>
     </Block>
@@ -524,7 +536,7 @@ function Variants() {
           <TxButton variant="tool"><TxIcon name="search" />ETHUSDT</TxButton><TxToolbarDivider />
           <TxSegmented variant="tool" label="Timeframe" value={tf} onChange={setTf} options={["1m", "5m", "15m", "1h", "4h", "1D"].map(value => ({ value, label: value }))} /><TxToolbarDivider />
           <TxIconButton variant="tool" label="Bars" icon="chart" /><TxButton variant="tool"><TxIcon name="function" />Overlays</TxButton>
-          <TxIconButton variant="tool" label="Notify me" icon="bell" /><TxSpacer />
+          <TxIconButton variant="tool" label="Notify me" icon="bell" /><span className="tx-spacer" />
           <TxIconButton variant="tool" label="Undo" icon="undo" /><TxIconButton variant="tool" label="Redo" icon="redo" disabled /><TxIconButton variant="tool" label="Snapshot" icon="camera" />
         </TxToolbar>
       </div>
@@ -551,7 +563,7 @@ function Variants() {
       <div className="ds-frame">
         <TxToolbar label="Workbench toolbar">
           <TxButton variant="primary" size="sm"><TxIcon name="play" />Run</TxButton><TxButton size="sm">Duplicate</TxButton><TxToolbarDivider />
-          <TxIconButton variant="outline" size="sm" label="Refresh" icon="refresh" /><TxIconButton size="sm" label="Filter" icon="filter" /><TxSpacer />
+          <TxIconButton variant="outline" size="sm" label="Refresh" icon="refresh" /><TxIconButton size="sm" label="Filter" icon="filter" /><span className="tx-spacer" />
           <span className="tx-toolbar-text">Saved 14:02</span><TxIconButton size="sm" label="More" icon="more" />
         </TxToolbar>
       </div>
@@ -586,7 +598,7 @@ function PlotDemo() {
       <TxIconButton variant="tool" label="Compare" icon="plus" />
       <TxIconButton variant="tool" label="Notify me" icon="bell" />
       <TxIconButton variant="tool" label="Replay" icon="history" />
-      <TxSpacer />
+      <span className="tx-spacer" />
       <TxIconButton variant="tool" label="Undo" icon="undo" /><TxIconButton variant="tool" label="Redo" icon="redo" disabled />
       <TxToolbarDivider />
       <TxIconButton variant="tool" label="Snapshot" icon="camera" /><TxIconButton variant="tool" label="Chart settings" icon="settings" /><TxIconButton variant="tool" label="Full screen" icon="maximize" />
@@ -719,15 +731,26 @@ function ResultDemo() {
   const [view, setView] = useState("work");
   const runs: TxMenuItem[] = [{ id: "22", label: "#22", hint: "Oct 30", checked: true, onSelect: none }, { id: "21", label: "#21", hint: "Oct 30", onSelect: none }];
   return <div className="ds-demo ds-result" id="in-result">
-    <div className="tx-panelhead">
-      <TxObjectTitle name="Short-term reversal" kind="Factor" tags={<TxTag tone="version">v3</TxTag>} />
-      <TxSpacer />
-      <TxRunButton label="Sweep 12" kinds={[{ id: "bt", label: "Run once", icon: "play" }, { id: "sw", label: "Sweep 12", icon: "grid", current: true }]} onRun={none} onKind={none} />
-      <TxSegmented label="Work or Results" value={view} onChange={setView} options={[{ value: "work", label: "Work" }, { value: "results", label: "Results" }]} />
-      <TxIconButton label="Actions" icon="more" />
+    <TxToolbar label="Result">
+      <b className="ds-result-title">Short-term reversal</b>
+      <span className="tx-muted">Signal</span>
+      <TxTag tone="version">v3</TxTag>
+      <span className="tx-spacer" />
+      <TxButton variant="primary" size="sm"><TxIcon name="play" />Sweep 12</TxButton>
+      <TxSegmented size="sm" label="Work or Results" value={view} onChange={setView} options={[{ value: "work", label: "Work" }, { value: "results", label: "Results" }]} />
+      <TxIconButton size="sm" label="Actions" icon="more" />
+    </TxToolbar>
+    <div className="ds-result-strip">
+      <TxMenu label="Show another run" items={runs} trigger={<TxButton size="sm">#22<TxIcon name="chevron-down" /></TxButton>} />
+      <span className="tx-secondary">Oct 30, 22:06</span>
+      <span className="tx-muted">Jan 2016 – Dec 2024</span>
+      <span className="tx-muted">data to Oct 30</span>
+      <span className="tx-spacer" />
+      <TxMenu label="Compare with another run" items={runs} trigger={<TxButton size="sm" variant="quiet">vs #21<TxIcon name="chevron-down" /></TxButton>} />
+      <TxIconButton size="sm" label="Star" icon="star" />
+      <TxButton size="sm" variant="quiet"><TxIcon name="book" />Notebook</TxButton>
+      <TxButton size="sm"><TxIcon name="bookmark" />Publish</TxButton>
     </div>
-    <TxRunStrip picker={<TxRunPicker run="#22" items={runs} />} when="Oct 30, 22:06" meta={["Jan 2016 – Dec 2024", "data to Oct 30"]} notes={4}
-      compare={<TxCompare run="#21" items={runs} />} actions={<><TxIconButton size="sm" label="Star" icon="star" /><TxButton size="sm" variant="quiet"><TxIcon name="book" />Notebook</TxButton><TxButton size="sm"><TxIcon name="bookmark" />Publish</TxButton></>} />
     <TxKeyNumbers items={[
       { label: "Rank IC, 5D", value: "+0.0159", tone: "up", delta: txDelta("+0.0006", "#21") },
       { label: "t, overlap-corrected", value: "3.73", delta: txDelta("+0.30", "#21") },
@@ -738,12 +761,17 @@ function ResultDemo() {
     ]} />
     <div className="ds-result-split">
       <div className="ds-result-plot"><RangeBars width={700} height={200} count={70} seed={8} /></div>
-      <TxChecks scope="in-sample" groups={[{ items: [
-        { name: "Significance", value: "3.73", need: "≥ 3.00", state: "ok" },
-        { name: "Groups in order", value: "Q2 > Q3", need: "in order", state: "watch" },
-        { name: "Future data", value: "yes", need: "no", state: "fix" },
-        { name: "Held-out", need: "≥ 0.96", state: "notrun" },
-      ] }]} />
+      <div className="ds-result-side">
+        <TxTable density="compact">
+          <thead><tr><TxTh>Measure</TxTh><TxTh numeric>Value</TxTh><TxTh>Status</TxTh></tr></thead>
+          <tbody>
+            <tr><TxTd>Significance</TxTd><TxTd numeric>3.73</TxTd><TxTd><TxStateWord tone="ok">Observed</TxStateWord></TxTd></tr>
+            <tr><TxTd>Group order</TxTd><TxTd numeric>Q2 &gt; Q3</TxTd><TxTd><TxStateWord tone="watch">Review</TxStateWord></TxTd></tr>
+            <tr><TxTd>Code look-ahead</TxTd><TxTd numeric>yes</TxTd><TxTd><TxStateWord tone="fix">Detected</TxStateWord></TxTd></tr>
+            <tr><TxTd>Walk-forward</TxTd><TxTd numeric>—</TxTd><TxTd><TxStateWord tone="muted">Not run</TxStateWord></TxTd></tr>
+          </tbody>
+        </TxTable>
+      </div>
     </div>
   </div>;
 }

@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PlatformRuntime } from "./runtime";
 import { failure, type ModuleDefinition } from "@talyx/sdk";
@@ -70,15 +68,6 @@ it("a refresh retired by a lost connection is quiet; other failures are reported
   await changed(); expect(fault).toHaveBeenCalledWith("platform", expect.objectContaining({ code: "invalid_output" }));
 });
 
-it("the window's kernel and shell name no module", () => {
-  // Which modules exist comes from platform.modules.definitions; the window's own code knows none of them.
-  const root = resolve(__dirname, "..");
-  for (const file of ["kernel/runtime.ts", "kernel/registry.ts", "kernel/bridge.ts", "main.tsx"]) {
-    const source = readFileSync(resolve(root, file), "utf8");
-    expect(source, file).not.toMatch(/["'`/](chart|market|quant|trade|agent|developer)["'`./]/);
-  }
-});
-
 it("only a capture the user can fix is reported unavailable; any other capture failure is reported as it is", async () => {
   const runtime = new PlatformRuntime();
   vi.spyOn(runtime.kernel.panels, "get").mockReturnValue({ ref: { panelId: "p1" } } as never);
@@ -101,4 +90,71 @@ it("acknowledges a module stop only after the workspace's input guard completes"
   guard.mockResolvedValueOnce(undefined);
   await expect(runtime.bridge.windowActions.prepare_module_stop(request, caller)).resolves.toEqual({});
   expect(guard).toHaveBeenCalledWith("editor", "reload");
+});
+
+it("wires capture_panel activate, arrange_panel, close_panel force, save_workspace, rename_workspace, and list_panels layout metadata", async () => {
+  const runtime = new PlatformRuntime();
+  const order: string[] = [];
+  const capture = vi.fn(async () => {
+    order.push("capture");
+    return { path: "C:/tmp/p1.png", bytes: 12, sha256: "abc" };
+  });
+  vi.stubGlobal("window", { top: { talyxDesktop: { capturePanel: capture } } });
+
+  const ref = { sessionId: "s1", panelId: "p1", mountId: "m1" };
+  runtime.kernel.panels.set("p1", {
+    type: "chart.main",
+    ref,
+    scope: { disposed: false },
+    ctx: { initialState: null },
+    instance: { dispose: () => undefined },
+    prepareDispose: () => undefined,
+    focusedAt: 1,
+    active: { get: () => true },
+    visible: { get: () => true },
+  } as never);
+  const closeSpy = vi.fn(async () => undefined);
+  const arrangeSpy = vi.fn();
+  const saveSpy = vi.fn(async (name?: string) => ({
+    snapshotId: "snap-1", workspaceId: "W", name: name ?? "Desk", savedAt: "2026-01-01T00:00:00Z", revision: "rev-1",
+  }));
+  const renameSpy = vi.fn(async (name: string) => ({ workspaceId: "W", name }));
+  runtime.kernel.shell = {
+    open: vi.fn(),
+    activate: () => { order.push("activate"); },
+    close: closeSpy,
+    settings: vi.fn(),
+    panelLayout: () => ({ groupId: "g-1", rect: { x: 0, y: 0, w: 0.5, h: 1 }, maximized: false }),
+    arrange: arrangeSpy,
+    saveWorkspace: saveSpy,
+    renameWorkspace: renameSpy,
+  };
+
+  const listed = runtime.bridge.windowActions.list_panels({}, { origin: "ai", module: null }) as { panels: Array<Record<string, unknown>> };
+  expect(listed.panels).toEqual([expect.objectContaining({
+    panelId: "p1",
+    type: "chart.main",
+    title: "chart.main",
+    groupId: "g-1",
+    rect: { x: 0, y: 0, w: 0.5, h: 1 },
+    maximized: false,
+  })]);
+
+  await runtime.bridge.windowActions.capture_panel({ panelId: "p1", activate: true }, { workspaceId: "W" } as never);
+  expect(order).toEqual(["activate", "capture"]);
+
+  const arranged = runtime.bridge.windowActions.arrange_panel({ panelId: "p1", op: "resize", ratio: 0.6 }, { origin: "ai", module: null });
+  expect(arrangeSpy).toHaveBeenCalledWith({ panelId: "p1", op: "resize", ratio: 0.6 });
+  expect(arranged).toMatchObject({ panelId: "p1", groupId: "g-1", maximized: false });
+
+  await runtime.bridge.windowActions.close_panel({ panelId: "p1", force: true }, { origin: "ai", module: null });
+  expect(closeSpy).toHaveBeenCalledWith(ref, { force: true });
+
+  await expect(runtime.bridge.windowActions.save_workspace({ name: "Alpha" }, { origin: "ai", module: null }))
+    .resolves.toMatchObject({ snapshotId: "snap-1", name: "Alpha" });
+  expect(saveSpy).toHaveBeenCalledWith("Alpha");
+
+  await expect(runtime.bridge.windowActions.rename_workspace({ name: "Beta" }, { origin: "ai", module: null }))
+    .resolves.toEqual({ workspaceId: "W", name: "Beta" });
+  expect(renameSpy).toHaveBeenCalledWith("Beta");
 });

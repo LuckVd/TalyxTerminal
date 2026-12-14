@@ -127,24 +127,31 @@ describe("panels", () => {
 
   it("open through the window's layout; another module's private panel can't be opened; a target opens once", async () => {
     const { kernel } = await running(definition("table", { panels }), definition("agent"));
-    const opened: [string, Json][] = [];
+    const opened: [string, Json, unknown][] = [];
     const shell: PanelShell = {
-      open: async (type, state) => { opened.push([type, state]); return mount(kernel, type, `p${opened.length}`, state).ref; },
+      open: async (type, state, position) => { opened.push([type, state, position]); return mount(kernel, type, `p${opened.length}`, state).ref; },
       activate: vi.fn(), close: vi.fn(async () => undefined), settings: vi.fn(),
     };
     kernel.shell = shell;
-    await kernel.openPanel("agent", { type: "table.main", state: { row: 1 } });
+    await kernel.openPanel("agent", { type: "table.main", state: { row: 1 }, position: { direction: "right" } });
     await expect(kernel.openPanel("agent", { type: "table.secret" })).rejects.toMatchObject({ code: "permission_denied" });
     await kernel.openPanel("table", { type: "table.secret" });
     const first: PanelRef = await kernel.openTarget({ module: "table", panelType: "main", objectId: "row:7" });
     const again = await kernel.openTarget({ module: "table", panelType: "main", objectId: "row:7" });
     expect(again).toEqual(first);
     expect(shell.activate).toHaveBeenCalledWith(first);
-    expect(opened.map(([type]) => type)).toEqual(["table.main", "table.secret", "table.main"]);
+    const fresh = await kernel.openTarget({
+      module: "table", panelType: "main", objectId: "row:7", reuse: false, position: { referencePanelId: first.panelId, direction: "bottom" },
+    });
+    expect(fresh.panelId).not.toBe(first.panelId);
+    expect(opened.map(([type]) => type)).toEqual(["table.main", "table.secret", "table.main", "table.main"]);
+    expect(opened[0][2]).toEqual({ direction: "right" });
+    expect(opened[3][2]).toEqual({ referencePanelId: first.panelId, direction: "bottom" });
     expect(kernel.listPanels().map(panel => ({ ...panel, panelId: undefined }))).toEqual([
-      { type: "table.main", active: false, visible: true, view: null },
-      { type: "table.secret", active: false, visible: true, view: null },
-      { type: "table.main", active: false, visible: true, view: null },
+      { type: "table.main", title: "Main", active: false, visible: true, groupId: "", rect: null, maximized: false, view: null },
+      { type: "table.secret", title: "Secret", active: false, visible: true, groupId: "", rect: null, maximized: false, view: null },
+      { type: "table.main", title: "Main", active: false, visible: true, groupId: "", rect: null, maximized: false, view: null },
+      { type: "table.main", title: "Main", active: false, visible: true, groupId: "", rect: null, maximized: false, view: null },
     ].map(panel => ({ ...panel, panelId: undefined })));
   });
 
@@ -170,6 +177,76 @@ describe("panels", () => {
   it("without a workspace shown in the window there is nowhere to open one", async () => {
     const { kernel } = await running(definition("table", { panels }));
     await expect(kernel.openPanel("table", { type: "table.main" })).rejects.toMatchObject({ code: "ui_required" });
+  });
+
+  it("queries open panels via acceptTarget in focusedAt descending order, falls back to opening new panel, and supports forwarding PanelRef", async () => {
+    const kernel = new FrontendKernel();
+    const item = definition("table", { panels });
+    const other = definition("notes", { panels: { main: { title: "Notes" } } });
+    kernel.setDefinitions([item, other]);
+
+    const calls: string[] = [];
+    const locked = new Set<string>();
+    const forwardedRef: PanelRef = { moduleId: "notes", panelType: "main", panelId: "n1" };
+
+    await kernel.activate(item, ctx => {
+      ctx.panels.provide("main", (_el, panel) => ({
+        acceptTarget: (objectId: string) => {
+          const id = panel.panelRef!.panelId;
+          calls.push(`${id}:${objectId}`);
+          if (objectId.startsWith("legacy:")) return forwardedRef;
+          return !locked.has(id);
+        },
+        dispose() {},
+      }));
+      ctx.panels.provide("secret", nothing);
+    });
+    await kernel.activate(other, ctx => {
+      ctx.panels.provide("main", nothing);
+    });
+
+    let openedCount = 0;
+    const presentations = new Map<string, (active: boolean, visible: boolean) => void>();
+    const shell: PanelShell = {
+      open: async (type, state) => {
+        const mounted = mount(kernel, type, `p${++openedCount}`, state);
+        presentations.set(mounted.ref.panelId, mounted.setPresentation);
+        return mounted.ref;
+      },
+      activate: vi.fn(), close: vi.fn(async () => undefined), settings: vi.fn(),
+    };
+    kernel.shell = shell;
+
+    const p1 = await kernel.openPanel("table", { type: "table.main" });
+    const p2 = await kernel.openPanel("table", { type: "table.main" });
+    presentations.get(p1.panelId)!(true, true);
+    presentations.get(p2.panelId)!(true, true);
+
+    // p2 was focused most recently, so p2 is asked first and accepts
+    const res1 = await kernel.openTarget({ module: "table", panelType: "main", objectId: "row:100" });
+    expect(res1).toEqual(p2);
+    expect(calls).toEqual(["p2:row:100"]);
+    expect(shell.activate).toHaveBeenCalledWith(p2);
+
+    // Lock p2 -> p2 declines, p1 accepts
+    locked.add(p2.panelId);
+    calls.length = 0;
+    const res2 = await kernel.openTarget({ module: "table", panelType: "main", objectId: "row:200" });
+    expect(res2).toEqual(p1);
+    expect(calls).toEqual(["p2:row:200", "p1:row:200"]);
+
+    // Lock both p1 and p2 -> falls back to opening a new panel p3
+    locked.add(p1.panelId);
+    calls.length = 0;
+    const res3 = await kernel.openTarget({ module: "table", panelType: "main", objectId: "row:300" });
+    expect(res3.panelId).toBe("p3");
+    expect(calls).toEqual(["p2:row:300", "p1:row:300"]);
+
+    // Forwarding PanelRef returns the forwarded target directly without activating the declining panel
+    (shell.activate as ReturnType<typeof vi.fn>).mockClear();
+    const res4 = await kernel.openTarget({ module: "table", panelType: "main", objectId: "legacy:123" });
+    expect(res4).toEqual(forwardedRef);
+    expect(shell.activate).not.toHaveBeenCalled();
   });
 });
 

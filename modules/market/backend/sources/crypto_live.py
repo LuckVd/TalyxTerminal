@@ -10,6 +10,7 @@ Pro's watch methods. Every stream yields the source events Market expects:
 from __future__ import annotations
 
 import json
+import re
 from decimal import Decimal
 
 from talyx_sdk.i18n import t
@@ -53,11 +54,38 @@ def okx_channel(timeframe: str, price_basis: str) -> str:
     raise MarketError("unsupported", t("OKX publishes no {price_basis} candles", price_basis=price_basis), source_id="okx")
 
 
+_OKX_ERR_STREAM = re.compile(r"channel:([^\s,;]+)[,\s]+instId:([^\s,;]+)", re.IGNORECASE)
+
+
+def _okx_error_event(message: dict) -> list[tuple[str, dict]]:
+    code = str(message.get("code") or "")
+    msg = str(message.get("msg") or t("OKX subscription failed"))
+    low = msg.lower()
+    if code == "60022" or "too many" in low or "rate limit" in low:
+        err_code = "rate_limited"
+    elif code.startswith("50"):
+        err_code = "source_unavailable"
+    elif code == "60018" or "doesn't exist" in low or "not exist" in low or "invalid instid" in low:
+        err_code = "not_found"
+    else:
+        err_code = "unsupported"
+    arg = message.get("arg")
+    if isinstance(arg, dict) and arg.get("channel") and arg.get("instId"):
+        key = f"{arg['channel']}:{arg['instId']}"
+    else:
+        match = _OKX_ERR_STREAM.search(msg)
+        key = f"{match.group(1)}:{match.group(2)}" if match else "*"
+    problem = MarketError(err_code, msg, source_id="okx").problem()
+    return [(key, {"type": "gap", "problem": problem})]
+
+
 def okx_route(contracts: dict[str, bool]):
     """Parse OKX pushes; ``contracts`` says whether an instId is a derivative (volume in volCcy)."""
 
     def route(data) -> list[tuple[str, dict]]:
         message = json.loads(data)
+        if message.get("event") == "error":
+            return _okx_error_event(message)
         if "event" in message or "data" not in message:
             return []
         arg = message["arg"]
@@ -116,17 +144,60 @@ def okx_pool(egress, url: str, contracts: dict[str, bool]) -> stream.WsPool:
 # ── Binance ────────────────────────────────────────────────────────────────
 
 
-def binance_route(data, *, inverse: bool = False) -> list[tuple[str, dict]]:
+def _binance_error_events(message: dict, pending_subs: dict[int, list[str]] | None,
+                          pending_unsubs: set[int] | None = None) -> list[tuple[str, dict]]:
+    req_id = message.get("id")
+    if pending_unsubs is not None and req_id is not None and req_id in pending_unsubs:
+        pending_unsubs.discard(req_id)
+        return []
+    err = message["error"] if isinstance(message.get("error"), dict) else message
+    raw_code = err.get("code")
+    msg = str(err.get("msg") or err.get("message") or t("Binance subscription failed"))
+    low = msg.lower()
+    if raw_code in (-1003, 429) or "too many" in low or "rate limit" in low:
+        err_code = "rate_limited"
+    elif "not exist" in low or "invalid symbol" in low or "invalid stream" in low:
+        err_code = "not_found"
+    else:
+        err_code = "unsupported"
+    targets = pending_subs.pop(req_id, None) if (pending_subs is not None and req_id is not None) else None
+    if not targets:
+        if req_id is not None and pending_subs is not None and err_code != "rate_limited":
+            return []
+        targets = ["*"]
+    problem = MarketError(err_code, msg, source_id="binance").problem()
+    return [(key, {"type": "gap", "problem": problem}) for key in targets]
+
+
+def binance_route(data, *, inverse: bool = False,
+                  pending_subs: dict[int, list[str]] | None = None,
+                  pending_unsubs: set[int] | None = None) -> list[tuple[str, dict]]:
     message = json.loads(data)
+    if "error" in message or ("code" in message and "msg" in message and "stream" not in message):
+        return _binance_error_events(message, pending_subs, pending_unsubs)
+    if "result" in message and "id" in message:
+        if pending_subs is not None:
+            pending_subs.pop(message["id"], None)
+        if pending_unsubs is not None:
+            pending_unsubs.discard(message["id"])
+        return []
     if "stream" not in message:
         return []
     key, payload = message["stream"], message["data"]
     if payload.get("e") == "kline":
         k = payload["k"]
         vol_field = "q" if inverse else "v"
-        return [(key, {"type": "bar", "closed": bool(k["x"]), "row": {
+        buy_field = "Q" if inverse else "V"
+        total_vol = float(k[vol_field])
+        row_data: dict = {
             "time": int(k["t"]) * MS, "close_time": (int(k["T"]) + 1) * MS, "open": float(k["o"]),
-            "high": float(k["h"]), "low": float(k["l"]), "close": float(k["c"]), "volume": float(k[vol_field])}})]
+            "high": float(k["h"]), "low": float(k["l"]), "close": float(k["c"]), "volume": total_vol,
+        }
+        if k.get(buy_field) not in (None, ""):
+            buy_vol = float(k[buy_field])
+            row_data["buyVolume"] = buy_vol
+            row_data["sellVolume"] = max(0.0, total_vol - buy_vol)
+        return [(key, {"type": "bar", "closed": bool(k["x"]), "row": row_data})]
     if payload.get("e") == "24hrTicker":
         return [(key, {"type": "ticker", "quote": make_quote(
             price=payload.get("c"), last=payload.get("c"), bid=payload.get("b"), ask=payload.get("a"),
@@ -138,14 +209,26 @@ def binance_route(data, *, inverse: bool = False) -> list[tuple[str, dict]]:
 def binance_pool(egress, url: str, rotate_after: float = BINANCE_ROTATE, heartbeat: float = 60.0,
                  *, inverse: bool = False) -> stream.WsPool:
     counter = iter(range(1, 1 << 62))
+    pending_subs: dict[int, list[str]] = {}
+    pending_unsubs: set[int] = set()
 
     def subscribe(keys):
-        return [{"method": "SUBSCRIBE", "params": list(keys), "id": next(counter)}]
+        req_id = next(counter)
+        pending_subs[req_id] = list(keys)
+        if len(pending_subs) > 2048:
+            pending_subs.pop(next(iter(pending_subs)))
+        return [{"method": "SUBSCRIBE", "params": list(keys), "id": req_id}]
 
     def unsubscribe(keys):
-        return [{"method": "UNSUBSCRIBE", "params": list(keys), "id": next(counter)}]
+        req_id = next(counter)
+        pending_unsubs.add(req_id)
+        if len(pending_unsubs) > 2048:
+            pending_unsubs.pop()
+        return [{"method": "UNSUBSCRIBE", "params": list(keys), "id": req_id}]
 
-    route = (lambda data: binance_route(data, inverse=True)) if inverse else binance_route
+    def route(data):
+        return binance_route(data, inverse=inverse, pending_subs=pending_subs, pending_unsubs=pending_unsubs)
+
     return stream.WsPool(egress, "binance", url, route=route, subscribe=subscribe, unsubscribe=unsubscribe,
                          max_streams=1000, rotate_after=rotate_after, heartbeat=heartbeat)
 
@@ -165,6 +248,8 @@ def _trade_id_key(value) -> tuple[int, int | str]:
 
 async def coinbase_minutes(client, symbol: str, *, volume_scale: float = 1.0, inverse_volume: bool = False):
     """CCXT returns new trades at each watch. Keep the forming UTC minute between batches."""
+    from ..microstructure import normalize_trade_side
+
     row = None
     seen = set()
     while True:
@@ -197,6 +282,15 @@ async def coinbase_minutes(client, symbol: str, *, volume_scale: float = 1.0, in
             elif volume_scale != 1.0:
                 amount = amount * volume_scale
             row["volume"] += amount
+            side_int, _ = normalize_trade_side("coinbase", trade.get("side"), normalized_taker=True)
+            if side_int != 0:
+                if "buyVolume" not in row:
+                    row["buyVolume"] = 0.0
+                    row["sellVolume"] = 0.0
+                if side_int > 0:
+                    row["buyVolume"] += amount
+                else:
+                    row["sellVolume"] += amount
         if batch:
             yield {"type": "bar", "closed": False, "row": row.copy()}
 
@@ -281,9 +375,47 @@ def book_row(book: dict, depth: int) -> dict:
             "asks": [[text(level[0]), text(level[1])] for level in book.get("asks", [])[:limit]]}
 
 
-def trade_row(trade: dict) -> dict:
-    return {"time": _stamp(trade.get("timestamp")), "price": text(trade.get("price")),
-            "amount": text(trade.get("amount")), "side": trade.get("side"),
+def trade_base_size(instrument: dict | None, raw_amount: float, price: float = 0.0) -> float:
+    """Convert a venue/CCXT trade quantity into base-currency units (e.g. BTC).
+
+    Spot pairs pass through unchanged; linear contracts multiply by ``contractSize``
+    (1 for Binance/Bybit, 0.01 for OKX BTC-USDT-SWAP, etc.); inverse contracts divide
+    notional ``raw_amount * contractSize`` by ``price``.
+    """
+    amount = float(raw_amount)
+    if not instrument:
+        return amount
+    if instrument.get("marketType") == "spot":
+        return amount
+    orientation = instrument.get("contractOrientation")
+    if not orientation or orientation == "none":
+        return amount
+    raw_size = instrument.get("contractSize")
+    if raw_size in (None, ""):
+        return amount
+    try:
+        size = float(raw_size)
+    except (TypeError, ValueError):
+        return amount
+    if size <= 0:
+        return amount
+    if orientation == "linear":
+        return amount * size
+    if orientation == "inverse" and price > 0:
+        # Deribit reports trade amount directly in quote currency (USD notional), not contract count.
+        if (instrument.get("venueId") or "").lower() == "deribit":
+            return amount / float(price)
+        return amount * size / float(price)
+    return amount
+
+
+def trade_row(trade: dict, instrument: dict | None = None) -> dict:
+    px = trade.get("price")
+    amt = trade.get("amount")
+    if instrument is not None and amt is not None:
+        amt = trade_base_size(instrument, float(amt), float(px) if px is not None else 0.0)
+    return {"time": _stamp(trade.get("timestamp")), "price": text(px),
+            "amount": text(amt), "side": trade.get("side"),
             "id": None if trade.get("id") is None else str(trade["id"])}
 
 
@@ -312,18 +444,59 @@ def open_interest_row(value: dict, instrument: dict) -> dict:
     return {"time": _stamp(value.get("timestamp")), "value": text(base), "valueQuote": text(quote)}
 
 
-async def ccxt_observations(client, symbol: str, kind: str, depth: int):
+# Valid public-channel order-book depth limits per exchange for CCXT Pro ``watch_order_book``.
+# OKX MUST receive ``None`` so CCXT subscribes to the public 400-level ``books`` channel instead of
+# VIP4-restricted ``books50-l2-tbt`` / ``books-l2-tbt``. Local slicing is applied afterwards in ``book_row``.
+_ORDER_BOOK_LIMITS: dict[str, tuple[int, ...] | None] = {
+    "okx": None,
+    "coinbase": None,
+    "hyperliquid": None,
+    "kraken": (10, 25, 100, 500, 1000),
+    "bybit": (1, 50, 200, 500),
+    "kucoin": (5, 50),
+    "binance": (5, 10, 20, 50, 100, 500, 1000),
+    "bitget": (5, 15),
+    "gate": (5, 10, 20, 50, 100),
+    "htx": (5, 20, 150),
+    "deribit": (1, 10, 20),
+    "mexc": (5, 10, 20),
+    "bitfinex": (1, 25, 100, 250),
+    "cryptocom": (10, 50),
+}
+
+
+def order_book_watch_limit(exchange_id: str, depth: int | None) -> int | None:
+    """Map a requested local slice depth to a legal public-channel ``watch_order_book`` limit."""
+    ex = (exchange_id or "").strip().lower()
+    if ex in _ORDER_BOOK_LIMITS:
+        allowed = _ORDER_BOOK_LIMITS[ex]
+        if allowed is None:
+            return None
+        want = int(depth) if depth and depth > 0 else allowed[0]
+        for level in allowed:
+            if level >= want:
+                return level
+        # Venues where full L2 accepts None when requesting deeper than partial depth channels.
+        if ex in ("kucoin", "bitget", "gate", "htx", "deribit", "mexc"):
+            return None
+        return allowed[-1]
+    return depth or None
+
+
+async def ccxt_observations(client, symbol: str, kind: str, depth: int, *, instrument: dict | None = None):
     """CCXT Pro watch methods as session events (incremental books are kept by CCXT)."""
     announced = False
+    exchange_id = str(getattr(client, "id", "") or "")
     while True:
         if kind == "ticker":
             event = {"type": "observation", "row": ticker_row(await client.watch_ticker(symbol))}
         elif kind == "order_book":
-            book = await client.watch_order_book(symbol, depth or None)
+            req_limit = order_book_watch_limit(exchange_id, depth)
+            book = await client.watch_order_book(symbol, req_limit)
             event = {"type": "observation", "row": book_row(book, depth)}
         else:
             trades = await client.watch_trades(symbol)
-            event = {"type": "trades", "rows": [trade_row(item) for item in trades[-100:]]}
+            event = {"type": "trades", "rows": [trade_row(item, instrument) for item in trades[-100:]]}
         if not announced:
             announced = True
             yield {"type": "subscribed", "mode": "live"}

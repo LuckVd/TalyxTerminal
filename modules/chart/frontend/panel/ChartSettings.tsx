@@ -4,33 +4,48 @@ import { t } from "../i18n";
    live in the chart's display (the backend stores it and never reads it); a chart template keeps them under a name. */
 import { useRef, useState } from "react";
 import { TxButton, TxCheckbox, TxColorInput, TxDialog, TxField, TxSelect, type ModuleContext } from "@talyx/sdk";
-import { commit, openOverlay, useStore } from "../store";
+import { commit, openOverlay, setUi, useStore, type PanelUi } from "../store";
+import { DocumentInput } from "./DocumentField";
+import { clampMagnetRange, MAX_MAGNET_RANGE } from "../drawings/magnet";
 import { TemplateMenu } from "./TemplateMenu";
 import { chartColors, chartColorsWith } from "../engine/theme";
+import { isMacroEventsEnabled } from "../engine/eventMarksPrimitive";
 import type { Appearance, Display } from "../wire";
 import { ZONES } from "./BottomBar";
 
-type Page = "symbol" | "status" | "scales" | "canvas" | "alerts";
+type Page = "symbol" | "status" | "scales" | "magnet" | "canvas" | "events" | "alerts";
 const PAGES: { id: Page; label: string }[] = [
-  { id: "symbol", label: t("Symbol") }, { id: "status", label: t("Status line") }, { id: "scales", label: t("Scales and lines") }, { id: "canvas", label: t("Canvas") }, { id: "alerts", label: t("Alerts") },
+  { id: "symbol", label: t("Symbol") }, { id: "status", label: t("Status line") }, { id: "scales", label: t("Scales and lines") },
+  { id: "magnet", label: t("Magnet") }, { id: "canvas", label: t("Canvas") }, { id: "events", label: t("Events") },
+  { id: "alerts", label: t("Alerts") },
 ];
-/** What a chart template keeps: the look, not the time zone. */
-const TEMPLATE_KEYS = ["appearance", "precision", "scales", "statusLine", "alertLine"] as const;
+/** A typed magnet range: an empty field is ignored, anything else is kept within 0–500 px (never NaN). */
+function typedMagnetRange(text: string): number | null {
+  return text.trim() === "" ? null : clampMagnetRange(Number(text));
+}
+/** What a chart template keeps (matching backend write_template): display.drawingDefaults is deliberately excluded. */
+const TEMPLATE_KEYS = ["appearance", "precision", "scales", "statusLine", "alertLine", "footprint", "events", "keepCenterOnTimeframe"] as const;
 
 export function ChartSettings({ ctx, panelId, chartId }: { ctx: ModuleContext; panelId: string; chartId: string }) {
   const document = useStore(state => state.charts[chartId]?.chart?.document);
+  const ui = useStore(state => state.ui[panelId]);
   const display = document?.display;
   const original = useRef(display);
+  const originalMagnet = useRef(ui ? { weakRange: ui.weakRange, strongRange: ui.strongRange } : null);
   const [page, setPage] = useState<Page>("symbol");
   const close = () => openOverlay(panelId, null);
-  if (!display || !document) return null;
+  if (!display || !document || !ui) return null;
   const update = (patch: Partial<Display>) => void commit(ctx, chartId, [{ type: "display.update", patch }]);
   const setAnchor = (adjustmentAnchor: "latest" | "earliest") => void commit(ctx, chartId, [{ type: "selection.set", adjustmentAnchor }]);
   const cancel = () => {
     if (JSON.stringify(original.current) !== JSON.stringify(display)) void commit(ctx, chartId, [{ type: "display.replace", display: original.current! }]);
+    const savedMagnet = originalMagnet.current;
+    if (savedMagnet && (savedMagnet.weakRange !== ui.weakRange || savedMagnet.strongRange !== ui.strongRange)) {
+      setUi(panelId, { weakRange: savedMagnet.weakRange, strongRange: savedMagnet.strongRange });
+    }
     close();
   };
-  return <TxDialog open dim={false} onOpenChange={open => { if (!open) cancel(); }} title={t("Chart settings")}
+  return <TxDialog open dim={false} onOpenChange={open => { if (!open) cancel(); }} title={t("Chart settings")} draggable
     footer={<>
       <TemplateMenu ctx={ctx} chartId={chartId} kind="chart" apply={content => update(content as Partial<Display>)}
         content={() => Object.fromEntries(TEMPLATE_KEYS.filter(key => display[key] !== undefined).map(key => [key, display[key]]))} />
@@ -48,11 +63,17 @@ export function ChartSettings({ ctx, panelId, chartId }: { ctx: ModuleContext; p
           ["title", t("Symbol")], ["ohlc", t("OHLC values")], ["change", t("Bar change values")], ["volume", t("Volume")],
           ["indicatorArguments", t("Indicator arguments")], ["indicatorValues", t("Indicator values")],
         ]} />}
-        {page === "scales" && <Checks values={display.scales} onChange={scales => update({ scales })} items={[
-          ["lastPriceLabel", t("Symbol last price label")], ["lastPriceLine", t("Symbol last price line")], ["countdown", t("Countdown to bar close")],
-          ["indicatorLabels", t("Indicator last value labels")],
-        ]} />}
+        {page === "scales" && <>
+          <Checks values={display.scales} onChange={scales => update({ scales })} items={[
+            ["lastPriceLabel", t("Symbol last price label")], ["lastPriceLine", t("Symbol last price line")], ["countdown", t("Countdown to bar close")],
+            ["indicatorLabels", t("Indicator last value labels")],
+          ]} />
+          <TxCheckbox label={t("Keep the visible centre when the timeframe changes")} checked={display.keepCenterOnTimeframe === true}
+            onCheckedChange={keepCenterOnTimeframe => update({ keepCenterOnTimeframe })} />
+        </>}
+        {page === "magnet" && <MagnetPage ui={ui} panelId={panelId} />}
         {page === "canvas" && <CanvasPage display={display} update={update} />}
+        {page === "events" && <EventsPage events={display.events} assetClass={document.instrument.assetClass} onChange={events => update({ events })} />}
         {page === "alerts" && <AlertsPage display={display} update={update} />}
       </div>
     </div>
@@ -62,6 +83,21 @@ export function ChartSettings({ ctx, panelId, chartId }: { ctx: ModuleContext; p
 /** Checkboxes over one display group, each on unless turned off. */
 function Checks<K extends string>({ values, items, onChange }: { values: Partial<Record<K, boolean>> | undefined; items: [K, string][]; onChange(next: Partial<Record<K, boolean>>): void }) {
   return <>{items.map(([key, label]) => <TxCheckbox key={key} label={label} checked={values?.[key] !== false} onCheckedChange={checked => onChange({ ...values, [key]: checked } as Partial<Record<K, boolean>>)} />)}</>;
+}
+
+/** Events settings page: macro defaults off on equities and on for other asset classes so the switch matches the chart. */
+function EventsPage({ events, assetClass, onChange }: {
+  events: Display["events"];
+  assetClass: string;
+  onChange(next: NonNullable<Display["events"]>): void;
+}) {
+  const set = (patch: Partial<NonNullable<Display["events"]>>) => onChange({ ...events, ...patch });
+  return <>
+    <TxCheckbox label={t("Show events on chart")} checked={events?.enabled !== false} onCheckedChange={enabled => set({ enabled })} />
+    <TxCheckbox label={t("Dividends & splits (D / S)")} checked={events?.corporate !== false} onCheckedChange={corporate => set({ corporate })} />
+    <TxCheckbox label={t("Earnings (E)")} checked={events?.earnings !== false} onCheckedChange={earnings => set({ earnings })} />
+    <TxCheckbox label={t("High-importance macro (M)")} checked={isMacroEventsEnabled(events, assetClass)} onCheckedChange={macro => set({ macro })} />
+  </>;
 }
 
 function ColorPair({ label, up, down, onChange }: { label: string; up: string; down: string; onChange(up: string, down: string): void }) {
@@ -106,6 +142,23 @@ function SymbolPage({ display, update, series, onAnchor }: {
         <option value="earliest">{t("Earliest (back-adjusted)")}</option>
       </TxSelect>
     </TxField>}
+  </>;
+}
+
+/** Chart settings › Magnet: OHLC snap radii in pixels for weak and strong magnets (strong >= weak). */
+function MagnetPage({ ui, panelId }: { ui: PanelUi; panelId: string }) {
+  const setRanges = (weakRange: number, strongRange: number) => setUi(panelId, { weakRange, strongRange });
+  return <>
+    <TxField label={t("Weak magnet range")} layout="inline">
+      <DocumentInput numeric type="number" aria-label={t("Weak magnet range")} min={0} max={MAX_MAGNET_RANGE} step={1} suffix={t("px")}
+        value={String(ui.weakRange)}
+        onValue={text => { const weak = typedMagnetRange(text); if (weak !== null) setRanges(weak, Math.max(ui.strongRange, weak)); }} />
+    </TxField>
+    <TxField label={t("Strong magnet range")} layout="inline">
+      <DocumentInput numeric type="number" aria-label={t("Strong magnet range")} min={0} max={MAX_MAGNET_RANGE} step={1} suffix={t("px")}
+        value={String(ui.strongRange)}
+        onValue={text => { const strong = typedMagnetRange(text); if (strong !== null) setRanges(ui.weakRange, Math.max(ui.weakRange, strong)); }} />
+    </TxField>
   </>;
 }
 

@@ -33,6 +33,19 @@ from .document import (
     drawing_group,
 )
 from .marketdata import Market
+
+
+def supports_price_basis(instrument: dict) -> bool:
+    """Only futures and perpetual/swap contracts carry distinct mark and index prices."""
+    return str(instrument.get("marketType") or "").lower() in ("swap", "future", "perpetual")
+
+
+def normalize_price_basis(instrument: dict, price_basis: str | None) -> str | None:
+    if price_basis is None:
+        return None
+    if price_basis in ("mark", "index") and not supports_price_basis(instrument):
+        return "last"
+    return price_basis
 from .models import ResearchLayer
 from .store import Store
 
@@ -94,7 +107,8 @@ class Charts:
 
     async def create(self, workspace: str, instrument_id: str | None, timeframe: str | None,
                      import_id: str | None, copy_of: str | None, *, indicators: list[Indicator] | None = None,
-                     layers: Sequence[ResearchLayer] = ()) -> dict:
+                     layers: Sequence[ResearchLayer] = (), price_basis: str | None = None,
+                     chart_type: str | None = None, adjustment: str | None = None) -> dict:
         chart_id = "chart-" + uuid.uuid4().hex[:12]
         if copy_of is not None:
             document = self.entry(workspace, copy_of).document.model_copy(update={"id": chart_id}, deep=True)
@@ -105,8 +119,11 @@ class Charts:
             extra_panes = list(dict.fromkeys(item.paneId for item in indicators or [] if item.paneId != PRICE_PANE))
             panes = [Pane(id=PRICE_PANE, height=3.0), *(Pane(id=pane_id) for pane_id in extra_panes)]
             saved_layers = [await self.prepare_layer(layer, instrument) for layer in layers]
+            normalized_basis = normalize_price_basis(instrument, price_basis)
+            effective_adjustment = layers[0].adjustment if layers else adjustment
             series = self.market.default_series(instrument, timeframe or "1d", import_id=import_id,
-                                                **({"adjustment": layers[0].adjustment} if layers else {}))
+                                                **({"price_basis": normalized_basis} if normalized_basis else {}),
+                                                **({"adjustment": effective_adjustment} if effective_adjustment else {}))
             if layers:
                 ids = {layer.id for layer in layers}
                 for old_id in self.store.charts(workspace):
@@ -115,6 +132,7 @@ class Charts:
                         return self.commit_resolved(old, [{"type": "selection.set", "instrument": instrument, "series": series},
                             *({"type": "layer.set", "layer": layer.model_dump(mode="json", by_alias=True)} for layer in saved_layers)])
             document = ChartDocument(id=chart_id, instrument=instrument, panes=panes,
+                                     chartType=chart_type or "candles",
                                      layers=saved_layers,
                                      series=series,
                                      # TradingView's: a new chart comes with Volume, an indicator like any other.
@@ -150,7 +168,8 @@ class Charts:
             value = command.model_dump(mode="json", by_alias=True, exclude_unset=not whole)
             if isinstance(command, SelectionSet):
                 instrument = selected_instrument
-                if command.instrumentId and command.instrumentId != instrument["instrumentId"]:
+                instrument_changed = bool(command.instrumentId and command.instrumentId != instrument["instrumentId"])
+                if instrument_changed:
                     instrument = (await self.market.instrument(command.instrumentId))[0]
                     # Back on a research layer's instrument, the chart takes the layer's adjustment so the layer shows.
                     choice = next(({"adjustment": layer.adjustment} for layer in document.layers
@@ -162,7 +181,9 @@ class Charts:
                               "import_id": current.get("importId")}
                 choice.update({key: value for key, value in (
                     ("price_basis", command.priceBasis), ("adjustment", command.adjustment),
-                    ("adjustment_anchor", command.adjustmentAnchor)) if value is not None})
+                    ("adjustment_anchor", command.adjustmentAnchor), ("import_id", command.importId)) if value is not None})
+                if "price_basis" in choice:
+                    choice["price_basis"] = normalize_price_basis(instrument, choice["price_basis"])
                 if choice.get("adjustment_anchor") == "latest":
                     choice["adjustment_anchor"] = None
                 series = self.market.default_series(instrument, command.timeframe or selected_series["timeframe"],
@@ -194,28 +215,45 @@ class Charts:
         except (CommandError, ValueError) as error:
             raise ContractError("invalid_input", str(error)) from error
         previous = entry.document
-        self.set(entry, document)
-        entry.undo = [*entry.undo, previous][-MAX_UNDO:]
-        entry.redo = []
+
+        def _update_history() -> None:
+            entry.undo = [*entry.undo, previous][-MAX_UNDO:]
+            entry.redo = []
+
+        self.set(entry, document, on_commit=_update_history)
         return self.state(entry)
 
     def step(self, workspace: str, chart_id: str, back: bool) -> dict:
         entry = self.entry(workspace, chart_id)
         source, target = (entry.undo, entry.redo) if back else (entry.redo, entry.undo)
         if not source:
-            raise ContractError("invalid_input", "Nothing to " + ("undo" if back else "redo"))
+            raise ContractError("invalid_input", t("Nothing to undo") if back else t("Nothing to redo"))
         current = entry.document
-        self.set(entry, source[-1])
-        source.pop()
-        target.append(current)
+
+        def _update_history() -> None:
+            source.pop()
+            target.append(current)
+
+        self.set(entry, source[-1], on_commit=_update_history)
         return self.state(entry)
 
-    def set(self, entry: Entry, document: ChartDocument) -> None:
+    def delete(self, workspace: str, chart_id: str) -> dict:
+        """Delete one chart document from the workspace, notify alerts and mounted panels."""
+        entry = self.entry(workspace, chart_id)
+        self.store.delete_chart(chart_id)
+        self.entries.pop(chart_id, None)
+        self.drawings_changed(workspace, chart_id, None)
+        self.publish(workspace, {"type": "chart_removed", "chartId": chart_id})
+        return {"chartId": chart_id, "revision": entry.revision}
+
+    def set(self, entry: Entry, document: ChartDocument, *, on_commit: Callable[[], None] | None = None) -> None:
         """The chart's next revision: written first, so a write that fails leaves the chart (and its undo) as it was and
         the caller's base revision still current."""
         previous, revision = entry.document, entry.revision + 1
         self.store.put_chart(entry.id, entry.workspace, revision, document.model_dump(mode="json", by_alias=True))
         entry.document, entry.revision = document, revision
+        if on_commit is not None:
+            on_commit()
         self.published(entry)
         if previous.drawings != document.drawings:
             self.drawings_changed(entry.workspace, entry.id, document)
@@ -255,15 +293,21 @@ class Charts:
 
     def workspace_closed(self, workspace: str) -> None:
         """Back to the saved revision; never-saved charts go away. Undo history goes too."""
-        for chart_id in self.store.charts(workspace):
-            stored = self.store.chart(chart_id)
-            self.entries.pop(chart_id, None)
-            if stored["savedRevision"] is None:
-                self.store.delete_chart(chart_id)
-                self.drawings_changed(workspace, chart_id, None)
-            elif stored["savedRevision"] != stored["revision"]:
-                self.store.revert_chart(chart_id)
-                self.drawings_changed(workspace, chart_id, ChartDocument.model_validate(stored["savedDocument"]))
+        notifications: list[tuple[str, ChartDocument | None]] = []
+        with self.store.transaction():
+            for chart_id in self.store.charts(workspace):
+                stored = self.store.chart(chart_id)
+                self.entries.pop(chart_id, None)
+                if stored is None:
+                    continue
+                if stored["savedRevision"] is None:
+                    self.store.delete_chart(chart_id)
+                    notifications.append((chart_id, None))
+                elif stored["savedRevision"] != stored["revision"]:
+                    self.store.revert_chart(chart_id)
+                    notifications.append((chart_id, ChartDocument.model_validate(stored["savedDocument"])))
+        for chart_id, doc in notifications:
+            self.drawings_changed(workspace, chart_id, doc)
 
     def listen(self, chart_id: str, listener: Callable[[Entry, ChartDocument], None]) -> Callable[[], None]:
         self.listeners.setdefault(chart_id, []).append(listener)

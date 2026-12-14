@@ -6,12 +6,12 @@
     "docs": [
       {
         "topic": "strategy",
-        "title": "Write a backtest strategy in code (q.Strategy), save, check and run it",
+        "title": "Write a backtest strategy in code (Strategy protocol), save, validate and run it",
         "file": "docs/strategy.md"
       },
       {
         "topic": "research",
-        "title": "Write factor, model or allocation code, or notebook cells (talyx_quant)",
+        "title": "Write signal, allocation or notebook code (talyx_quant)",
         "file": "docs/research.md"
       }
     ]
@@ -40,7 +40,7 @@
       "title": "Quant",
       "icon": "flask",
       "launcher": true,
-      "description": "Quant objects: strategies, research and their runs. Open targets: objectId \"research\" opens the Quant home; \"object:<objectId>\" (or the bare id) opens one object; \"run:<runId>\" opens a run of its object."
+      "description": "Quant workspace for Signal, Allocation, Strategy, Notebook, and the immutable Snapshot Library. Canonical openTarget objectId values: \"home\" (legacy alias \"research\"), \"objects\", \"library\", \"library:<itemId>\", \"library:<itemId>:<versionId>\", \"packages\", \"object:<objectId>\", \"run:<runId>\"."
     }
   },
   "views": {

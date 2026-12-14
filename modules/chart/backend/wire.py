@@ -78,6 +78,7 @@ class ChartCreate(Model):
     spot."""
     instrumentId: str | None = None
     timeframe: str | None = None
+    priceBasis: Literal["last", "mark", "index"] | None = None
     importId: str | None = None
     copyOf: Id | None = None
 
@@ -90,6 +91,11 @@ class ChartCommit(Model):
 
 class ChartTarget(Model):
     chartId: Id
+
+
+class ChartIndicatorRetry(Model):
+    chartId: Id
+    instanceId: Id | None = None
 
 
 class SavedChart(Model):
@@ -284,17 +290,24 @@ Frequency = Literal["once", "once_per_bar", "once_per_bar_close", "once_per_minu
 
 
 class Channels(Model):
-    """Delivered by Chart through the platform's notifications (desktop toast, the platform's
-    sound, mobile), with or without a Chart panel open."""
+    """Delivered by Chart through the platform's notifications (desktop toast, Chart's local
+    sound engine, mobile), with or without a Chart panel open."""
     toast: bool = True
     sound: bool = True
     mobile: bool = False
+    soundId: str | None = None
+    soundDuration: Annotated[int, Field(ge=0, le=60)] | None = None
+    soundVolume: Annotated[int, Field(ge=0, le=100)] | None = None
 
 
 class AlertDefaults(Model):
-    """What a new alert's notification starts with: Chart's settings alertPopup and alertSound (Settings → Chart)."""
+    """What a new alert's notification starts with: Chart's settings (Settings → Chart)."""
     toast: bool = True
     sound: bool = True
+    mobile: bool = False
+    soundId: str = "default"
+    soundDuration: int = 0
+    soundVolume: int = 80
 
 
 class AlertSpec(Model):
@@ -312,6 +325,7 @@ class Reason(Model):
     code: str
     message: str
     detail: str | None = None
+    line: int | None = None
 
 
 class Alert(AlertSpec):
@@ -326,6 +340,7 @@ class Alert(AlertSpec):
     source: Reason | None = None
     outdated: bool = False
     createdAt: Ms
+    updatedAt: Ms | None = None
     lastFiredAt: Ms | None = None
     fireCount: int = 0
 
@@ -340,6 +355,12 @@ class AlertUpdate(Model):
     spec: AlertSpec
 
 
+class AlertUpdateLatest(Model):
+    """Switch an outdated alert to the latest on-disk versions of its indicators after validation."""
+    alertId: Id
+    revision: int
+
+
 class AlertState(Model):
     """``active`` resumes or retries; ``paused`` pauses."""
     alertId: Id
@@ -351,11 +372,39 @@ class AlertTargetId(Model):
     alertId: Id
 
 
+class SoundEntry(Model):
+    id: str
+    name: str
+    builtin: bool
+    duration: float
+
+
+class SoundList(Model):
+    sounds: list[SoundEntry]
+
+
+class SoundUpload(Model):
+    name: Annotated[str, Field(min_length=1, max_length=80)]
+    data: str  # base64-encoded PCM WAV
+
+
+class SoundId(Model):
+    soundId: Annotated[str, Field(min_length=1, max_length=120)]
+
+
+class SoundPreview(Model):
+    soundId: str | None = None
+    volume: Annotated[int, Field(ge=0, le=100)] = 80
+    duration: Annotated[int, Field(ge=0, le=60)] = 0
+
+
 class Fired(Model):
     """One trigger. ``symbol`` is the member's on watchlist alerts. ``delivered``: what the
     platform's notifications reported per channel."""
     id: str
     alertId: str
+    alertName: str | None = None
+    timeframe: str | None = None
     at: Ms
     barTime: Ms
     instrumentId: str
@@ -377,101 +426,12 @@ class AlertLogPage(Model):
     next: Ms | None
 
 
-# ── Watchlists ──
+class AlertLogClear(Model):
+    id: Id | None = None
 
 
-class Member(Model):
-    instrument: Json
-
-
-class Section(Model):
-    id: Id
-    name: Annotated[str, Field(max_length=64)]
-    members: list[Member]
-
-
-class Watchlist(Model):
-    """Members in order, grouped in sections (the first one may have an empty name). At most
-    200 members in all."""
-    id: str
-    name: Name
-    revision: int
-    sections: list[Section]
-
-
-class WatchlistCreate(Model):
-    name: Name
-    sections: list[Section] = []
-
-
-class WatchlistUpdate(Model):
-    watchlistId: Id
-    revision: int
-    name: Name | None = None
-    sections: list[Section] | None = None
-
-
-class WatchlistId(Model):
-    watchlistId: Id
-
-
-# ── Screens ──
-
-
-class InstrumentsScope(Model):
-    kind: Literal["instruments"]
-    instruments: Annotated[list[Json], Field(min_length=1, max_length=200)]
-
-
-class WatchlistScope(Model):
-    kind: Literal["watchlist"]
-    watchlistId: Id
-
-
-class ScreenSpec(Model):
-    """Members whose latest closed bar on ``timeframe`` meets every condition (price, indicator
-    and value operands, not drawings)."""
-    name: Name
-    scope: Annotated[InstrumentsScope | WatchlistScope, Field(discriminator="kind")]
-    timeframe: str
-    conditions: Annotated[list[Condition], Field(min_length=1, max_length=5)]
-
-
-class ScreenRow(Model):
-    instrument: Json
-    matched: bool
-    values: dict[str, float | None]
-    barTime: Ms | None
-    error: str | None = None
-
-
-class ScreenRun(Model):
-    """``state`` running (``done`` of ``total``), completed, cancelled or failed (``error``)."""
-    runId: str
-    state: Literal["running", "completed", "cancelled", "failed"]
-    startedAt: Ms
-    finishedAt: Ms | None
-    done: int
-    total: int
-    rows: list[ScreenRow]
-    error: str | None = None
-
-
-class Screen(ScreenSpec):
-    id: str
-    revision: int
-    lastRun: ScreenRun | None = None
-
-
-class ScreenSave(Model):
-    """A new screen without ``screenId``; otherwise a change of that one at ``revision``."""
-    screenId: Id | None = None
-    revision: int | None = None
-    spec: ScreenSpec
-
-
-class ScreenId(Model):
-    screenId: Id
+class AlertLogCleared(Model):
+    cleared: int
 
 
 # ── Templates (global, every workspace) ──
@@ -500,6 +460,15 @@ class Empty(Model):
     pass
 
 
+class PanelCommandAck(Model):
+    requestId: Id
+    ok: bool
+    result: dict | None = None
+    errorCode: str | None = None
+    errorMessage: str | None = None
+    ignored: bool = False
+
+
 # path, request body, response
 ROUTES = {
     "/charts/open": (ChartOpen, ChartState),
@@ -514,7 +483,9 @@ ROUTES = {
     "/charts/save": (ChartSave, Empty),
     "/charts/backfill": (Backfill, BackfillResult),
     "/charts/view": (VisibleRange, Empty),
+    "/charts/retry-indicator": (ChartIndicatorRetry, Empty),
     "/charts/export": (ExportChart, ExportResult),
+    "/panel/ack": (PanelCommandAck, Empty),
     "/replay/start": (ReplayStart, Empty),
     "/replay/step": (ReplayStep, Empty),
     "/replay/stop": (ChartTarget, Empty),
@@ -522,16 +493,17 @@ ROUTES = {
     "/indicators/reload": (Empty, Empty),
     "/alerts/create": (AlertCreate, Alert),
     "/alerts/update": (AlertUpdate, Alert),
+    "/alerts/update-latest": (AlertUpdateLatest, Alert),
+    "/alerts/check-health": (Empty, Empty),
     "/alerts/state": (AlertState, Alert),
     "/alerts/delete": (AlertTargetId, Empty),
     "/alerts/log": (AlertLog, AlertLogPage),
-    "/watchlists/create": (WatchlistCreate, Watchlist),
-    "/watchlists/update": (WatchlistUpdate, Watchlist),
-    "/watchlists/delete": (WatchlistId, Empty),
-    "/screens/save": (ScreenSave, Screen),
-    "/screens/run": (ScreenId, Screen),
-    "/screens/cancel": (ScreenId, Screen),
-    "/screens/delete": (ScreenId, Empty),
+    "/alerts/log/clear": (AlertLogClear, AlertLogCleared),
+    "/sounds/list": (Empty, SoundList),
+    "/sounds/upload": (SoundUpload, SoundEntry),
+    "/sounds/delete": (SoundId, Empty),
+    "/sounds/preview": (SoundPreview, Empty),
+    "/sounds/stop": (Empty, Empty),
     "/templates/save": (TemplateSave, Template),
     "/templates/delete": (TemplateId, Empty),
 }
@@ -580,6 +552,7 @@ class BarsItem(TypedDict):
     hasMoreBefore: NotRequired[bool]        # replace: Market has older bars
     windowRows: NotRequired[int]            # first frame of a window delivered in several pieces
     limitReached: NotRequired[bool]         # replace: the window holds 30,000 bars
+    partial: NotRequired[bool]              # replace: Market is still filling the initial window
     boxSize: NotRequired[float | None]      # replace on projected types: their box, if they have one
 
 
@@ -637,6 +610,8 @@ class IndicatorItem(TypedDict):
     values: dict[str, list[float | None]]
     colors: dict[str, list[JsonValue]]
     drawings: NotRequired[dict]
+    drawingChanges: NotRequired[dict]
+    barIndexOffset: NotRequired[int]
 
 
 class IndicatorErrorItem(TypedDict):
@@ -677,8 +652,18 @@ class PriceFormatItem(TypedDict):
     priceFormat: PriceFormat
 
 
+class NavigateItem(TypedDict):
+    """Viewport navigation command pushed to an open chart canvas."""
+    type: Literal["navigate"]
+    requestId: str
+    op: Literal["goto_time", "goto_range", "jump_latest", "reset_view", "set_auto_scale"]
+    at: NotRequired[int]
+    to: NotRequired[int | None]
+    autoScale: NotRequired[bool]
+
+
 ChartItem = DocumentItem | BarsItem | UpdateItem | StatusItem | PriceFormatItem | IndicatorItem \
-    | IndicatorErrorItem | ComparisonItem | ReplayItem
+    | IndicatorErrorItem | ComparisonItem | ReplayItem | NavigateItem
 
 
 # ── Workspace stream items (``chart.workspace``) ──
@@ -705,12 +690,9 @@ class Health(TypedDict):
 
 
 class SnapshotItem(TypedDict):
-    """First item: this workspace's alerts, watchlists, screens, the global templates, the
-    global alert defaults and Chart's health."""
+    """First item: this workspace's alerts, the global templates, the global alert defaults and Chart's health."""
     type: Literal["snapshot"]
     alerts: list[dict]
-    watchlists: list[dict]
-    screens: list[dict]
     templates: list[dict]
     alertDefaults: dict  # AlertDefaults
     health: Health
@@ -727,12 +709,12 @@ class ChartChangedItem(TypedDict):
 
 class ObjectItem(TypedDict):
     """An object was created or changed (the whole object), or removed (``id`` only)."""
-    type: Literal["alert", "watchlist", "screen", "template"]
+    type: Literal["alert", "template"]
     value: dict
 
 
 class RemovedItem(TypedDict):
-    type: Literal["alert_removed", "watchlist_removed", "screen_removed", "template_removed"]
+    type: Literal["alert_removed", "template_removed"]
     id: str
 
 
@@ -747,6 +729,11 @@ class FiredItem(TypedDict):
     event: dict   # Fired
 
 
+class FiredClearedItem(TypedDict):
+    type: Literal["fired_cleared"]
+    id: str | None
+
+
 class HealthItem(Health):
     """Chart's health changed (sent to every workspace)."""
     type: Literal["health"]
@@ -757,6 +744,19 @@ class CatalogChangedItem(TypedDict):
     type: Literal["catalog"]
 
 
-WorkspaceItem = SnapshotItem | ChartChangedItem | ObjectItem | RemovedItem | AlertDefaultsItem | FiredItem \
-    | HealthItem | CatalogChangedItem
+class ChartRemovedItem(TypedDict):
+    """A chart document was deleted; panels holding it close its slot."""
+    type: Literal["chart_removed"]
+    chartId: str
+
+
+class PanelCommandItem(TypedDict):
+    """A layout/panel control command pushed from a public action to a mounted Chart panel."""
+    type: Literal["panel_command"]
+    requestId: str
+    command: dict
+
+
+WorkspaceItem = SnapshotItem | ChartChangedItem | ChartRemovedItem | PanelCommandItem | ObjectItem | RemovedItem \
+    | AlertDefaultsItem | FiredItem | FiredClearedItem | HealthItem | CatalogChangedItem
 __all__ = ["ROUTES", "ChartItem", "WorkspaceItem", "Json", "Id", "Name"]

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 
 import type { SerializedDockview } from "dockview-react";
 import type { JsonValue } from "@talyx/sdk-ui";
 import { platformRuntime } from "../kernel/runtime";
-import { clearStash, followSaved, peekStash, unsaved, type SavedChange, type WorkspaceState } from "./workspaceChanges";
+import { clearStash, followSaved, peekStash, rolledBackKey, unsaved, type SavedChange, type WorkspaceState } from "./workspaceChanges";
 import { hydrateDockLayout, keptDockLayout, loadSaved, restoreWorkspace } from "./workspacePersistence";
 import { workspaceFrameId, workspaceWindowChannel, workspaceWindowCommand } from "./workspaceWindows";
 
@@ -35,7 +35,7 @@ async function openingState(workspaceId: string): Promise<{ state: WorkspaceStat
     dockLayout: null, changes: 0, savedChanges: 0 };
   if (!record.snapshotId) return { state: blank, fromStash: false };
   const saved = await loadSaved(record.snapshotId);
-  return { state: { ...blank, ...restoreWorkspace(saved.workspace), snapshotId: saved.snapshotId, snapshotRevision: saved.revision, name: saved.name }, fromStash: false };
+  return { state: { ...blank, ...restoreWorkspace(saved.workspace), snapshotId: saved.snapshotId, snapshotRevision: saved.revision, lastSavedAt: saved.savedAt, name: saved.name }, fromStash: false };
 }
 
 const moduleInstances = (workspace: WorkspaceState) => {
@@ -48,11 +48,13 @@ export function useWorkspaceFrameState(
   workspaceId: string,
   say: (title: string, failed?: boolean) => void,
   layoutReader?: MutableRefObject<(() => SerializedDockview) | null>,
+  dirtyRef?: MutableRefObject<boolean>,
 ) {
   const kernel = platformRuntime().kernel;
   const [workspace, setWorkspace] = useState<WorkspaceState | null>(null);
   const ref = useRef<WorkspaceState | null>(null);
   const pendingStashClear = useRef(false);
+  const rolledBackSaves = useRef(new Set<string>());
   const commit = useCallback((next: (current: WorkspaceState) => WorkspaceState) => {
     const current = ref.current;
     if (!current) return;
@@ -80,7 +82,11 @@ export function useWorkspaceFrameState(
       kernel.workspace.bind({ workspaceId, snapshotId: next.snapshotId });
       await platformRuntime().ready();
       if (!disposed) await workspaceWindowCommand({ kind: "ready", id: workspaceId });
-    }).catch(reason => say(t("Workspace not opened: {reason}", { reason: detail(reason) }), true));
+    }).catch(reason => {
+      const message = detail(reason);
+      say(t("Workspace not opened: {reason}", { reason: message }), true);
+      if (!disposed) void workspaceWindowCommand({ kind: "failed", id: workspaceId, reason: message }).catch(() => undefined);
+    });
     return () => { disposed = true; };
   }, [workspaceId, kernel, say]);
 
@@ -88,9 +94,30 @@ export function useWorkspaceFrameState(
   useEffect(() => {
     const subscription = platformRuntime().bridge.subscribe("platform.workspace.changes", {}, value => {
       const item = value as unknown as SavedChange & { workspaceId: string };
-      if (item.workspaceId === workspaceId && item.kind === "saved") commit(current => followSaved(current, item));
+      if (item.workspaceId !== workspaceId || item.kind !== "saved") return;
+      if (item.snapshotId !== null && item.revision !== null) {
+        const key = rolledBackKey(item.snapshotId, item.revision);
+        if (rolledBackSaves.current.has(key)) {
+          rolledBackSaves.current.delete(key);
+          return;
+        }
+      }
+      commit(current => followSaved(current, item, rolledBackSaves.current));
     });
-    return () => { void subscription.then(value => value.close()); };
+    const stopReconnect = platformRuntime().bridge.onReconnect?.(() => {
+      hostSync.current.shown = "";
+      const current = ref.current;
+      if (!current) return;
+      const counts = moduleInstances(current);
+      const isUnsaved = dirtyRef?.current ?? unsaved(current);
+      void platformRuntime().platform["workspace.shown"]({ workspaceId, moduleInstances: counts, unsaved: isUnsaved })
+        .then(() => { hostSync.current.shown = JSON.stringify({ counts, unsaved: isUnsaved }); })
+        .catch(() => undefined);
+    });
+    return () => {
+      stopReconnect?.();
+      void subscription.then(value => value.close());
+    };
   }, [workspaceId, commit]);
 
   // Its saved state changes on its first save, and when that is deleted.
@@ -106,18 +133,36 @@ export function useWorkspaceFrameState(
   const pushPresentation = useCallback(async (snapshot: WorkspaceState) => {
     const platform = platformRuntime().platform;
     const presentation = JSON.parse(JSON.stringify({ ...snapshot, dockLayout: keptDockLayout(snapshot.dockLayout, snapshot.panels) }));
-    const counts = moduleInstances(snapshot), shown = JSON.stringify(counts);
-    await platform["workspace.open"]({ workspaceId, name: snapshot.name, presentation });
+    const counts = moduleInstances(snapshot);
+    const isUnsaved = dirtyRef?.current ?? unsaved(snapshot);
+    const shown = JSON.stringify({ counts, unsaved: isUnsaved });
+    await platform["workspace.open"]({ workspaceId, name: snapshot.name, presentation, show: false });
     if (pendingStashClear.current) {
       pendingStashClear.current = false;
       void clearStash(workspaceId).catch(() => undefined);
     }
     if (shown !== hostSync.current.shown) {
-      await platform["workspace.shown"]({ workspaceId, moduleInstances: counts });
+      await platform["workspace.shown"]({ workspaceId, moduleInstances: counts, unsaved: isUnsaved });
       hostSync.current.shown = shown;
     }
     await workspaceWindowCommand({ kind: "changed" });
-  }, [workspaceId]);
+  }, [dirtyRef, workspaceId]);
+
+  const dirtyTail = useRef(Promise.resolve());
+  const syncDirty = useCallback(async (isUnsaved: boolean) => {
+    const run = async () => {
+      const current = ref.current;
+      if (!current || !hostSync.current.shown) return;
+      const counts = moduleInstances(current);
+      const effectiveUnsaved = dirtyRef?.current ?? isUnsaved;
+      const shown = JSON.stringify({ counts, unsaved: effectiveUnsaved });
+      if (shown === hostSync.current.shown) return;
+      await platformRuntime().platform["workspace.shown"]({ workspaceId, moduleInstances: counts, unsaved: effectiveUnsaved });
+      hostSync.current.shown = shown;
+    };
+    dirtyTail.current = dirtyTail.current.catch(() => undefined).then(run);
+    await dirtyTail.current;
+  }, [dirtyRef, workspaceId]);
 
   useEffect(() => {
     if (!workspace) return;
@@ -139,6 +184,7 @@ export function useWorkspaceFrameState(
 
   const flush = useCallback(async () => {
     if (!ref.current) return;
+    hostSync.current.next = null;
     await pushPresentation(live(ref.current));
   }, [live, pushPresentation]);
 
@@ -154,5 +200,5 @@ export function useWorkspaceFrameState(
     return () => window.removeEventListener("beforeunload", beforeUnload);
   }, [kernel]);
 
-  return { workspace, ref, commit, readers, live, flush };
+  return { workspace, ref, commit, readers, live, flush, syncDirty, rolledBackSaves };
 }

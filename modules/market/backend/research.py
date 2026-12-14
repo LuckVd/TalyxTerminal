@@ -29,8 +29,9 @@ from .routing import in_worker
 from .store import DocumentStore
 
 KINDS = ("actions", "factors", "members", "classification", "shares", "financials", "earnings_dates", "market_cap",
-         "categories")
-STORED = ("members", "classification", "shares", "financials", "earnings_dates", "market_cap", "categories")
+         "categories", "st", "dragon_tiger", "margin")
+STORED = ("members", "classification", "shares", "financials", "earnings_dates", "market_cap", "categories",
+          "st", "dragon_tiger", "margin")
 COLUMNS = {
     "actions": ("instrumentId", "exDate", "kind", "ratio", "amount", "currency", "recordDate", "payDate", "knownAt",
                 "sourceId"),
@@ -43,6 +44,12 @@ COLUMNS = {
     "earnings_dates": ("instrumentId", "date", "time", "epsEstimate", "epsActual", "knownAt"),
     "market_cap": ("instrumentId", "date", "value", "currency", "knownAt"),
     "categories": ("instrumentId", "category", "name", "knownAt"),
+    "st": ("instrumentId", "date", "isST", "knownAt"),
+    "dragon_tiger": ("instrumentId", "date", "code", "tradeId", "reason", "buyAmount", "sellAmount", "netAmount",
+                     "dealAmount", "close", "changePct", "turnoverRate", "buySeats", "sellSeats", "knownAt"),
+    "margin": ("instrumentId", "date", "code", "financingBalance", "financingBuy", "financingRepay", "financingNetBuy",
+               "lendingVolume", "lendingBalance", "lendingSell", "lendingRepay", "lendingNetSell", "totalBalance",
+               "knownAt"),
 }
 
 
@@ -50,6 +57,7 @@ class Research:
     def __init__(self, market):
         self.market = market
         self.documents = {kind: DocumentStore(market.root / "research", kind) for kind in (*STORED, "weights")}
+        self.on_financials_commit = None
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
 
     # ── sources and storage ─────────────────────────────────────────────────
@@ -61,6 +69,12 @@ class Research:
     def stored(self, instrument_id: str, kind: str) -> dict | None:
         return self.documents[kind].read(instrument_id)
 
+    def write_financials(self, instrument_id: str, document: dict) -> None:
+        """Synchronously write a financials document and notify ``on_financials_commit``."""
+        self.documents["financials"].write(instrument_id, document)
+        if self.on_financials_commit is not None:
+            self.on_financials_commit(instrument_id)
+
     async def _commit(self, instrument_id: str, kind: str, document: dict) -> None:
         """Keep this instrument's fetch lock until its accepted answer is on disk, even when the job is stopped."""
         writing = asyncio.create_task(in_worker(self.documents[kind].write, instrument_id, document))
@@ -71,6 +85,8 @@ class Research:
             except asyncio.CancelledError:
                 cancelled = True
         writing.result()
+        if kind == "financials" and self.on_financials_commit is not None:
+            self.on_financials_commit(instrument_id)
         if cancelled:
             raise asyncio.CancelledError
 
@@ -323,7 +339,8 @@ class Research:
         coverage.append({"instrumentId": f"market:{market}", "start": str(at) if doc else None,
                          "end": str(at) if doc else None,
                          "source": self.market.source_ref(doc["source"]) if doc else None, "problem": problem,
-                         "revision": doc["revision"] if doc else 0})
+                         "revision": doc["revision"] if doc else 0,
+                         "identityRevision": self.market.identity.identity_revision(market)})
         rows, unmapped = [], 0
         for row in (doc or {}).get("rows", []):
             if as_of is not None and int(row["knownAt"]) > as_of:
@@ -370,7 +387,8 @@ class Research:
         coverage.append({"instrumentId": instrument["instrumentId"], "start": str(have[0]) if have else None,
                          "end": str(have[-1]) if have else None,
                          "source": self.market.source_ref(source) if source else None, "problem": problem,
-                         "revision": sum(doc["revision"] for _day_, doc in docs if doc is not None)})
+                         "revision": sum(doc["revision"] for _day_, doc in docs if doc is not None),
+                         "identityRevision": self.market.identity.identity_revision(market)})
         codes = await in_worker(self.market.identity.codes, instrument["instrumentId"])
         snapshots = [(day, code_at(codes, day), doc) for day, doc in docs if doc is not None]
         rows = classification_history([(_snapshot_known(doc), (_snapshot_index(doc).get(code) if code else None))
@@ -401,7 +419,8 @@ class Research:
                         break
         coverage.append({"instrumentId": instrument["instrumentId"], "start": str(min(times)) if times else None,
                          "end": str(max(times)) if times else None, "source": source, "problem": problem,
-                         "revision": doc["revision"] if doc else 0})
+                         "revision": doc["revision"] if doc else 0,
+                         "identityRevision": self.market.identity.identity_revision(instrument["venueId"])})
         return doc
 
     async def _rows(self, instrument, kind, value, fill, environment, coverage, as_of, start, end, at) -> list[dict]:
@@ -465,7 +484,8 @@ class Research:
                              "start": str(doc["spans"][0][0]) if doc["spans"] else None,
                              "end": str(doc["spans"][-1][1]) if doc["spans"] else None,
                              "source": self.market.source_ref(doc["source"]) if doc["source"] else None,
-                             "problem": problem, "revision": revision})
+                             "problem": problem, "revision": revision,
+                             "identityRevision": self.market.identity.identity_revision(instrument["venueId"])})
             return out
         if kind == "classification" and (start is not None or end is not None or at is not None) \
                 and instrument["identityVersion"] == 2 and self._market_sources(instrument["venueId"], kind):

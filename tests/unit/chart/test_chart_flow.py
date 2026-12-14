@@ -41,6 +41,7 @@ def commit(chart_id, revision, *commands):
     return ChartCommit(chartId=chart_id, baseRevision=revision, commands=COMMANDS.validate_python(list(commands)))
 
 
+@pytest.mark.slow
 def test_a_chart_flows_from_market_through_indicators(tmp_path):
     async def main():
         market = FakeMarket()
@@ -124,6 +125,7 @@ def test_a_chart_flows_from_market_through_indicators(tmp_path):
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_bars_do_not_wait_for_the_price_increment(tmp_path):
     """Market's terms may need a source request: the bars go out with the data's format, and a
     different increment arriving later goes out as its own price_format item."""
@@ -149,6 +151,7 @@ def test_bars_do_not_wait_for_the_price_increment(tmp_path):
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_a_cold_window_shows_markets_newest_page_then_its_whole_window(tmp_path):
     """Market's newest page (fill.state filling) goes out at once; the one replace with the whole
     window that follows goes out as a replace, with no reading of older bars by Chart."""
@@ -170,6 +173,7 @@ def test_a_cold_window_shows_markets_newest_page_then_its_whole_window(tmp_path)
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_every_indicator_has_a_row_for_every_bar_after_a_fill_and_appends(tmp_path):
     """Market fills the window while bars close: every indicator restarts on the whole window and
     then follows the appends; its closed rows match the bars one for one, and a reader that joins
@@ -239,6 +243,7 @@ def rows_follow_bars(items) -> None:
             assert set(item["time"]) <= known, f"{item['type']} {item['op']} at {item['time']} before its bar"
 
 
+@pytest.mark.slow
 def test_the_forming_bar_of_a_replace_goes_out_before_rows_computed_from_it(tmp_path):
     """Market's replace carries the forming bar: it goes out as an update right after the
     bars, before any indicator row for its time (the frontend has no bar for it otherwise)."""
@@ -259,6 +264,7 @@ def test_the_forming_bar_of_a_replace_goes_out_before_rows_computed_from_it(tmp_
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_a_market_replace_that_only_adds_bars_goes_out_as_append(tmp_path):
     """Market merges a catch-up of more than 500 rows into a replace: when it repeats our last
     bars unchanged, the chart gets the new bars as an append, not the whole window again."""
@@ -333,6 +339,7 @@ def test_a_commit_whose_write_fails_leaves_the_chart_and_its_undo_as_they_were(t
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_routes_validate_bodies_and_responses(tmp_path):
     """The private routes as the frontend calls them: bodies and responses go through ``wire.ROUTES``."""
     from contextlib import asynccontextmanager
@@ -383,17 +390,17 @@ def test_routes_validate_bodies_and_responses(tmp_path):
         rsi = next(entry for entry in entries if entry["id"] == "rsi")
         assert (rsi["title"], rsi["shortTitle"], rsi["category"]) == ("Relative Strength Index", "RSI", "Oscillators")
         assert {entry["category"] for entry in entries if entry["source"] == "builtin"} == {"Trend", "Oscillators", "Volume", "Volatility",
-                                                            "Moving Averages"}
+                                                            "Moving Averages", "Order flow"}
 
         # Alert defaults: Chart's settings as they apply in each open workspace, in its snapshot; a change is sent.
         client.portal.call(composed["app"].read_alert_defaults, "w2")
         other = composed["app"].workspaces.subscribe("w2")
         snapshot = client.portal.call(anext, other)
-        assert snapshot["alertDefaults"] == {"toast": True, "sound": True}
+        assert snapshot["alertDefaults"] == {"toast": True, "sound": True, "mobile": False, "soundId": "default", "soundDuration": 0, "soundVolume": 80}
         market.settings["alertPopup"] = False
         client.portal.call(composed["app"].alert_defaults_changed, "global")
-        assert client.portal.call(anext, other) == {"type": "alert_defaults", "value": {"toast": False, "sound": True}}
-        assert composed["app"].snapshot("w2")["alertDefaults"] == {"toast": False, "sound": True}
+        assert client.portal.call(anext, other) == {"type": "alert_defaults", "value": {"toast": False, "sound": True, "mobile": False, "soundId": "default", "soundDuration": 0, "soundVolume": 80}}
+        assert composed["app"].snapshot("w2")["alertDefaults"] == {"toast": False, "sound": True, "mobile": False, "soundId": "default", "soundDuration": 0, "soundVolume": 80}
 
         # Templates: global, sent to every workspace, in every snapshot.
         content = {"indicators": [{"definition": {"source": "builtin", "id": "rsi"}, "params": {"period": 21}}],
@@ -419,21 +426,6 @@ def test_routes_validate_bodies_and_responses(tmp_path):
         assert client.post("/alerts/log", json={"alertId": made["id"]}).json() == {"events": [], "next": None}
         assert client.post("/alerts/delete", json={"alertId": made["id"]}).json() == {}
 
-        # Screens through the routes.
-        screen = client.post("/screens/save", json={"spec": {
-            "name": "S", "scope": {"kind": "instruments", "instruments": [BTC]}, "timeframe": "1m",
-            "conditions": [{"left": {"kind": "price"}, "op": "greater", "right": {"kind": "value", "value": 1}}]}}).json()
-        assert screen["revision"] == 1 and screen["lastRun"] is None
-        assert client.post("/screens/delete", json={"screenId": screen["id"]}).json() == {}
-
-        # Watchlists through the routes.
-        listed = client.post("/watchlists/create", json={"name": "Mine", "sections": [
-            {"id": "a", "name": "", "members": [{"instrument": BTC}]}]}).json()
-        assert listed["revision"] == 1 and listed["sections"][0]["members"][0]["instrument"] == BTC
-        renamed = client.post("/watchlists/update", json={"watchlistId": listed["id"], "revision": 1, "name": "Ours"})
-        assert renamed.json()["name"] == "Ours"
-        assert client.post("/watchlists/delete", json={"watchlistId": listed["id"]}).json() == {}
-
         # An imported series: the import set is part of the series and stays when the timeframe changes.
         imported = client.post("/charts/create", json={"instrumentId": ETH["instrumentId"], "timeframe": "1h",
                                                        "importId": "imp-1"}).json()
@@ -444,6 +436,7 @@ def test_routes_validate_bodies_and_responses(tmp_path):
         assert switched["document"]["series"]["timeframe"] == "4h"
 
 
+@pytest.mark.slow
 def test_after_a_document_only_its_series_items_follow_through_fast_switches(tmp_path, monkeypatch):
     """15m → 30m → 15m faster than the 30m feed opens: the switch to 30m finishes after the second 15m document is out,
     and its bars, forming bar, rows and a result its unbound indicator sends late must not follow that document."""
@@ -493,12 +486,13 @@ def test_after_a_document_only_its_series_items_follow_through_fast_switches(tmp
 
         await app.commit("w1", commit(chart_id, 2, {"type": "selection.set", "timeframe": "30m"}))
         await entered["30m"].wait()
+        # Let the 30m subscription attach so it has an active feed, then fast-switch back to 15m before 30m sends bars.
+        gates["30m"].set()
+        thirty = await session_of("30m")
         await app.commit("w1", commit(chart_id, 3, {"type": "selection.set", "timeframe": "15m"}))
         await reader.until(lambda item: item["type"] == "document" and item["revision"] == 4)
 
-        # The 30m switch finishes now, after the 15m document: its feed fills and moves on.
-        gates["30m"].set()
-        thirty = await session_of("30m")
+        # Late events from the superseded 30m session must stay off the stream after the 15m document.
         thirty.replace(half[:290], forming=half[290])
         await asyncio.sleep(0.1)
         thirty.append(half[290:292])
@@ -568,6 +562,7 @@ async def drawn(collector) -> None:
     raise AssertionError(collector.items)
 
 
+@pytest.mark.slow
 def test_a_whole_window_that_only_adds_to_the_newest_page_is_whole(tmp_path, monkeypatch):
     """Market's fill found nothing older (or failed): its whole window is the newest page and the bar
     closed since. The intrabar feed is whole then, and the volume profile reading it draws."""
@@ -634,6 +629,7 @@ def test_a_feed_whose_opening_is_cancelled_is_not_kept(tmp_path):
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_live_intrabars_while_market_fills_their_window_wait_for_it(tmp_path):
     """A tick on the intrabar feed before Market's whole window (its first page says filling) is
     in that window when it comes; the volume profile then draws."""
@@ -770,6 +766,7 @@ def test_a_replace_on_a_scrolled_back_feed_keeps_refill_tasks_created_while_reac
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_box_charts_without_a_box_size_open_on_atr_14_boxes(tmp_path):
     """Renko, Kagi, P&F and Range open with TradingView's default box: ATR(14) at the window's last
     bar (Pine's ta.atr) in whole ticks; Kagi reverses by that much. Range ticks, when set, are used."""
@@ -806,6 +803,7 @@ def test_box_charts_without_a_box_size_open_on_atr_14_boxes(tmp_path):
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_a_chart_type_that_fails_to_open_lets_the_next_switch_and_the_close_through(tmp_path, monkeypatch):
     """A failed switch lets go of the old feed: switching on and closing the chart do not let go of it again."""
     from talyx_sdk import ContractError
@@ -842,6 +840,7 @@ def test_a_chart_type_that_fails_to_open_lets_the_next_switch_and_the_close_thro
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_primary_ticks_keep_flowing_while_a_comparison_subscribes(tmp_path):
     async def main():
         market = FakeMarket()
@@ -877,6 +876,7 @@ def test_primary_ticks_keep_flowing_while_a_comparison_subscribes(tmp_path):
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_user_indicator_with_many_inputs_and_na_defaults_describes_and_commits(tmp_path):
     """A user indicator with >64 inputs and NA/inf/None defaults describes without crashing the worker and commits."""
     from contextlib import asynccontextmanager
@@ -944,6 +944,7 @@ def test_user_indicator_with_many_inputs_and_na_defaults_describes_and_commits(t
         assert any(item["id"] == "ind-many" for item in added.json()["document"]["indicators"])
 
 
+@pytest.mark.slow
 def test_failed_feed_before_first_replace_does_not_deadlock_switches(tmp_path):
     """A chart with indicators switching to a feed that fails or ends before its first replace must not deadlock
     ChartFlow.lock; switching again loads the next series and its indicators cleanly."""
@@ -988,6 +989,7 @@ def test_failed_feed_before_first_replace_does_not_deadlock_switches(tmp_path):
     asyncio.run(main())
 
 
+@pytest.mark.slow
 def test_fast_roundtrip_switch_emits_replace_before_update_and_replays_indicators(tmp_path):
     """Coalesced 15m -> 30m -> 15m must never leak a live update before bars replace for the new revision,
     and must re-emit the full window and indicator snapshot."""

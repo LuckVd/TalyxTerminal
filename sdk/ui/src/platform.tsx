@@ -23,6 +23,14 @@ output: CallRecord[]
 input: CatalogQuery
 output: (ModulesPage | ToolsPage | ActionDetail)
 }
+"ai.external_disconnect": {
+input: ExternalDisconnectInput
+output: ExternalDisconnectOutput
+}
+"ai.external_status": {
+input: Empty
+output: ExternalStatus
+}
 "ai.guide": {
 input: GuideQuery
 output: GuidePage
@@ -71,6 +79,18 @@ output: Empty
 input: Empty
 output: boolean
 }
+"network.proxy_configure": {
+input: ProxyConfigureInput
+output: ProxySettingsView
+}
+"network.proxy_read": {
+input: Empty
+output: ProxySettingsView
+}
+"network.test_proxy": {
+input: ProxyTestInput
+output: ProxyTestResult
+}
 "notifications.channels": {
 input: Empty
 output: Channel[]
@@ -99,12 +119,16 @@ output: Empty
 input: PanelId
 output: Empty
 }
+"panels.arrange": {
+input: PanelArrangeInput
+output: Panel
+}
 "panels.capture": {
-input: PanelId
+input: PanelCaptureInput
 output: PanelCapture
 }
 "panels.close": {
-input: PanelId
+input: PanelCloseInput
 output: Empty
 }
 "panels.list": {
@@ -116,7 +140,7 @@ input: PanelOpen
 output: PanelId
 }
 "panels.open_target": {
-input: PanelTarget
+input: PanelOpenTarget
 output: PanelId
 }
 "runs.calls": {
@@ -207,6 +231,10 @@ output: Empty
 input: WorkspaceInput
 output: string[]
 }
+"workspace.focus": {
+input: FocusWorkspaceInput
+output: FocusedWorkspace
+}
 "workspace.folder": {
 input: WorkspaceInput
 output: FolderOutput
@@ -227,8 +255,24 @@ output: SavedWorkspace
 input: OpenInput
 output: OpenRecord
 }
+"workspace.register_shell": {
+input: Empty
+output: Empty
+}
+"workspace.rename": {
+input: RenameWorkspaceInput
+output: RenamedWorkspace
+}
+"workspace.rollback_save": {
+input: RollbackSaveInput
+output: RollbackSaveOutput
+}
 "workspace.save": {
 input: SaveInput
+output: Saved
+}
+"workspace.save_current": {
+input: SaveCurrentInput
 output: Saved
 }
 "workspace.set_folder": {
@@ -250,6 +294,10 @@ item: ModulesChanged
 "stream:notifications.activated": {
 params: Empty
 item: Activated
+}
+"stream:notifications.banners": {
+params: Empty
+item: InAppBanner
 }
 "stream:settings.changes": {
 params: Empty
@@ -451,6 +499,39 @@ name: string
 type: string
 unit?: (string | null)
 }
+export interface ExternalDisconnectInput {
+sessionId: string
+}
+export interface ExternalDisconnectOutput {
+sessionId: string
+disconnected: boolean
+}
+export interface ExternalStatus {
+port: number
+unifiedUrl: string
+jsonConfig: string
+stdioCommand: string
+stdioArgs: string[]
+stdioJsonConfig: string
+workspaces: ExternalWorkspaceEndpoint[]
+sessions: ExternalSession[]
+}
+export interface ExternalWorkspaceEndpoint {
+workspaceId: string
+name: (string | null)
+url: string
+}
+export interface ExternalSession {
+sessionId: string
+client: string
+clientVersion?: (string | null)
+mode: ("unified" | "locked")
+workspaceId?: (string | null)
+workspaceName?: (string | null)
+workspaceOpen: boolean
+connectedAt: string
+lastActiveAt: string
+}
 export interface GuideQuery {
 module: string
 /**
@@ -550,9 +631,45 @@ export interface InstallInput {
  */
 path: string
 }
+export interface ProxyConfigureInput {
+mode: ("system" | "custom" | "direct")
+protocol?: (("http" | "socks5") | null)
+host?: (string | null)
+port?: (number | null)
+username?: (string | null)
+password?: (string | null)
+clearPassword?: boolean
+}
+export interface ProxySettingsView {
+mode: ("system" | "custom" | "direct")
+protocol: ("http" | "socks5")
+host: string
+port: number
+username: string
+passwordConfigured: boolean
+}
+export interface ProxyTestInput {
+url?: (string | null)
+mode?: (("system" | "custom" | "direct") | null)
+protocol?: (("http" | "socks5") | null)
+host?: (string | null)
+port?: (number | null)
+username?: (string | null)
+password?: (string | null)
+clearPassword?: boolean
+}
+export interface ProxyTestResult {
+ok: boolean
+mode: ("system" | "custom" | "direct")
+route?: (string | null)
+latencyMs?: (number | null)
+status?: (number | null)
+errorCode?: (("proxy_unreachable" | "proxy_auth_failed" | "timeout" | "config_error" | "network_error") | null)
+message: string
+}
 export interface Channel {
 id: string
-kind: ("telegram" | "feishu" | "discord")
+kind: ("telegram" | "feishu" | "discord" | "dingtalk" | "webhook")
 name: string
 enabled: boolean
 revision: number
@@ -560,6 +677,10 @@ revision: number
  * Whether its credentials are stored (they are never read back).
  */
 configured: boolean
+/**
+ * Names of stored credential fields for this channel (never their values).
+ */
+configuredCredentials?: string[]
 settings: {
 [k: string]: string
 }
@@ -580,25 +701,43 @@ operation: "save"
  */
 channelId: (string | null)
 expectedRevision: (number | null)
-kind: ("telegram" | "feishu" | "discord")
+kind: ("telegram" | "feishu" | "discord" | "dingtalk" | "webhook")
 name: string
 enabled: boolean
 settings: ChannelSettings
 /**
- * Left out to keep the stored ones.
+ * Left out to keep stored credentials; when editing the same kind, supplied fields merge onto stored ones.
  */
 credentials?: (ChannelCredentials | null)
+/**
+ * Optional credential fields to remove when editing (secret or headers).
+ */
+clearCredentials?: (("secret" | "headers")[] | null)
 }
 export interface ChannelSettings {
 /**
  * Telegram only: the chat the bot writes to.
  */
 chatId?: (string | null)
+/**
+ * DingTalk only: optional security keyword included in sent messages.
+ */
+keyword?: (string | null)
+/**
+ * Custom webhook only: optional JSON object template using {{title}}, {{body}}, {{text}}, {{producer}}, {{timestamp}}.
+ */
+template?: (string | null)
 }
 export interface ChannelCredentials {
 token?: (string | null)
 webhook?: (string | null)
 secret?: (string | null)
+/**
+ * Custom webhook only: optional HTTP request headers stored in Windows Credential Manager.
+ */
+headers?: ({
+[k: string]: string
+} | null)
 }
 export interface ChannelDelete {
 operation: "delete"
@@ -655,17 +794,29 @@ message: string
  * Where clicking it leads (notifications.activated reports the click).
  */
 navigation?: (Navigation | null)
+/**
+ * Suppress Windows' default notification sound.
+ */
+silent?: boolean
 }
 export interface PanelId {
 panelId: string
 }
-export interface PanelCapture {
-path: string
-bytes: number
-sha256: string
-}
-export interface Panels {
-panels: Panel[]
+export interface PanelArrangeInput {
+panelId: string
+op: ("move" | "resize" | "maximize" | "restore")
+/**
+ * For op='move': target panel to dock relative to; omit with a side direction to dock along the outer edge.
+ */
+referencePanelId?: (string | null)
+/**
+ * For op='move': 'left'|'right'|'top'|'bottom'|'within'. For op='resize': optional split axis hint.
+ */
+direction?: (("left" | "right" | "top" | "bottom" | "within") | null)
+/**
+ * For op='resize': target share (0.05-0.95) of the parent split along its axis.
+ */
+ratio?: (number | null)
 }
 export interface Panel {
 panelId: string
@@ -673,12 +824,47 @@ panelId: string
  * module.panel
  */
 type: string
+title: string
 active: boolean
 visible: boolean
+groupId: string
+/**
+ * Normalized 0-1 bounding box of the panel's group inside the workspace dock.
+ */
+rect?: (PanelRect | null)
+maximized: boolean
 /**
  * What the panel reports it shows (its module's own words), if it reports anything.
  */
 view?: unknown
+}
+export interface PanelRect {
+x: number
+y: number
+w: number
+h: number
+}
+export interface PanelCaptureInput {
+panelId: string
+/**
+ * Bring the workspace window to the foreground and activate the panel tab before capturing.
+ */
+activate?: boolean
+}
+export interface PanelCapture {
+path: string
+bytes: number
+sha256: string
+}
+export interface PanelCloseInput {
+panelId: string
+/**
+ * Close even if the panel reports unsaved changes (hard busy guards still refuse with conflict).
+ */
+force?: boolean
+}
+export interface Panels {
+panels: Panel[]
 }
 export interface PanelOpen {
 /**
@@ -686,6 +872,24 @@ export interface PanelOpen {
  */
 type: string
 state?: unknown
+position?: (PanelPosition | null)
+}
+export interface PanelPosition {
+/**
+ * Optional panel id to position relative to; omit with a side direction to dock along the outer workspace edge.
+ */
+referencePanelId?: (string | null)
+direction: ("left" | "right" | "top" | "bottom" | "within")
+}
+export interface PanelOpenTarget {
+module: string
+panelType: string
+objectId: string
+position?: (PanelPosition | null)
+/**
+ * When true (default), reuse an existing panel showing this target; set false to open a new panel.
+ */
+reuse?: boolean
 }
 export interface RunId {
 runId: string
@@ -879,13 +1083,24 @@ name?: (string | null)
 export interface Copied {
 snapshotId: string
 workspaceId: string
+name: string
 savedAt: string
 revision: string
-name: string
 }
 export interface DeleteInput {
 snapshotId: string
 expectedRevision?: (string | null)
+}
+export interface FocusWorkspaceInput {
+workspaceId: string
+/**
+ * Open the workspace in a separate desktop window instead of focusing it in the current window.
+ */
+newWindow?: boolean
+}
+export interface FocusedWorkspace {
+workspaceId: string
+hasWindow: boolean
 }
 export interface FolderOutput {
 workspaceId: string
@@ -924,6 +1139,8 @@ workspaceId: string
 name: (string | null)
 snapshotId: (string | null)
 presentation?: unknown
+hasWindow?: boolean
+unsaved?: (boolean | null)
 }
 export interface SnapshotId {
 snapshotId: string
@@ -953,6 +1170,42 @@ name?: (string | null)
  * What the window keeps for the workspace while it is open (its unsaved layout).
  */
 presentation?: unknown
+/**
+ * When a TALYX window is running, mount and bring this workspace to the front (skipped silently in headless runs).
+ */
+show?: boolean
+}
+export interface RenameWorkspaceInput {
+/**
+ * An open or saved workspace's id; defaults to the calling workspace when snapshotId is also omitted.
+ */
+workspaceId?: (string | null)
+/**
+ * A saved workspace's snapshotId to rename in place.
+ */
+snapshotId?: (string | null)
+name: string
+/**
+ * Optional saved revision to guard against concurrent edits.
+ */
+expectedRevision?: (string | null)
+}
+export interface RenamedWorkspace {
+workspaceId: string
+snapshotId: (string | null)
+name: string
+revision: (string | null)
+savedAt: (string | null)
+}
+export interface RollbackSaveInput {
+snapshotId: string
+revision: string
+}
+export interface RollbackSaveOutput {
+snapshotId: (string | null)
+revision: (string | null)
+savedAt: (string | null)
+name: (string | null)
 }
 export interface SaveInput {
 name: string
@@ -1004,8 +1257,15 @@ state?: unknown
 export interface Saved {
 snapshotId: string
 workspaceId: string
+name: string
 savedAt: string
 revision: string
+}
+export interface SaveCurrentInput {
+/**
+ * Optional name to save under; omit to keep the current workspace's name.
+ */
+name?: (string | null)
 }
 export interface SetFolderInput {
 workspaceId: string
@@ -1019,6 +1279,10 @@ workspaceId: string
 moduleInstances: {
 [k: string]: number
 }
+/**
+ * Whether the workspace currently has unsaved layout or panel changes.
+ */
+unsaved?: (boolean | null)
 }
 export interface ModulesChanged {
 version: number
@@ -1026,6 +1290,16 @@ version: number
 export interface Activated {
 id: string
 navigation: Navigation
+}
+export interface InAppBanner {
+id: string
+module: string
+moduleName: string
+workspaceId?: (string | null)
+title: string
+message: string
+createdAt: string
+navigation?: (Navigation | null)
 }
 export interface SettingsChange {
 module: string
@@ -1042,6 +1316,7 @@ sourceWorkspaceId?: (string | null)
 snapshotId?: (string | null)
 name?: (string | null)
 revision?: (string | null)
+savedAt?: (string | null)
 }
 export interface Windows {
 workspaces: WindowOf[]
@@ -1095,7 +1370,7 @@ action?: (string | null)
 }
 
 export const MODULE = "platform";
-export const ACTIONS = ["activity.list", "activity.stop", "ai.call", "ai.calls", "ai.catalog", "ai.guide", "catalog.implementations", "changes.list", "changes.revert", "modules.definitions", "modules.disable", "modules.enable", "modules.install", "modules.list", "modules.reload", "modules.uninstall", "network.pac_problem", "notifications.channels", "notifications.configure", "notifications.read_delivery", "notifications.send", "notifications.test", "notifications.toast", "panels.activate", "panels.capture", "panels.close", "panels.list", "panels.open", "panels.open_target", "runs.calls", "runs.end", "runs.start", "secrets.configured", "secrets.get", "secrets.set", "settings.read", "settings.reset", "settings.write", "storage.directories", "tasks.cancel", "tasks.get", "tasks.start", "updates.check", "updates.download", "updates.notes_seen", "updates.open", "updates.read", "workspace.close", "workspace.copy", "workspace.delete", "workspace.delete_preview", "workspace.folder", "workspace.list", "workspace.list_open", "workspace.load", "workspace.open", "workspace.save", "workspace.set_folder", "workspace.shown"] as const;
+export const ACTIONS = ["activity.list", "activity.stop", "ai.call", "ai.calls", "ai.catalog", "ai.external_disconnect", "ai.external_status", "ai.guide", "catalog.implementations", "changes.list", "changes.revert", "modules.definitions", "modules.disable", "modules.enable", "modules.install", "modules.list", "modules.reload", "modules.uninstall", "network.pac_problem", "network.proxy_configure", "network.proxy_read", "network.test_proxy", "notifications.channels", "notifications.configure", "notifications.read_delivery", "notifications.send", "notifications.test", "notifications.toast", "panels.activate", "panels.arrange", "panels.capture", "panels.close", "panels.list", "panels.open", "panels.open_target", "runs.calls", "runs.end", "runs.start", "secrets.configured", "secrets.get", "secrets.set", "settings.read", "settings.reset", "settings.write", "storage.directories", "tasks.cancel", "tasks.get", "tasks.start", "updates.check", "updates.download", "updates.notes_seen", "updates.open", "updates.read", "workspace.close", "workspace.copy", "workspace.delete", "workspace.delete_preview", "workspace.focus", "workspace.folder", "workspace.list", "workspace.list_open", "workspace.load", "workspace.open", "workspace.register_shell", "workspace.rename", "workspace.rollback_save", "workspace.save", "workspace.save_current", "workspace.set_folder", "workspace.shown"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = [] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

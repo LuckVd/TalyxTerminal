@@ -46,10 +46,13 @@ from .wire import DEFAULT_WINDOW, MAX_WINDOW
 
 LOG = logging.getLogger(__name__)
 COLUMNS = wire_bars.FIELDS
+ALL_COLUMNS = wire_bars.ALL_FIELDS
+RECONNECT_DELAYS = (2.0, 5.0, 10.0)
+TERMINAL_FEED_ERRORS = frozenset({"not_found", "unauthorized", "forbidden", "unsupported", "invalid_input"})
 
 
 def empty() -> dict:
-    return {name: [] for name in COLUMNS}
+    return {name: [] for name in ALL_COLUMNS}
 
 
 class Feed:
@@ -77,6 +80,7 @@ class Feed:
         self.task: asyncio.Task | None = None
         self.increment: str | None = None
         self.terms: asyncio.Task | None = None
+        self._terms_retried = False
         self.whole = asyncio.Event()  # Market's replace no longer says "filling", and the window reached back
         self.news = asyncio.Event()  # set (and renewed) at each replace and status: ``wait_whole`` looks again
         self._closed = False
@@ -96,6 +100,25 @@ class Feed:
         self.terms = asyncio.create_task(self.read_increment())
         await self.subscribe()
 
+    def _effective_increment(self, closes) -> str | None:
+        if self.increment is not None:
+            return self.increment
+        # Cold US/CN equity loads can arrive before Market caches a daily close for instruments_terms.
+        # Split-adjusted closes carry 4 decimals even when the security trades in $0.01 / ¥0.01 ticks.
+        if (self.instrument.get("assetClass") == "equity"
+                and str(self.instrument.get("venueId") or "").upper() in ("US", "CN")):
+            for raw in reversed(closes):
+                if raw is None:
+                    continue
+                try:
+                    val = float(raw)
+                except (TypeError, ValueError):
+                    continue
+                if val >= 1.0:
+                    return "0.01"
+                break
+        return None
+
     async def read_increment(self) -> None:
         try:
             self.increment = await self.hub.market.price_increment(self.instrument)
@@ -103,7 +126,8 @@ class Feed:
             LOG.warning("No price increment for %s: %s", self.key, error.message)
             return
         if self.ready.is_set():
-            changed = price_format(self.increment, self.columns["close"][-500:])
+            closes = self.columns["close"][-500:]
+            changed = price_format(self._effective_increment(closes), closes)
             if changed != self.price_format:
                 self.set_format(changed)
                 self.notify("on_format")
@@ -117,16 +141,63 @@ class Feed:
         self.subscription = await self.hub.market.subscribe(self.instrument, self.series, DEFAULT_WINDOW)
         self.task = asyncio.create_task(self.run())
 
+    async def _reconnect(self, problem: dict, start_attempt: int) -> tuple[bool, int, dict]:
+        """Try to re-subscribe an already-live feed after a transient stream drop."""
+        attempt = start_attempt
+        while attempt < len(RECONNECT_DELAYS):
+            delay = RECONNECT_DELAYS[attempt]
+            attempt += 1
+            await self.take({"type": "status", "state": "recovering", "problem": problem, "since": str(now_ms() * 1_000_000)})
+            await asyncio.sleep(delay)
+            if self._closed:
+                return False, attempt, problem
+            try:
+                self.subscription = await self.hub.market.subscribe(self.instrument, self.series, DEFAULT_WINDOW)
+                return True, attempt, problem
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001 -- bounded transient reconnect retries
+                LOG.warning("Series %s reconnect attempt %d failed: %s", self.key, attempt, error)
+                code = error.code if isinstance(error, ContractError) else "unavailable"
+                message = error.message if isinstance(error, ContractError) else t("That didn't go through")
+                problem = {"code": code, "message": message}
+                if code in TERMINAL_FEED_ERRORS:
+                    return False, len(RECONNECT_DELAYS), problem
+        return False, attempt, problem
+
     async def run(self) -> None:
-        try:
-            async for delivered in self.subscription:
-                await self.take(delivered)
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:  # noqa: BLE001 -- the chart shows why the series stopped
-            LOG.exception("Series %s stopped", self.key)
-            problem = {"code": getattr(error, "code", "unavailable"), "message": error.message if isinstance(error, ContractError) else t("That didn't go through")}
-            await self.take({"type": "status", "state": "failed", "problem": problem, "since": str(now_ms() * 1_000_000)})
+        attempt = 0
+        while not self._closed:
+            terminal = False
+            transient_error = False
+            problem: dict | None = None
+            try:
+                async for delivered in self.subscription:
+                    attempt = 0
+                    await self.take(delivered)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001 -- the chart shows why the series stopped
+                LOG.exception("Series %s stopped", self.key)
+                code = error.code if isinstance(error, ContractError) else "unavailable"
+                message = error.message if isinstance(error, ContractError) else t("That didn't go through")
+                problem = {"code": code, "message": message}
+                terminal = code in TERMINAL_FEED_ERRORS
+                transient_error = not terminal
+            if self._closed:
+                break
+            failed_already = self.status is not None and self.status["state"] == "failed"
+            if not failed_already and problem is None:
+                problem = {"code": "stream_ended", "message": t("Market data stream ended unexpectedly")}
+            if not failed_already and transient_error and self.ready.is_set() and problem is not None:
+                recovered, attempt, problem = await self._reconnect(problem, attempt)
+                if recovered:
+                    continue
+                if self._closed:
+                    break
+            if not failed_already and problem is not None:
+                await self.take({"type": "status", "state": "failed", "problem": problem, "since": str(now_ms() * 1_000_000)})
+            break
         self._ended = True
         self.renew()
 
@@ -176,18 +247,29 @@ class Feed:
         market = page["columns"]
         # Up to 10,000 rows of decimal text: parsed in a worker thread, not on the Host's event loop.
         columns = await asyncio.to_thread(wire_bars.columns, market)
-        whole = page["fill"]["state"] != "filling"
+        fill_state = page["fill"]["state"]
+        whole = fill_state not in ("filling", "failed")
+        if fill_state == "filling" and not columns["time"] and not page.get("forming"):
+            # Skip empty placeholder filling pages so indicators and charts don't recompute on 0 bars.
+            self.whole.clear()
+            self.renew()
+            return
         if self.ready.is_set() and whole == self.whole.is_set() and (kept := self.extended_by(columns)) is not None:
             # Market merged a catch-up into a replace: the bars we have stand, the new ones append.
             self.append_columns({name: values[kept:] for name, values in columns.items()})
             self.forming = wire_bars.row(page["forming"]) if page["forming"] else None
+            if self.forming is not None:
+                self.forming_seq += 1
             self.notify("on_forming")
             return
         self.columns = columns
         self.forming = wire_bars.row(page["forming"]) if page["forming"] else None
         if self.forming is not None:
             self.forming_seq += 1
-        self.set_format(price_format(self.increment, market["close"][-500:]))
+        self.set_format(price_format(self._effective_increment(market["close"][-500:]), market["close"][-500:]))
+        if whole and self.increment is None and not self._terms_retried and (self.terms is None or self.terms.done()):
+            self._terms_retried = True
+            self.terms = asyncio.create_task(self.read_increment())
         self.has_more_before = page["hasMoreBefore"]
         self.limit_reached = False
         if whole:
@@ -231,7 +313,11 @@ class Feed:
         overlap = len(old) - start
         if start == len(old) or overlap > len(new["time"]):
             return None
-        if any(self.columns[name][start:] != new[name][:overlap] for name in COLUMNS):
+        if any(
+            (self.columns[name][start:] if name in self.columns else [None] * overlap)
+            != (new[name][:overlap] if name in new else [None] * overlap)
+            for name in ALL_COLUMNS
+        ):
             return None
         return overlap
 
@@ -239,14 +325,37 @@ class Feed:
         self.append_columns(wire_bars.columns(market))
 
     def append_columns(self, added: dict) -> None:
-        last = self.columns["time"][-1] if self.columns["time"] else -1
+        prev_len = len(self.columns["time"])
+        last = self.columns["time"][-1] if prev_len else -1
         keep = [index for index, time in enumerate(added["time"]) if time > last]
-        for name in COLUMNS:
-            self.columns[name].extend(added[name][index] for index in keep)
+        if keep:
+            n_keep = len(keep)
+            first_idx = keep[0]
+            for name in ALL_COLUMNS:
+                col = self.columns.setdefault(name, [None] * prev_len)
+                src = added.get(name)
+                if src is None:
+                    if n_keep == 1:
+                        col.append(None)
+                    else:
+                        col.extend([None] * n_keep)
+                elif n_keep == 1:
+                    col.append(src[first_idx])
+                else:
+                    col.extend(src[index] for index in keep)
         if self.forming is not None and self.columns["time"] and self.forming["time"] <= self.columns["time"][-1]:
             self.forming = None
         if keep:
-            self.notify("on_appended", len(keep))
+            drop = len(self.columns["time"]) - self.cap
+            if drop > 0:
+                for name in ALL_COLUMNS:
+                    if name in self.columns:
+                        del self.columns[name][:drop]
+                self.has_more_before = True
+                self.limit_reached = True
+                if self.start is not None and self.columns["time"]:
+                    self.start = self.columns["time"][0]
+            self.notify("on_appended", min(len(keep), len(self.columns["time"])))
 
     async def extend(self, *, to: int | None = None, bars: int | None = None) -> dict:
         """Older bars from Market until the window starts at or before ``to`` or grew by ``bars``,
@@ -265,7 +374,7 @@ class Feed:
             if not older["time"]:
                 self.has_more_before = False
                 break
-            for name in COLUMNS:
+            for name in ALL_COLUMNS:
                 self.columns[name][:0] = older[name]
             loaded += len(older["time"])
             self.has_more_before = page["hasMoreBefore"]
@@ -296,16 +405,16 @@ class Feed:
         times = self.columns["time"]
         if times and times[0] <= end:  # the window still reaches the span (Market's replace may have moved it on)
             low, high = bisect_left(times, start), bisect_left(times, end)
-            rows = {times[index]: tuple(self.columns[name][index] for name in COLUMNS) for index in range(low, high)}
-            rows.update((time, tuple(found[name][index] for name in COLUMNS)) for index, time in enumerate(found["time"])
+            rows = {times[index]: tuple(self.columns[name][index] for name in ALL_COLUMNS) for index in range(low, high)}
+            rows.update((time, tuple(found[name][index] for name in ALL_COLUMNS)) for index, time in enumerate(found["time"])
                         if start <= time < end)
             if len(rows) > high - low:
                 merged = [rows[time] for time in sorted(rows)]
-                for position, name in enumerate(COLUMNS):
+                for position, name in enumerate(ALL_COLUMNS):
                     self.columns[name][low:high] = [row[position] for row in merged]
                 drop = len(self.columns["time"]) - self.cap
                 if drop > 0:
-                    for name in COLUMNS:
+                    for name in ALL_COLUMNS:
                         del self.columns[name][:drop]
                 if not low:
                     self.has_more_before = page["hasMoreBefore"]
@@ -320,10 +429,10 @@ class Feed:
         return result
 
     async def retry(self) -> None:
-        """Market stops a failed series; the user's retry subscribes again, as it does one still not live after 30 s
-        (the chart then offers Retry: a connection through a proxy node switched away)."""
+        """Market stops a failed series; the user's retry subscribes again, as it does one whose stream ended
+        or is still not live after 30 s (the chart then offers Retry: a connection through a proxy node switched away)."""
         state = self.status["state"] if self.status is not None else None
-        if state == "failed" or state in ("connecting", "recovering") and now_ms() - self.status["since"] >= 30_000:
+        if self._ended or state == "failed" or state in ("connecting", "recovering") and now_ms() - self.status["since"] >= 30_000:
             await self.close_subscription()
             self.status = None
             await self.subscribe()
@@ -336,18 +445,27 @@ class Feed:
                 LOG.exception("Feed %s listener %s failed on %s", self.key, type(listener).__name__, event)
 
     async def close_subscription(self) -> None:
-        if self.task is not None:
-            self.task.cancel()
-        if self.subscription is not None:
-            await self.subscription.close()
+        task, self.task = self.task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        sub, self.subscription = self.subscription, None
+        if sub is not None:
+            await sub.close()
 
     async def close(self) -> None:
         self._closed = True
         self.renew()
-        if self.terms is not None:
+        pending = []
+        if self.terms is not None and not self.terms.done():
             self.terms.cancel()
-        for task in self.refills:
-            task.cancel()
+            pending.append(self.terms)
+        for task in list(self.refills):
+            if not task.done():
+                task.cancel()
+                pending.append(task)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         await self.close_subscription()
 
 
@@ -588,45 +706,58 @@ class Hub:
             base = await self.take(instrument, series, window_of, None, MAX_WINDOW, "candles", None)
             try:
                 projected_key = f"{key}|{chart_type}|" + ",".join(f"{k}={projection[k]}" for k in sorted(projection))
-                async with self.locks.setdefault(projected_key, asyncio.Lock()):
-                    feed = self.feeds.get(projected_key)
-                    if feed is None:
-                        if not await base.wait_ready():
-                            problem = (base.status or {}).get("problem") or {}
-                            raise ContractError(problem.get("code", "unavailable"),
-                                                problem.get("message") or t("That didn't go through"), execution="failed")
-                        feed = self.feeds[projected_key] = ProjectedFeed(self, projected_key, base, chart_type,
-                                                                         projection)
-                        await feed.open()  # holds the base from now on
+                lock = self.locks.setdefault(projected_key, asyncio.Lock())
+                try:
+                    async with lock:
+                        feed = self.feeds.get(projected_key)
+                        if feed is None:
+                            if not await base.wait_ready():
+                                problem = (base.status or {}).get("problem") or {}
+                                raise ContractError(problem.get("code", "unavailable"),
+                                                    problem.get("message") or t("That didn't go through"), execution="failed")
+                            feed = self.feeds[projected_key] = ProjectedFeed(self, projected_key, base, chart_type,
+                                                                             projection)
+                            await feed.open()  # holds the base from now on
+                            feed.users += 1
+                            return feed
                         feed.users += 1
-                        return feed
-                    feed.users += 1
+                finally:
+                    if projected_key not in self.feeds and self.locks.get(projected_key) is lock and not lock.locked():
+                        self.locks.pop(projected_key, None)
             except BaseException:
                 await self.release(base)
                 raise
             await self.release(base)  # the projected feed holds it already
             return feed
-        async with self.locks.setdefault(key, asyncio.Lock()):
-            feed = self.feeds.get(key)
-            if feed is None:
-                feed = Feed(self, key, instrument, series, None, cap, reach=start)
-                if window_of:
-                    standard = self.feeds.get(series["seriesId"])
-                    if standard is not None and standard.ready.is_set():
-                        feed.start = standard.columns["time"][0] if standard.columns["time"] else None
-                try:
-                    await feed.open()
-                except BaseException:
-                    await feed.close()
-                    raise
-                self.feeds[key] = feed
-            feed.users += 1
-            return feed
+        lock = self.locks.setdefault(key, asyncio.Lock())
+        try:
+            async with lock:
+                feed = self.feeds.get(key)
+                if feed is None:
+                    feed = Feed(self, key, instrument, series, None, cap, reach=start)
+                    if window_of:
+                        standard = self.feeds.get(series["seriesId"])
+                        if standard is not None and standard.ready.is_set():
+                            feed.start = standard.columns["time"][0] if standard.columns["time"] else None
+                    try:
+                        await feed.open()
+                    except BaseException:
+                        await feed.close()
+                        raise
+                    self.feeds[key] = feed
+                feed.users += 1
+                return feed
+        finally:
+            if key not in self.feeds and self.locks.get(key) is lock and not lock.locked():
+                self.locks.pop(key, None)
 
     async def release(self, feed: Feed | ProjectedFeed) -> None:
         feed.users -= 1
         if feed.users == 0 and self.feeds.get(feed.key) is feed:
             del self.feeds[feed.key]
+            lock = self.locks.get(feed.key)
+            if lock is not None and not lock.locked():
+                self.locks.pop(feed.key, None)
             await feed.close()
 
     async def close(self) -> None:
@@ -634,3 +765,4 @@ class Hub:
             if isinstance(feed, Feed):
                 await feed.close()
         self.feeds.clear()
+        self.locks.clear()

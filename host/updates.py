@@ -116,9 +116,10 @@ class _UpdateTransport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request):
         route = await asyncio.to_thread(system_route, str(request.url))
-        if route.proxy not in self.transports:
-            self.transports[route.proxy] = httpx.AsyncHTTPTransport(proxy=route.proxy, trust_env=False)
-        return await self.transports[route.proxy].handle_async_request(request)
+        key = (route.proxy, route.username, route.password)
+        if key not in self.transports:
+            self.transports[key] = httpx.AsyncHTTPTransport(proxy=route.auth_url, trust_env=False)
+        return await self.transports[key].handle_async_request(request)
 
     async def aclose(self):
         for transport in self.transports.values():
@@ -175,8 +176,35 @@ class Updates:
                     self.refused, self.get_full = str(found["version"]), True
                     write_json_atomic(refused, {"version": self.refused})
                 elif wanted is not None and wanted > release(current):
-                    self.state["problem"] = self.install_problem = t("The update to {version} did not install (its installer ended with code {code}); this is still {current}.",
-                                              version=found["version"], code=found["code"], current=current)
+                    raw_error = found.get("error")
+                    detail = " ".join(raw_error.split())[:200] if isinstance(raw_error, str) and raw_error.strip() else ""
+                    if found["code"] not in (0, REFUSED) and detail:
+                        log.warning(
+                            "The update to %s did not install (code %s): %s",
+                            found["version"],
+                            found["code"],
+                            detail,
+                        )
+                        self.state["problem"] = self.install_problem = t(
+                            "The update to {version} did not install (its installer ended with code {code}: {error}); this is still {current}.",
+                            version=found["version"],
+                            code=found["code"],
+                            error=detail,
+                            current=current,
+                        )
+                    else:
+                        if found["code"] != 0:
+                            log.warning(
+                                "The update to %s did not install (code %s)",
+                                found["version"],
+                                found["code"],
+                            )
+                        self.state["problem"] = self.install_problem = t(
+                            "The update to {version} did not install (its installer ended with code {code}); this is still {current}.",
+                            version=found["version"],
+                            code=found["code"],
+                            current=current,
+                        )
             except (OSError, ValueError, KeyError, TypeError):
                 log.warning("Unreadable installer result %s", result)
             result.unlink(missing_ok=True)
@@ -338,14 +366,20 @@ class Updates:
                         raise ValueError(f"HTTP {response.status_code}")
                     length = int(response.headers.get("content-length") or 0)
                     progress = {**progress, "received": have, "total": have + length if length else asset["size"]}
-                    with part.open(mode) as out:
+                    out = await asyncio.to_thread(part.open, mode)
+                    try:
+                        def _write_and_hash(data: bytes) -> None:
+                            out.write(data)
+                            digest.update(data)
+
                         async for chunk in response.aiter_bytes(1 << 20):
-                            out.write(chunk)
-                            digest.update(chunk)
+                            await asyncio.to_thread(_write_and_hash, chunk)
                             progress = {**progress, "received": progress["received"] + len(chunk)}
                             if time.monotonic() - last >= PROGRESS_SECONDS:
                                 last = time.monotonic()
                                 self._set(download=progress)
+                    finally:
+                        await asyncio.to_thread(out.close)
         except (httpx.HTTPError, ValueError, OSError) as exc:
             # What arrived is kept: trying again goes on from there.
             log.info("The download of %s stopped: %s", version, exc)
@@ -356,15 +390,15 @@ class Updates:
             return
         found = digest.hexdigest()
         if found != asset["sha256"]:
-            part.unlink()
+            await asyncio.to_thread(part.unlink)
             log.warning("The installer of %s does not match its checksum: %s, expected %s", version, found, asset["sha256"])
             self._set(download={**progress, "state": "failed", "problem": t(
                 "The downloaded installer does not match the SHA-256 checksum GitHub publishes for it (expected {expected}, got {found}), "
                 "so it was deleted and not installed. Try again; if it happens again, get the installer from the release page.",
                 expected=asset["sha256"][:12] + "…", found=found[:12] + "…")})
             return
-        part.replace(target)
-        write_text_atomic(self.folder / f"notes-{version}.md", latest["notes"], encoding="utf-8")   # shown once it runs
+        await asyncio.to_thread(part.replace, target)
+        await asyncio.to_thread(write_text_atomic, self.folder / f"notes-{version}.md", latest["notes"], encoding="utf-8")   # shown once it runs
         self._set(download={**progress, "state": "ready", "path": str(target)})
 
     async def changes(self) -> AsyncIterator[dict]:

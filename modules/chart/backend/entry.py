@@ -5,14 +5,15 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
+from pydantic import Field
 from talyx_sdk import ContractError
 from talyx_sdk.declare import Module
 from talyx_sdk.i18n import t
 from talyx_sdk.process import Call, Context
 
-from . import actions, authoring, changes, exports, object_actions, research
+from . import actions, authoring, changes, exports, migration, object_actions, research
 from . import models as m
 from . import wire as w
 from .app import ChartApp
@@ -34,6 +35,22 @@ module.setting("alertPopup", bool, True, title="Show popup", group="New alerts",
                description="Whether a new alert starts with a desktop popup; each alert can change it.")
 module.setting("alertSound", bool, True, title="Play sound", group="New alerts",
                description="Whether a new alert starts with a sound; each alert can change it.")
+module.setting("alertMobile", bool, True, title="Push via channels", group="New alerts",
+               description="Whether a new alert pushes to notification channels when at least one channel is enabled; each alert can change it.")
+module.setting("alertSoundId", Literal["default", "chime", "bell", "pulse", "ping"], "default",
+               title="Alert sound", group="New alerts",
+               description="Default sound played when an alert fires; each alert can pick a built-in or custom sound.",
+               options={"default": "Default", "chime": "Chime", "bell": "Bell", "pulse": "Pulse", "ping": "Ping"})
+module.setting("alertSoundDuration", Annotated[int, Field(ge=0, le=60)], 0,
+               title="Sound duration (seconds)", group="New alerts",
+               description="How long the alert sound plays (0 plays once; 1–60 loops for that many seconds).")
+module.setting("alertSoundVolume", Annotated[int, Field(ge=0, le=100)], 80,
+               title="Sound volume (%)", group="New alerts",
+               description="Alert sound volume from 0 to 100 without changing the system volume.")
+module.setting("wheelZoomSensitivity", Annotated[float, Field(ge=0.1, le=3.0)], 1.0,
+               title="Wheel zoom sensitivity", group="Chart",
+               description="How fast the mouse wheel zooms the chart: 1 is the standard speed, lower is slower. "
+                           "Values are kept between 0.1 and 3.0.")
 
 module.implement("developer.document_source", "indicator-docs", actions={"read": authoring.read, "write": authoring.write})
 module.implement("developer.development_support", "indicators", actions={"invoke": authoring.invoke})
@@ -71,8 +88,14 @@ async def alert_fired(params: m.AlertFilter, call: Call, cursor=None) -> AsyncIt
 async def start(ctx: Context) -> None:
     global app
     directories = await ctx.platform.storage()
-    app = ChartApp(ctx, Path(directories["dataDir"]), Path(directories["userDir"]) / "indicators")
+    app = ChartApp(
+        ctx,
+        Path(directories["dataDir"]),
+        Path(directories["userDir"]) / "indicators",
+        Path(directories["userDir"]) / "module-files" / "chart" / "sounds",
+    )
     app.warm()  # the Pine worker pool and the catalog, before the frontend asks
+    await migration.start_migration(app)
     # subscribed before the open workspaces are listed, so one opening in between is not missed
     changes = await ctx.subscribe("platform.workspace.changes")
     for workspace in await ctx.platform.open_workspaces():
@@ -118,12 +141,12 @@ def routes(ctx: Context):
 async def read_chart(input: m.ReadChartInput, call: Call) -> Answer:
     """Read the workspace's charts: what the user sees. view=list: every chart (chartId, symbol, timeframe, chart
     type, revision, saved, Market's data status while it is open, how many indicators, drawings and comparisons).
-    view=one: one chart's panes, indicators (id, name, params, pane), comparisons and the drawings shown now (tool,
-    points with ISO-8601 UTC times and prices, text), 50 drawings per page (nextCursor). The chart's bars and indicator
-    values come from read_data with its chartId; change a chart with write_chart at its revision. The current view
-    resource names the chart on screen. view=layer with chartId and layerId returns the saved research layer or its JSON FileRef.
+    view=one: one chart's panes, canUndo, canRedo, replay state, indicators (id, name, params, pane, live error and
+    outputs), comparisons and drawings shown now (tool, points with ISO-8601 UTC times and prices, text), 50 drawings
+    per page (nextCursor). Bars and indicator values come from read_data; change a chart with write_chart at its
+    revision. view=layer with chartId and layerId returns the saved research layer or its JSON FileRef.
     view=workspace reads alert defaults and engine/storage health.
-    view=templates lists global templates, or reads one including content by templateId. Example: {"view":"one","chartId":"chart-1a2b"}."""
+    view=templates lists global templates, or reads one including content by templateId."""
     return await actions.read_chart(app, _value(input), call)
 
 
@@ -150,28 +173,46 @@ async def read_data(input: m.ReadDataInput, call: Call) -> Answer:
     "create": {"effects": ["write"]},
     "edit": {"effects": ["write"], "target": "operation.chartId"},
     "remove": {"effects": ["delete"], "target": "operation.chartId"},
+    "delete": {"effects": ["delete"], "target": "operation.chartId"},
+    "undo": {"effects": ["write"], "target": "operation.chartId"},
+    "redo": {"effects": ["write"], "target": "operation.chartId"},
 }}, errors=["not_found", "invalid_input", "conflict", "too_large"],
                examples=[{"operation": {"op": "create", "symbol": "AAPL", "timeframe": "1d", "indicators": [{"name": "sma", "params": {"period": 200}}, {"name": "rsi", "params": {"period": 14}}]}},
                          {"operation": {"op": "edit", "chartId": "chart-1a2b", "baseRevision": 7, "changes": [{"kind": "indicator", "name": "ema", "params": {"period": 50}}]}}])
 async def write_chart(input: m.WriteChartInput, call: Call) -> m.ChartChangeResult:
-    """op=create makes a new chart {symbol, timeframe, indicators [{name, params}]} (names and params from
-    read_indicator; oscillators get their own pane) and returns its chartId, revision and openTarget; show it with
-    platform.panels.open_target. Other ops change a chart at the revision you read (baseRevision; a stale one fails
-    with conflict and the current revision). op=edit applies changes in order, adding or changing only: kind=selection {symbol, timeframe,
-    priceBasis, adjustment}; kind=chart_type {chartType}; kind=indicator {name (from read_indicator),
-    params, paneId, label, visible} adds one, or with the id of one on the chart changes it; new oscillators get
-    their own pane; kind=drawing {tool, points [{time ISO-8601, price}], text, style, settings, label, locked, visible} adds one
-    (tools: trendline, ray, extended_line, hline, horizontal_ray, vline, rect, parallel_channel, fib, text, note,
-    arrow_marker, long_position, short_position, path, ...), or with an id changes it; kind=comparison {symbol,
-    scale, color} adds another symbol, or with an id changes it. op=remove deletes indicators, drawings or
-    comparisons or layers by id. For research snapshots create with layers:[ResearchLayer]; an existing chart with a
-    matching layer id is reused. kind=layer {layer} adds or replaces a snapshot by id. The change is on the user's undo stack. Returns the
-    new revision and the ids of what was added. Create accepts importId or copyOf alone. For panel edits use
-    commands instead of changes, with the panel's type and fields (times in epoch milliseconds). Examples:
-    [{type:"display.update",patch:{timeZone:"UTC"}},{type:"pane.update",id:"price",height:4}].
-    Use op=remove for a batch containing deletion or drawings.replace/indicators.replace. See the Chart guide."""
+    """op=create makes a new chart {symbol, timeframe, chartType?, priceBasis?, adjustment?, indicators [{name, params}]}
+    (oscillators get their own pane) and returns chartId, revision and openTarget; show it with platform.panels.open_target.
+    op=edit applies changes at baseRevision (adding or changing selection, chart_type, indicator, drawing, comparison, layer).
+    op=remove deletes indicators, drawings, comparisons or layers by id at baseRevision.
+    op=delete deletes a chart document and closes its slot in mounted panels.
+    op=undo / op=redo steps a chart's undo stack. Create also accepts layers:[ResearchLayer|FileRef], importId or copyOf alone.
+    For panel edits pass commands instead of changes (see editing guide)."""
     with changes.recording(call):
         return await actions.write_chart(app, _value(input), call)
+
+
+@module.action(effects=["write"], errors=["not_found", "invalid_input", "ui_required", "unavailable"],
+               examples=[{"arrangement": "2h", "sync": {"symbol": True, "crosshair": True}}])
+async def manage_panel(input: m.ManagePanelInput, call: Call) -> m.PanelLayoutState:
+    """Manage a mounted Chart panel's multi-chart grid, slot charts, active chart, layout sync switches, chart locks,
+    DOM ladder and right rail panel. Omit panelId to target the workspace's open Chart panel. Returns the updated layout."""
+    return await actions.manage_panel(app, _value(input), call)
+
+
+@module.action(effects=["write"], target="chartId", errors=["not_found", "invalid_input", "ui_required", "unavailable"],
+               examples=[{"chartId": "chart-1a2b", "op": "goto_time", "at": "2026-01-15T12:00:00Z"}])
+async def navigate_chart(input: m.NavigateChartInput, call: Call) -> m.NavigateChartResult:
+    """Navigate an open chart's viewport: goto_time {at} centers on a timestamp (ISO-8601 or epoch ms), goto_range
+    {from, to?} zooms a time range, jump_latest anchors to the newest bar, reset_view resets spacing and auto-scale,
+    and set_auto_scale {autoScale} toggles price auto-scale. Returns the resulting visible range."""
+    return await actions.navigate_chart(app, _value(input), call)
+
+
+@module.action(effects=["write"], target="chartId", errors=["not_found", "invalid_input", "unavailable"],
+               examples=[{"chartId": "chart-1a2b"}])
+async def retry_indicator(input: m.RetryIndicatorInput, call: Call) -> m.RetryIndicatorResult:
+    """Recompute one indicator instance (instanceId) or all indicators on an open chart."""
+    return await actions.retry_indicator(app, _value(input), call)
 
 
 @module.action(effects=["write"], errors=["not_found", "unavailable", "invalid_input"],
@@ -229,11 +270,10 @@ async def write_template(input: m.WriteTemplate, call: Call) -> Answer:
 @module.action(effects=["read"], errors=["not_found", "invalid_input", "too_large"],
                examples=[{"view": "one", "name": "rsi"}])
 async def read_indicator(input: m.ReadIndicatorInput, call: Call) -> Answer:
-    """The indicator library. view=list: built-in and the user's indicators (name, source builtin or user, title,
-    short title, category, overlay), filter by query, category or source, 100 per page. view=one: one indicator's
-    description, inputs (id, type, default, bounds, options), alert conditions and, for the user's, whether it loads
-    (error, line) and its code's file uri. Output ids appear as read_data columns. Example:
-    {"view":"one","name":"rsi"}."""
+    """The indicator library. view=list: built-in and user indicators (name, source, title, shortTitle, category,
+    overlay), filter by query, category or source, 100 per page. view=one: description, visibleRange, inputs, outputs,
+    alertConditions, load error/line, and user file uri. Pass includeSource=true (and optional file for multi-file
+    folders) to read sourceCode and list folder files directly for both built-in and user indicators."""
     return await actions.read_indicator(app, _value(input), call)
 
 
@@ -241,15 +281,14 @@ async def read_indicator(input: m.ReadIndicatorInput, call: Call) -> Answer:
     "create": {"effects": ["write", "code"]},
     "update": {"effects": ["write", "code"], "target": "operation.name"},
     "delete": {"effects": ["delete"], "target": "operation.name"},
+    "reload": {"effects": ["write"]},
 }}, errors=["not_found", "invalid_input", "conflict"],
                examples=[{"operation": {"op": "create", "name": "distance.py", "content": "\"\"\"@pyne\"\"\"\nfrom pynecore.lib import close, plot, script, ta\n\n@script.indicator(\"Distance from MA\", overlay=False)\ndef main():\n    plot(close - ta.sma(close, 50), \"Distance\")\n"}}])
 async def write_indicator(input: m.WriteIndicatorInput, call: Call) -> m.IndicatorWritten:
-    """Save one of the user's indicators and check it, as Chart's editor does (how to write one: the indicators doc,
-    platform.ai.guide {module:"chart", topic:"indicators"}). op=create writes a new file, op=update replaces a file's
-    whole text, op=delete removes an indicator. name is the file in the user's indicators folder: chan.py, or
-    chan/main.py and chan/helpers.py for an indicator of several files (named chan). Returns the indicator's name and
-    check: how Chart loads it now (title, overlay, inputs, alert conditions; error and line when it does not load).
-    Fix the error and update until it loads, then add it to a chart with write_chart by that name."""
+    """Save a user indicator and run static AST pre-check + load check + 80-bar synthetic smoke run (guide:
+    platform.ai.guide {module:"chart", topic:"indicators"}). op=create writes a new file, op=update replaces a file,
+    op=delete removes an indicator, op=reload hot-reloads the catalog and open charts. Works even without Developer.
+    Returns check with title, overlay, inputs, outputs, allNaOutputs, warnings, smokeRun, and error/line."""
     return await actions.write_indicator(app, _value(input), call)
 
 
@@ -267,9 +306,11 @@ async def read_alert(input: m.ReadAlertInput, call: Call) -> Answer:
 @module.action(effects={"path": "operation.op", "branches": {
     "create": {"effects": ["write"]},
     "update": {"effects": ["write"], "target": "operation.alertId"},
+    "update_latest": {"effects": ["write"], "target": "operation.alertId"},
     "pause": {"effects": ["write"], "target": "operation.alertId"},
     "resume": {"effects": ["write"], "target": "operation.alertId"},
     "delete": {"effects": ["delete"], "target": "operation.alertId"},
+    "clear_log": {"effects": ["delete"]},
 }}, errors=["not_found", "invalid_input", "conflict"],
                examples=[{"operation": {"op": "create", "target": {"symbol": "okx:BTC/USDT", "timeframe": "1h"}, "conditions": [{"left": {"kind": "price"}, "op": "crossing_up", "right": {"kind": "value", "value": 100000}}]}},
                          {"operation": {"op": "update", "alertId": "<alertId>", "revision": 2, "frequency": "once_per_bar_close"}}])
@@ -280,67 +321,17 @@ async def write_alert(input: m.WriteAlertInput, call: Call) -> Answer:
     price, indicator, drawing (a chart's drawing; not on watchlists), value; channel ops take a
     channel drawing or right and right2; moving ops take left, amount and bars; triggered takes an alertcondition.
     frequency once (default), once_per_bar, once_per_bar_close, once_per_minute. op=update at its revision merges:
-    the fields given replace, null clears an optional one, the rest stay; op=pause, op=resume (also retries a failed
-    one) at its revision; op=delete."""
+    the fields given replace, null clears an optional one, the rest stay; op=update_latest switches an outdated alert
+    to the latest on-disk indicator versions; op=pause, op=resume (also retries a failed one) at its revision;
+    op=delete; op=clear_log clears the workspace alert log (or one firingId)."""
     with changes.recording(call):
         return await object_actions.write_alert(app, _value(input), call)
-
-
-@module.action(effects=["read"], errors=["not_found", "invalid_input", "too_large"],
-               examples=[{"view": "list"}])
-async def read_watchlist(input: m.ReadWatchlistInput, call: Call) -> Answer:
-    """The workspace's watchlists. view=list: name, revision and sections. view=one: members in order with their
-    section and current quote (price, change and percent with its basis, delayed, as of), 50 per page. Example:
-    {"view":"one","watchlistId":"wl-1a2b"}."""
-    return await object_actions.read_watchlist(app, _value(input), call)
-
-
-@module.action(effects={"path": "operation.op", "branches": {
-    "create": {"effects": ["write"]},
-    "update": {"effects": ["write"], "target": "operation.watchlistId"},
-    "delete": {"effects": ["delete"], "target": "operation.watchlistId"},
-}}, errors=["not_found", "invalid_input", "conflict"],
-               examples=[{"operation": {"op": "create", "name": "Banks", "sections": [{"name": "US", "symbols": ["JPM", "BAC", "WFC", "C"]}]}},
-                         {"operation": {"op": "update", "watchlistId": "wl-1a2b", "revision": 3, "add": [{"symbol": "okx:ETH/USDT"}]}}])
-async def write_watchlist(input: m.WriteWatchlistInput, call: Call) -> Answer:
-    """Create and change watchlists (at most 200 symbols each). op=create {name, sections [{name, symbols}]};
-    op=update at its revision: name, sections (replaces all), add [{symbol, section}] (a new section name creates
-    it), remove [symbol]; op=delete. Symbols as Market writes them (okx:BTC/USDT, AAPL, 600519.SH)."""
-    with changes.recording(call):
-        return await object_actions.write_watchlist(app, _value(input), call)
-
-
-@module.action(effects=["read"], errors=["not_found", "invalid_input", "too_large"],
-               examples=[{"view": "list"}])
-async def read_screen(input: m.ReadScreenInput, call: Call) -> Answer:
-    """The workspace's screens. view=list: name, scope, timeframe, conditions and the last run (state, done of total,
-    how many matched). view=one: the last run's rows (symbol, matched, the values compared, bar time, error),
-    matchedOnly to keep matches, 50 per page. Example: {"view":"one","screenId":"sc-1a2b","matchedOnly":true}."""
-    return await object_actions.read_screen(app, _value(input), call)
-
-
-@module.action(effects={"path": "operation.op", "branches": {
-    "save": {"effects": ["write"], "target": "operation.screenId"},
-    "run": {"effects": ["write"], "target": "operation.screenId"},
-    "delete": {"effects": ["delete"], "target": "operation.screenId"},
-}}, task=True, errors=["not_found", "invalid_input", "conflict"],
-               examples=[{"operation": {"op": "save", "name": "RSI under 30", "scope": {"watchlistId": "wl-1a2b"}, "timeframe": "1d", "conditions": [{"left": {"kind": "indicator", "name": "rsi", "output": "rsi"}, "op": "less", "right": {"kind": "value", "value": 30}}]}}])
-async def write_screen(input: m.WriteScreenInput, call: Call) -> Answer:
-    """Screens find the symbols whose latest closed bar meets every condition. op=save {name, scope {watchlistId} or
-    {symbols}, timeframe, conditions} creates one, or with screenId and revision changes it; conditions as alerts'
-    with price, indicator and value operands. op=run computes it on each member's latest
-    10,000 bars and finishes with the matches; op=delete. Every op returns a task: read it with platform.tasks.get,
-    cancel a run with platform.tasks.cancel. Example: {"operation":{"op":"save","name":"RSI under 30","scope":
-    {"watchlistId":"wl-1a2b"},"timeframe":"1d","conditions":[{"left":{"kind":"indicator","name":"rsi",
-    "output":"rsi"},"op":"less","right":{"kind":"value","value":30}}]}}."""
-    with changes.recording(call):
-        return await object_actions.write_screen(app, _value(input), call)
 
 
 @module.action(effects=["write"],
                examples=[{}])
 async def restart_indicators(input: m.RestartIndicatorsInput, call: Call) -> m.RestartIndicatorsInput:
-    """Start Chart's indicator processes anew; the indicators on charts, alerts and screens start again (the health
+    """Start Chart's indicator processes anew; the indicators on charts and alerts start again (the health
     status item's Restart)."""
     if app is None:
         raise ContractError("unavailable", t("Chart is starting"))

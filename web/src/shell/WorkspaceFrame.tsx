@@ -1,20 +1,22 @@
 import { t } from "./i18n";
 import { lazy, Suspense, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { SerializedDockview } from "dockview-react";
-import { failure, translator, useTxToast } from "@talyx/sdk";
+import { failure, translator, useTxToast, type Platform } from "@talyx/sdk";
 import type { JsonValue } from "@talyx/sdk-ui";
 import { platformRuntime } from "../kernel/runtime";
 import { RegisteredPanelHost } from "../kernel/RegisteredPanelHost";
 import { ExperienceShellStyles } from "./ExperienceShellStyles";
-import { ExperienceDockview } from "./ExperienceDockview";
+import { ExperienceDockview, type DockController } from "./ExperienceDockview";
 import { ModulePresentationContext } from "./dockParts";
 import { ModuleMenu, ShellConfirm, WorkspaceLauncher, type ShellSavedWorkspace } from "./ShellMenus";
 import { shellModuleChoices, useShellAlerts, useWorkspaceTabs, type ShellAttention, type ShellWorkspaceTab } from "./shellChrome";
 import { SavedWorkspaceDialogs, useSavedWorkspaces, type SavedWorkspace } from "./savedWorkspaces";
-import { change, saveWorkspace, unsaved, type ShellPanel } from "./workspaceChanges";
-import { composeWorkspace, writeSaved } from "./workspacePersistence";
+import { change, followSaved, saveWorkspace, unsaved, type ShellPanel } from "./workspaceChanges";
+import { composeWorkspace, renameSavedWorkspace, rollbackSaved, writeSaved } from "./workspacePersistence";
+import { useWorkspaceAutoSave } from "./workspaceAutoSave";
 import { detail, useWorkspaceFrameState } from "./workspaceFrameState";
 import { useFramePanels, useFrameRequests } from "./workspaceFramePanels";
+import { BANNER_WINDOW_ACTIVE_EVENT } from "./InAppNotificationBanner";
 import { workspaceFrameId, workspaceWindowChannel, workspaceWindowCommand, type OpenWorkspace } from "./workspaceWindows";
 
 const WorkspaceCommandHeader = lazy(() => import("./WorkspaceCommandHeader"));
@@ -36,7 +38,9 @@ export function WorkspaceFrame() {
   const toast = useTxToast();
   const say = useCallback((title: string, failed = false) => toast({ title, tone: failed ? "failed" : "info" }), [toast]);
   const layoutReader = useRef<(() => SerializedDockview) | null>(null);
-  const { workspace, ref, commit, readers, live, flush } = useWorkspaceFrameState(workspaceId, say, layoutReader);
+  const dockControllerRef = useRef<DockController | null>(null);
+  const dirtyRef = useRef(false);
+  const { workspace, ref, commit, readers, live, flush, syncDirty, rolledBackSaves } = useWorkspaceFrameState(workspaceId, say, layoutReader, dirtyRef);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const [openWorkspaces, setOpenWorkspaces] = useState<OpenWorkspace[]>([]);
@@ -44,10 +48,12 @@ export function WorkspaceFrame() {
   const [, bumpKernel] = useState(0);
   useEffect(() => kernel.change.watch(() => bumpKernel(value => value + 1)), [kernel]);
   const isDirty = Boolean(workspace && (unsaved(workspace) || kernel.prepareLeave("close").some(decision => decision.decision !== "allow")));
+  dirtyRef.current = isDirty;
   useEffect(() => {
     if (!workspace) return;
     void workspaceWindowCommand({ kind: "dirty", id: workspaceId, dirty: isDirty }).catch(() => undefined);
-  }, [workspace, workspaceId, isDirty]);
+    void syncDirty(isDirty).catch(() => undefined);
+  }, [workspace, workspaceId, isDirty, syncDirty]);
   const tabs = useWorkspaceTabs(openWorkspaces.map(record => ({
     id: record.workspaceId,
     name: record.name,
@@ -60,9 +66,71 @@ export function WorkspaceFrame() {
   const [deleting, setDeleting] = useState<SavedWorkspace | null>(null);
   const [nameMode, setNameMode] = useState<"save" | "rename" | null>(null);
   const [nameInput, setNameInput] = useState("");
+  const [nameError, setNameError] = useState<string | null>(null);
+  const [renamingCurrent, setRenamingCurrent] = useState(false);
+  const renamingCurrentRef = useRef(false);
+  const [duplicating, setDuplicating] = useState(false);
+  const duplicatingRef = useRef(false);
   const [launcherOpen, setLauncherOpen] = useState(false);
   const [moduleMenu, setModuleMenu] = useState<HTMLElement | null>(null);
-  const panels = useFramePanels(ref, commit, workspace !== null, say);
+
+  const save = useCallback(async (nameOverride?: string, options?: { silent?: boolean }): Promise<Platform.Saved> => {
+    if (savingRef.current) throw failure("conflict", t("The workspace is already saving"));
+    const trimmed = nameOverride?.trim();
+    if (nameOverride !== undefined && !trimmed) {
+      throw failure("invalid_input", t("Workspace name cannot be empty"));
+    }
+    savingRef.current = true; setSaving(true);
+    try {
+      const displayName = (owner: string) => translator(owner)(kernel.definitions.get(owner)?.name ?? owner);
+      const prepFailures: string[] = [];
+      for (const panel of [...kernel.panels.values()]) {
+        if (panel.scope.disposed || !panel.instance.prepareSave) continue;
+        try {
+          await panel.instance.prepareSave();
+        } catch (reason) {
+          prepFailures.push(`${displayName(panel.ctx.moduleId)}: ${detail(reason)}`);
+        }
+      }
+      if (prepFailures.length > 0) throw new Error(prepFailures.join("; "));
+      const current = ref.current!, captured = current.changes;
+      const effectiveName = (trimmed || current.name.trim() || t("Untitled")).trim();
+      const composed = composeWorkspace(current, layoutReader.current?.() ?? current.dockLayout, id => readers.current.get(id)?.());
+      const receipt = await saveWorkspace(
+        commit,
+        captured,
+        () => writeSaved({ name: effectiveName, workspace: composed,
+          replace: current.snapshotId ? { snapshotId: current.snapshotId, revision: current.snapshotRevision } : null }),
+        // Each module persists what this Save captured.
+        saved => kernel.workspace.saved({ workspaceId, snapshotId: saved.snapshotId, panels: composed.panels }, displayName),
+        // Restore prior snapshot (or delete unfinished first snapshot) if any module fails to persist.
+        saved => rollbackSaved({ snapshotId: saved.snapshotId, revision: saved.revision }),
+        rolledBackSaves.current,
+      );
+      if (effectiveName !== current.name) {
+        commit(latest => latest.name === current.name ? change(latest, { name: effectiveName }, { derived: true }) : latest);
+      }
+      void catalog.refresh();
+      if (!options?.silent) {
+        say(unsaved(ref.current!) ? t("Saved; newer changes remain unsaved.") : t("Workspace saved."));
+      }
+      return receipt;
+    } finally { savingRef.current = false; setSaving(false); }
+  }, [catalog.refresh, commit, workspaceId, kernel, readers, ref, rolledBackSaves, say]);
+
+  const renameInMemory = useCallback(async (nextName: string): Promise<{ workspaceId: string; name: string }> => {
+    const trimmed = nextName.trim();
+    if (!trimmed) throw failure("invalid_input", t("Workspace name cannot be empty"));
+    commit(current => current.name === trimmed ? current : change(current, { name: trimmed }));
+    return { workspaceId, name: trimmed };
+  }, [commit, workspaceId]);
+
+  const panels = useFramePanels(ref, commit, workspace !== null, say, {
+    dockControllerRef,
+    saveWorkspace: name => save(name),
+    renameWorkspace: renameInMemory,
+  });
+  useEffect(() => { if (launcherOpen) void catalog.refresh(); }, [launcherOpen, catalog.refresh]);
 
   // The open workspaces (for the capsules) and whether this frame is the one shown come from the home window.
   useEffect(() => {
@@ -77,37 +145,25 @@ export function WorkspaceFrame() {
     return () => window.removeEventListener("message", receive);
   }, [kernel, say]);
 
-  const save = useCallback(async (nameOverride?: string): Promise<void> => {
-    if (savingRef.current) throw failure("conflict", t("The workspace is already saving"));
-    savingRef.current = true; setSaving(true);
-    try {
-      const trimmed = nameOverride?.trim();
-      if (trimmed && ref.current && trimmed !== ref.current.name) {
-        commit(current => change(current, { name: trimmed }));
-      }
-      const displayName = (owner: string) => translator(owner)(kernel.definitions.get(owner)?.name ?? owner);
-      const prepFailures: string[] = [];
-      for (const panel of [...kernel.panels.values()]) {
-        if (panel.scope.disposed || !panel.instance.prepareSave) continue;
-        try {
-          await panel.instance.prepareSave();
-        } catch (reason) {
-          prepFailures.push(`${displayName(panel.ctx.moduleId)}: ${detail(reason)}`);
-        }
-      }
-      if (prepFailures.length > 0) throw new Error(prepFailures.join("; "));
-      const current = ref.current!, captured = current.changes;
-      const composed = composeWorkspace(current, layoutReader.current?.() ?? current.dockLayout, id => readers.current.get(id)?.());
-      await saveWorkspace(commit, captured, () => writeSaved({ name: current.name, workspace: composed,
-        replace: current.snapshotId ? { snapshotId: current.snapshotId, revision: current.snapshotRevision } : null }),
-        // Each module persists what this Save captured.
-        receipt => kernel.workspace.saved({ workspaceId, snapshotId: receipt.snapshotId, panels: composed.panels }, displayName));
-      void catalog.refresh();
-      say(unsaved(ref.current!) ? t("Saved; newer changes remain unsaved.") : t("Workspace saved."));
-    } finally { savingRef.current = false; setSaving(false); }
-  }, [catalog.refresh, commit, workspaceId, kernel, readers, ref, say]);
+  // Propagate iframe focus/pointer activity to the outer shell so multi-window banner ownership tracks active workspaces.
+  useEffect(() => {
+    if (window.parent === window) return;
+    const notify = () => {
+      try {
+        window.parent.dispatchEvent(new Event(BANNER_WINDOW_ACTIVE_EVENT));
+      } catch { /* parent unreachable */ }
+    };
+    window.addEventListener("focus", notify);
+    window.addEventListener("pointerdown", notify, true);
+    return () => {
+      window.removeEventListener("focus", notify);
+      window.removeEventListener("pointerdown", notify, true);
+    };
+  }, []);
+
   useFrameRequests(workspaceId, ref, workspace !== null, live, save, flush);
 
+  const resetAutoSaveRef = useRef<() => void>(() => undefined);
   const reportSaveError = useCallback((reason: unknown) => {
     toast({
       id: "workspace-save-error",
@@ -115,23 +171,90 @@ export function WorkspaceFrame() {
       detail: detail(reason),
       tone: "failed",
       duration: Infinity,
-      action: { label: t("Retry"), onClick: () => { void save().catch(next => reportSaveError(next)); } },
+      action: { label: t("Retry"), onClick: () => { resetAutoSaveRef.current(); void save().catch(next => reportSaveError(next)); } },
     });
   }, [save, toast]);
 
+  const { autoSave, toggleAutoSave, resetAutoSaveFailure } = useWorkspaceAutoSave({
+    workspace,
+    saving,
+    blocked: nameMode !== null || renamingCurrent,
+    onSaveSilent: useCallback(async () => { await save(undefined, { silent: true }); }, [save]),
+    onSaveError: reportSaveError,
+    onSettingError: useCallback((reason: unknown) => say(detail(reason), true), [say]),
+  });
+  resetAutoSaveRef.current = resetAutoSaveFailure;
+
+  const duplicateWorkspace = useCallback(async (sourceWorkspaceId: string, sourceName: string) => {
+    if (duplicatingRef.current) return;
+    duplicatingRef.current = true;
+    setDuplicating(true);
+    try {
+      const copy = await platformRuntime().platform["workspace.copy"]({ workspaceId: sourceWorkspaceId });
+      void catalog.refresh();
+      await workspaceWindowCommand({ kind: "open", snapshotId: copy.snapshotId, name: copy.name, presentation: null });
+      say(t("Saved {name}", { name: copy.name }));
+    } catch (reason) {
+      say(`${t("Couldn't duplicate {name}", { name: sourceName })}: ${detail(reason)}`, true);
+    } finally {
+      duplicatingRef.current = false;
+      setDuplicating(false);
+    }
+  }, [catalog.refresh, say]);
+
   const saveFromUser = useCallback(() => {
     if (savingRef.current || !ref.current) return;
-    if (!ref.current.snapshotId) { setNameInput(ref.current.name === t("Untitled") ? "" : ref.current.name); setNameMode("save"); return; }
+    resetAutoSaveFailure();
+    if (!ref.current.snapshotId) {
+      setNameError(null);
+      setNameInput(ref.current.name === t("Untitled") ? "" : ref.current.name);
+      setNameMode("save");
+      return;
+    }
     void save().catch(reportSaveError);
-  }, [ref, save, reportSaveError]);
-  const commitName = useCallback(() => {
+  }, [ref, resetAutoSaveFailure, save, reportSaveError]);
+
+  const commitName = useCallback(async () => {
     const name = nameInput.trim();
-    if (!name || !ref.current) return;
+    const current = ref.current;
+    if (!name || !current) return;
     const mode = nameMode;
+    if (mode === "rename" && current.snapshotId !== null) {
+      if (name === current.name) { setNameMode(null); setNameError(null); return; }
+      if (renamingCurrentRef.current || savingRef.current) return;
+      renamingCurrentRef.current = true;
+      setRenamingCurrent(true);
+      setNameError(null);
+      try {
+        const receipt = await renameSavedWorkspace({
+          snapshotId: current.snapshotId,
+          expectedRevision: current.snapshotRevision,
+          name,
+        });
+        commit(latest => followSaved(latest, {
+          kind: "saved",
+          snapshotId: receipt.snapshotId,
+          name,
+          revision: receipt.revision,
+          savedAt: receipt.savedAt,
+        }));
+        setNameMode(null);
+        setNameError(null);
+        void catalog.refresh();
+        say(t("Workspace renamed."));
+      } catch (reason) {
+        setNameError(detail(reason));
+      } finally {
+        renamingCurrentRef.current = false;
+        setRenamingCurrent(false);
+      }
+      return;
+    }
     setNameMode(null);
-    if (name !== ref.current.name) commit(current => change(current, { name }));
+    setNameError(null);
+    if (name !== current.name) commit(latest => change(latest, { name }));
     if (mode === "save") void save().catch(reportSaveError);
-  }, [commit, nameInput, nameMode, ref, save, reportSaveError]);
+  }, [catalog.refresh, commit, nameInput, nameMode, ref, save, reportSaveError, say]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); saveFromUser(); }
@@ -151,6 +274,9 @@ export function WorkspaceFrame() {
   }, []);
 
   if (!workspace) return <ExperienceShellStyles />;
+  const currentSavedAt = workspace.snapshotId
+    ? (workspace.lastSavedAt ?? catalog.saved.find(entry => entry.snapshotId === workspace.snapshotId)?.savedAt ?? null)
+    : null;
   const openSnapshots = new Set(openWorkspaces.map(record => record.snapshotId).filter(Boolean));
   const launcherItems: ShellSavedWorkspace[] = catalog.saved.map(item => ({ id: item.snapshotId, name: item.name, savedAt: item.savedAt, open: openSnapshots.has(item.snapshotId) }));
   const savedItem = (item: ShellSavedWorkspace) => catalog.saved.find(entry => entry.snapshotId === item.id)!;
@@ -159,7 +285,9 @@ export function WorkspaceFrame() {
       workspaceId: crypto.randomUUID(), snapshotId: null, snapshotRevision: null, name: t("Untitled"), panels: [], activePanelId: null, dockLayout: null, changes: 0, savedChanges: 0,
     } })}
     onOpen={item => command({ kind: "open", snapshotId: item.id, name: item.name, presentation: null })}
+    onDuplicate={item => { const entry = savedItem(item); void duplicateWorkspace(entry.workspaceId, entry.name); }}
     onRename={item => setRenaming(savedItem(item))} onDelete={item => setDeleting(savedItem(item))}
+    duplicateBusy={duplicating}
     external={{ open: launcherOpen, onOpenChange: setLauncherOpen }} />;
   const { panelConfirm, setPanelConfirm } = panels;
 
@@ -169,7 +297,11 @@ export function WorkspaceFrame() {
       <Suspense fallback={null}>
         <WorkspaceCommandHeader tabs={tabs} attention={alerts.faults} settingsAlert={alerts.settings} modules={moduleChoices}
           onCommunity={() => goHomeTo("talyx:shell-community")} onFault={openFault} addWorkspace={launcher} onOpenLauncher={() => setLauncherOpen(true)}
-          name={workspace.name} saving={saving} nameMode={nameMode} nameInput={nameInput} onBack={() => goHomeTo("talyx:shell-home")}
+          name={workspace.name} saving={saving} autoSave={autoSave} onToggleAutoSave={toggleAutoSave} savedAt={currentSavedAt}
+          canDuplicate={workspace.snapshotId !== null} duplicateBusy={duplicating}
+          onDuplicate={() => void duplicateWorkspace(workspaceId, workspace.name)}
+          nameMode={nameMode} nameInput={nameInput} nameBusy={renamingCurrent} nameError={nameError}
+          onBack={() => goHomeTo("talyx:shell-home")}
           onError={message => say(message, true)} onNotice={message => say(message)} workspaceId={workspaceId} onSelectWorkspace={selectTab}
           onOpenNewWindow={() => command({ kind: "new-window", id: workspaceId })}
           onCloseWorkspace={() => {
@@ -177,8 +309,9 @@ export function WorkspaceFrame() {
             command({ kind: "close", id: workspaceId });
           }}
           onAddModule={openModulePicker} onAddModuleKind={panels.addModule} onSave={saveFromUser}
-          onStartRename={() => { setNameInput(workspace.name); setNameMode("rename"); }}
-          onNameInput={setNameInput} onCommitName={commitName} onCancelName={() => setNameMode(null)} />
+          onStartRename={() => { setNameError(null); setNameInput(workspace.name); setNameMode("rename"); }}
+          onNameInput={value => { setNameInput(value); if (nameError) setNameError(null); }}
+          onCommitName={() => void commitName()} onCancelName={() => { setNameMode(null); setNameError(null); }} />
       </Suspense>
       <ModuleMenu anchor={moduleMenu} modules={moduleChoices} onOpenChange={open => { if (!open) setModuleMenu(null); }} onPick={panels.addModule} />
       <ShellConfirm open={panelConfirm !== null} title={panelConfirm?.title ?? ""} confirm={t("Close")}
@@ -208,6 +341,8 @@ export function WorkspaceFrame() {
                   onActivatePanel={panels.activatePanel} onRemovePanel={panels.removePanel} onRequestRemovePanel={panels.requestPanelClose}
                   onLayoutChange={(dockLayout, source) => commit(current => change(current, { dockLayout }, { derived: source === "panel-sync" }))}
                   registerLayoutReader={reader => { layoutReader.current = reader; }}
+                  registerDockController={controller => { dockControllerRef.current = controller; }}
+                  consumePanelPlacement={panels.consumePanelPlacement}
                   onAddModule={openModulePicker} modules={moduleChoices} onAddModuleKind={panels.addModule} />
             </div>
           </div>
