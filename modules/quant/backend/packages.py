@@ -18,6 +18,7 @@ import contextlib
 import hashlib
 import importlib.metadata
 import json
+import os
 import re
 import sys
 import time
@@ -78,7 +79,9 @@ def jsonc(text: str) -> dict:
 
 def host_environment_info() -> dict:
     """Descriptor for the host Python 3.13 ``.venv``."""
-    exe = Path(sys.executable).resolve()
+    # Preserve virtual-environment symlinks (on Linux ``.venv/bin/python`` links to the base
+    # interpreter; ``Path.resolve()`` would escape ``.venv`` and lose installed packages).
+    exe = Path(os.path.abspath(sys.executable))
     env_root = exe.parent.parent if exe.parent.name.casefold() in {"scripts", "bin"} else exe.parent
     ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     return {
