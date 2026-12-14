@@ -2,11 +2,11 @@
 import { Fragment, useContext, useEffect, useState, type MutableRefObject } from "react";
 import {
   ModuleContextProvider, TxButton, TxEmpty, TxIcon, TxIconButton, TxInput,
-  TxSegmented, TxSelect, TxSwitch, TxTooltip,
+  TxSegmented, TxSelect, TxStatus, TxSwitch, TxTooltip, TxProgress,
 } from "@talyx/sdk";
 import { createClient, type ContractTypes } from "../../public/ts/types";
 import { t } from "../i18n";
-import { errorText, marketCall, panelCall } from "../panel/data";
+import { errorText, marketCall, panelCall, type RequestUsage } from "../panel/data";
 import {
   basisLabel, datasetKindLabel, liveModeLabel, marketLabel,
   type LiveCoverageRow, type LiveSourceRow, type Mt5CachedStatus, type SourceNetworkConfig,
@@ -296,6 +296,23 @@ function LiveSourceNetworkSection({
   </div>;
 }
 
+/** Baostock's daily request budget for this Beijing day: what the quota counted and what it will refuse at. */
+function DailyRequestUsage({ usage }: { usage: RequestUsage }) {
+  const count = usage.limit ? `${num(usage.used, 0)} / ${num(usage.limit, 0)}` : num(usage.used, 0);
+  return <div className="mkb-f-sec">
+    <h3>{t("API requests today")}<span className="mkb-num">{count}</span></h3>
+    <TxProgress value={usage.limit ? usage.used / usage.limit * 100 : null}
+      label={`${t("API requests today")} · ${count}`} className="market-source-usage-progress" />
+    <div className="market-source-usage-meta">
+      <span className="tx-secondary">{t("Beijing day {day} · resets at midnight", { day: usage.day })}</span>
+      {usage.limit > 0 && usage.used / usage.limit >= 0.9 &&
+        (usage.used >= usage.limit
+          ? <TxStatus tone="failed" label={t("Daily request limit reached")} />
+          : <TxStatus tone="review" label={t("Approaching daily request limit")} />)}
+    </div>
+  </div>;
+}
+
 export function DataSourcesTab({
   sources, loaded, loadError, initialSourceId, narrow, onRefresh, onEscapeRef,
 }: {
@@ -491,6 +508,7 @@ export function DataSourcesTab({
               </TxButton>
             </div>}
           </div>}
+          {s.source.sourceId === "baostock" && s.requestUsage && <DailyRequestUsage usage={s.requestUsage} />}
           {s.source.sourceId === "mt5" && s.mt5 && <LiveMt5Detail mt5={s.mt5} busy={busy} launching={launching}
             onLaunch={() => void launchSource("mt5")}
             onConfigure={settings => writeSource({ op: "configure", source: "mt5", settings })} />}
