@@ -27,8 +27,9 @@ class LocalMarket(app.Market):
         us = {"time": np.asarray(opened, dtype=np.int64), "close_time": np.asarray(closed, dtype=np.int64),
               **{field: np.array([100., 50., 49.]) for field in ("open", "high", "low", "close")},
               "volume": np.array([1000., 2000., 2000.])}
-        actions = [{"exDate": str(int(opened[1])), "kind": "split", "ratio": 2.0},
-                   {"exDate": str(int(opened[2])), "kind": "cash_dividend", "amount": 1.0, "currency": "USD"}]
+        actions = [{"exDate": str(int(opened[1])), "kind": "split", "ratio": 2.0, "knownAt": str(int(opened[1]))},
+                   {"exDate": str(int(opened[2])), "kind": "cash_dividend", "amount": 1.0, "currency": "USD",
+                    "knownAt": str(int(opened[2]))}]
         self.identity.upsert_listings("US", [{"code": "SPY", "assetClass": "fund", "securityType": "etf",
                                              "mic": "ARCX", "currency": "USD"}], source="nasdaqtrader")
         spy_open, spy_close = calendars.bar_grid("XNYS", "1d", ns_of_date("2025-01-01"), ns_of_date("2026-01-01"))
