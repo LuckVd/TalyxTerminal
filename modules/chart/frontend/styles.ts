@@ -86,7 +86,7 @@ export const chartStyles = `
 .chart-watch-item:hover > .tx-icon-btn { visibility: visible; }
 .chart-watch-symbol { display: flex; flex-direction: column; justify-content: center; gap: 2px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--tx-text); font-weight: var(--tx-weight-medium); }
 .chart-watch-symbol > .chart-watch-name { overflow: hidden; text-overflow: ellipsis; }
-.chart-watch-symbol > .chart-watch-code { font-size: var(--tx-size-xs); font-weight: var(--tx-weight-normal); color: var(--tx-text-3); }
+.chart-watch-symbol > .chart-watch-code { font-size: var(--tx-size-xs); font-weight: var(--tx-weight); color: var(--tx-text-3); }
 .chart-watch-value[data-direction="up"] { color: var(--tx-up); }
 .chart-watch-value[data-direction="down"] { color: var(--tx-down); }
 .chart-watch-section { width: 100%; }

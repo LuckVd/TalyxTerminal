@@ -432,6 +432,7 @@ def test_host_in_app_banner_two_layer_filtering_and_toast_fallback(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only AUMID/winreg installer uninstall test")
 def test_installer_uninstall_cleans_up_aumid(monkeypatch, tmp_path):
     import installer.launch as launcher
 
