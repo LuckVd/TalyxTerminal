@@ -1,10 +1,14 @@
-"""Windows desktop toast notifications backed by InteractableWindowsToaster and TALYX's AUMID."""
+"""Desktop notifications: Windows toasts backed by InteractableWindowsToaster and TALYX's AUMID, and
+LINUX PORT: freedesktop notifications through gdbus elsewhere (clicking one does not navigate, which stays Windows-only)."""
 
 from __future__ import annotations
 
 import asyncio
 import importlib
 import logging
+import os
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -42,7 +46,8 @@ def _format_toast_failure(event: object) -> str:
 
 
 class Toasts:
-    """Windows toasts; ``activate`` runs (on another thread) when the user clicks one."""
+    """Windows toasts; ``activate`` runs (on another thread) when the user clicks one.
+    LINUX PORT: elsewhere, freedesktop notifications through gdbus; clicking one does not navigate."""
 
     def __init__(
         self,
@@ -55,6 +60,7 @@ class Toasts:
         self.aumid = aumid
         self.failed_wait_s = failed_wait_s
         self.toaster = self.kind = self.audio_kind = self.audio_default = None
+        self.gdbus: str | None = None
         self.error_type = ""
         self.reason = mark("Windows toasts are not available on this system")
         self._lock = asyncio.Lock()
@@ -74,6 +80,10 @@ class Toasts:
             except Exception as exc:  # noqa: BLE001 - the WinRT runtime itself may be missing
                 self.reason = mark("Windows toasts are unavailable: {reason}")
                 self.error_type = type(exc).__name__
+        else:
+            self.gdbus = shutil.which("gdbus")
+            if self.gdbus is None:
+                self.reason = mark("Desktop notifications are not available on this system")
 
     def _check_enabled(self) -> None:
         notifier = getattr(self.toaster, "toastNotifier", None)
@@ -89,6 +99,9 @@ class Toasts:
 
     async def show(self, title: str, message: str, *, activate=None, silent: bool = False) -> None:
         if self.toaster is None:
+            if sys.platform != "win32":
+                await self._freedesktop(title, message)
+                return
             raise ContractError("unavailable", t(self.reason, reason=self.error_type))
 
         def deliver() -> None:
@@ -144,3 +157,33 @@ class Toasts:
                 await asyncio.to_thread(deliver)
             except OSError as exc:
                 raise ContractError("unavailable", t("Windows toasts are unavailable: {reason}", reason=str(exc))) from exc
+
+    def _freedesktop_env(self) -> dict[str, str]:
+        """The session bus the desktop opened; a service without one still finds the user's own."""
+        env = dict(os.environ)
+        env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{os.getuid()}/bus")
+        return env
+
+    def _freedesktop_call(self, title: str, message: str) -> None:
+        assert self.gdbus is not None
+        subprocess.run(
+            [self.gdbus, "call", "--session", "--dest", "org.freedesktop.Notifications",
+             "--object-path", "/org/freedesktop/Notifications",
+             "--method", "org.freedesktop.Notifications.Notify",
+             "TALYX", "0", "", title, message, "[]", "{}", "8000"],
+            env=self._freedesktop_env(), check=True, capture_output=True, timeout=10)
+
+    async def _freedesktop(self, title: str, message: str) -> None:
+        """LINUX PORT: no Windows toasts outside Windows; the desktop's own notification service shows these."""
+        if self.gdbus is None:
+            raise ContractError("unavailable", t(self.reason, reason=self.error_type))
+
+        def deliver() -> None:
+            self._freedesktop_call(title, message)
+
+        async with self._lock:
+            try:
+                await asyncio.to_thread(deliver)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise ContractError("unavailable",
+                                    t("Desktop notifications are unavailable: {reason}", reason=str(exc))) from exc

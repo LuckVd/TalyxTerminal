@@ -6,10 +6,14 @@ import ctypes
 import hashlib
 import json
 import os
+import sys
 import threading
 import traceback
 from ctypes import wintypes
 from pathlib import Path
+
+if sys.platform != "win32":
+    import fcntl
 
 from ..files import write_json
 
@@ -47,14 +51,25 @@ class HostAlreadyRunning(RuntimeError):
 
 
 class HostInstance:
+    """One Host per canonical data root, and the ``host/instance.json`` clients discover it by.
+
+    Windows keeps the single-instance mutex the desktop uses; elsewhere an advisory lock on
+    ``host/host.lock`` does the same job, so a crashed Host leaves no stale claim behind and
+    ``running`` answers ``None`` once the process is gone."""
+
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.name = "Local\\TALYX.Host." + identity(root)
         self.path = self.root / "host" / "instance.json"
-        self.kernel = api()
+        self.lock_path = self.path.parent / "host.lock"
+        self.kernel = api() if sys.platform == "win32" else None
         self.handle = None
+        self.lock = None
 
     def acquire(self, address):
+        if sys.platform != "win32":
+            self._acquire_posix(address)
+            return
         if self.name in HELD:
             raise HostAlreadyRunning("A TALYX Host is already running for this data directory")
         ctypes.set_last_error(0)
@@ -79,7 +94,25 @@ class HostInstance:
             HELD.remove(self.name)
             raise
 
+    def _acquire_posix(self, address):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise HostAlreadyRunning("A TALYX Host is already running for this data directory") from None
+            write_json(self.path, {"pid": os.getpid(), **address})
+        except BaseException:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+            raise
+        self.lock = fd
+
     def close(self):
+        if sys.platform != "win32":
+            self._close_posix()
+            return
         if self.handle is not None:
             try:
                 self.path.unlink(missing_ok=True)
@@ -89,8 +122,22 @@ class HostInstance:
                 self.handle = None
                 HELD.remove(self.name)
 
+    def _close_posix(self):
+        if self.lock is None:
+            return
+        try:
+            self.path.unlink(missing_ok=True)
+        finally:
+            try:
+                fcntl.flock(self.lock, fcntl.LOCK_UN)
+            finally:
+                os.close(self.lock)
+                self.lock = None
+
     @staticmethod
     def running(root):
+        if sys.platform != "win32":
+            return HostInstance._running_posix(root)
         kernel = api()
         name = "Local\\TALYX.Host." + identity(root)
         handle = kernel.OpenMutexW(0x00100001, False, name)
@@ -113,6 +160,29 @@ class HostInstance:
                 raise HostAlreadyRunning("TALYX Host is starting; wait for its launch to finish") from None
         finally:
             kernel.CloseHandle(handle)
+
+    @staticmethod
+    def _running_posix(root):
+        path = Path(root).resolve() / "host" / "instance.json"
+        lock_path = path.parent / "host.lock"
+        try:
+            fd = os.open(lock_path, os.O_RDWR)
+        except FileNotFoundError:
+            return None
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                return None
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                raise HostAlreadyRunning("TALYX Host is starting; wait for its launch to finish") from None
+        finally:
+            os.close(fd)
 
 
 class DesktopInstance:

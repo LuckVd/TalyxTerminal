@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import subprocess
 import sys
 import threading
 from dataclasses import dataclass
@@ -237,6 +239,68 @@ def test_toasts_detects_sync_async_and_late_on_failed(caplog):
         with caplog.at_level(logging.WARNING, logger="talyx.notifications.toast"):
             late_toaster.shown[0].on_failed(SimpleNamespace(error_code=0x80070490))
         assert "0x80070490" in caplog.text
+
+    asyncio.run(scenario())
+
+
+def test_toasts_on_linux_never_imports_the_windows_package(monkeypatch):
+    """LINUX PORT: outside Windows the Windows toaster must not be built, and a missing gdbus degrades, not crashes."""
+    monkeypatch.setattr(toast_mod.sys, "platform", "linux")
+    monkeypatch.setattr(toast_mod.shutil, "which", lambda _name: None)
+
+    def _no_windows_import(name):
+        raise AssertionError(f"windows_toasts must not be imported outside Windows: {name}")
+
+    monkeypatch.setattr(toast_mod.importlib, "import_module", _no_windows_import)
+
+    toasts = Toasts()
+    assert toasts.toaster is None and toasts.kind is None and toasts.gdbus is None
+
+    async def scenario():
+        with pytest.raises(ContractError) as exc:
+            await toasts.show("Alert", "Body")
+        assert exc.value.code == "unavailable"
+
+    asyncio.run(scenario())
+
+
+def test_toasts_on_linux_delivers_freedesktop_notifications_through_gdbus(monkeypatch):
+    calls: list[tuple[list[str], dict]] = []
+    monkeypatch.setattr(toast_mod.sys, "platform", "linux")
+    monkeypatch.setattr(toast_mod.shutil, "which", lambda name: "/usr/bin/gdbus" if name == "gdbus" else None)
+    monkeypatch.setattr(toast_mod.subprocess, "run", lambda args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+
+    toasts = Toasts()
+
+    async def scenario():
+        await toasts.show("Crossed 100", "NVDA is above your alert", activate=lambda: None, silent=True)
+
+    asyncio.run(scenario())
+
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args[:3] == ["/usr/bin/gdbus", "call", "--session"]
+    assert "org.freedesktop.Notifications.Notify" in args
+    assert args[-5:] == ["Crossed 100", "NVDA is above your alert", "[]", "{}", "8000"]
+    assert kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path=/run/user/{os.getuid()}/bus"
+    assert kwargs["check"] is True and kwargs["capture_output"] is True and kwargs["timeout"] == 10
+
+
+def test_toasts_on_linux_maps_a_desktop_failure_to_contract_error(monkeypatch):
+    def _fail(_args, **_kwargs):
+        raise subprocess.CalledProcessError(1, "gdbus", stderr=b"No bus")
+
+    monkeypatch.setattr(toast_mod.sys, "platform", "linux")
+    monkeypatch.setattr(toast_mod.shutil, "which", lambda name: "/usr/bin/gdbus" if name == "gdbus" else None)
+    monkeypatch.setattr(toast_mod.subprocess, "run", _fail)
+
+    toasts = Toasts()
+
+    async def scenario():
+        with pytest.raises(ContractError) as exc:
+            await toasts.show("Alert", "Body")
+        assert exc.value.code == "unavailable"
 
     asyncio.run(scenario())
 

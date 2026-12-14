@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import sys
 
 import httpx
+import pytest
 
+from host.desktop.instance import HostAlreadyRunning, HostInstance
 from host.mcp_bridge import (
     NOT_RUNNING_MESSAGE,
     SESSION_ENDED_MESSAGE,
     STARTING_MESSAGE,
     HostStartingError,
     MCPStdioBridge,
+    discover_host,
 )
 
 
@@ -254,3 +259,63 @@ def test_bridge_serve_handles_utf8_bom_invalid_json_and_broken_pipe(tmp_path):
         bridge2.serve(io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"initialize"}\n'), BrokenStdout())
     finally:
         bridge2.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX instance lock and discovery")
+def test_discover_host_reads_the_published_instance_while_the_host_holds_its_lock(tmp_path):
+    instance = HostInstance(tmp_path)
+    instance.acquire({"port": 19123, "uiUrl": "http://127.0.0.1:19123/"})
+    try:
+        assert discover_host(tmp_path) == (os.getpid(), 19123)
+    finally:
+        instance.close()
+
+    # A published file whose lock nobody holds is a stale leftover, not a running Host.
+    (tmp_path / "host").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "host" / "instance.json").write_text(
+        json.dumps({"pid": os.getpid(), "port": 19123}), encoding="utf-8")
+    assert discover_host(tmp_path) is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX instance lock and discovery")
+def test_discover_host_reports_starting_while_the_lock_is_held_without_an_instance(tmp_path):
+    (tmp_path / "host").mkdir(parents=True)
+    import fcntl
+
+    fd = os.open(tmp_path / "host" / "host.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(HostAlreadyRunning):
+            HostInstance.running(tmp_path)
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX instance lock and discovery")
+def test_discover_host_ignores_a_malformed_instance_file(tmp_path):
+    instance = HostInstance(tmp_path)
+    instance.acquire({"port": 19123})
+    try:
+        (tmp_path / "host" / "instance.json").write_text("not-json", encoding="utf-8")
+        assert discover_host(tmp_path) is None
+        (tmp_path / "host" / "instance.json").write_text(json.dumps({"pid": "x"}), encoding="utf-8")
+        assert discover_host(tmp_path) is None
+    finally:
+        instance.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX instance lock and discovery")
+def test_host_instance_refuses_a_second_host_for_the_same_data_root(tmp_path):
+    first = HostInstance(tmp_path)
+    first.acquire({"port": 19001})
+    second = HostInstance(tmp_path)
+    try:
+        with pytest.raises(HostAlreadyRunning):
+            second.acquire({"port": 19002})
+        assert json.loads((tmp_path / "host" / "instance.json").read_text(encoding="utf-8"))["port"] == 19001
+    finally:
+        second.close()
+        first.close()
+    third = HostInstance(tmp_path)
+    third.acquire({"port": 19003})   # the lock went with the first Host
+    third.close()
