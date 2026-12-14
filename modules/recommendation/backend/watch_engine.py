@@ -334,20 +334,20 @@ def round_adjusted(values: np.ndarray) -> np.ndarray:
     return result
 
 
-def _extract_pit_factor_events(
+def _extract_pit_factor_events_with_known(
     factor_rows: list[dict[str, Any]],
     *,
     session_date_iso: str,
     cutoff_ns: int,
-) -> list[tuple[str, float, float]]:
-    """Strictly validate factor row dates/timestamps and extract participating point-in-time events.
+) -> list[tuple[str, float, float, int]]:
+    """Strictly validate factor row dates/timestamps and extract participating point-in-time events with ``knownAt``.
 
     Every row's ``exDate`` (strict ``YYYY-MM-DD`` calendar date) and ``knownAt`` (mandatory timezone-aware ISO-8601,
     parsed to exact UTC nanoseconds without sub-millisecond truncation) are validated unconditionally so malformed or
     missing timestamps cannot silently participate or raise unhandled exceptions. Valid future events
     (``exDate > session_date_iso`` or ``knownAt > cutoff_ns``) are ignored without affecting historical dates (G07).
     """
-    events: list[tuple[str, float, float]] = []
+    events: list[tuple[str, float, float, int]] = []
     for idx, row in enumerate(factor_rows):
         if not isinstance(row, dict):
             raise DomainError(
@@ -398,9 +398,24 @@ def _extract_pit_factor_events(
         if not (math.isfinite(split) and split > 0 and math.isfinite(div) and div > 0):
             raise DomainError(code="invalid_factor_row", message="non-finite or non-positive adjustment factor",
                               details={"index": idx, "exDate": ex_date})
-        events.append((ex_date, split, div))
-    events.sort(key=lambda item: item[0])
+        events.append((ex_date, split, div, known_ns))
+    events.sort(key=lambda item: (item[0], item[3]))
     return events
+
+
+def _extract_pit_factor_events(
+    factor_rows: list[dict[str, Any]],
+    *,
+    session_date_iso: str,
+    cutoff_ns: int,
+) -> list[tuple[str, float, float]]:
+    """Strictly validate factor row dates/timestamps and extract participating point-in-time events."""
+    return [
+        (ex_date, split, div)
+        for ex_date, split, div, _known_ns in _extract_pit_factor_events_with_known(
+            factor_rows, session_date_iso=session_date_iso, cutoff_ns=cutoff_ns,
+        )
+    ]
 
 
 def adjust_close_pit(dates: list[str], raw_closes: np.ndarray, factor_rows: list[dict[str, Any]], *,
@@ -471,34 +486,152 @@ def resolve_industry_pit(rows: list[dict[str, Any]], *, session_date_iso: str,
     return str(matched[-1]["name"])
 
 
-def resolve_shares_pit(rows: list[dict[str, Any]], *, cutoff_ms: int | None = None,
-                       cutoff_ns: int | None = None) -> float | None:
-    """Most recent ``outstanding`` shares known on or before ``cutoff_ns`` (matches Quant ``shares_table``)."""
-    resolved_cutoff_ns = _resolve_cutoff_ns(cutoff_ns=cutoff_ns, cutoff_ms=cutoff_ms)
-    candidates: list[tuple[int, float]] = []
+def _parse_pit_share_records(
+    rows: list[dict[str, Any]],
+    *,
+    cutoff_ns: int,
+    kind: str,
+    timezone: str,
+) -> list[tuple[int, str | None, float]]:
+    """Extract sorted ``(known_ns, report_date_iso, shares)`` records of ``kind`` known on or before ``cutoff_ns``."""
+    records: list[tuple[int, str | None, float]] = []
     for row in rows:
-        if row.get("kind") != "outstanding":
+        if row.get("kind") != kind:
             continue
         raw_known = row.get("knownAt")
         if raw_known is None:
             raise DomainError(
                 code="missing_known_at",
                 message="股本记录缺少 knownAt 已知时间",  # i18n: ignore
-                details={"date": row.get("date")},
+                details={"date": row.get("date"), "kind": kind},
             )
         known_ns = _parse_iso_ns_strict(raw_known, field_name="knownAt")
-        if known_ns > resolved_cutoff_ns:
+        if known_ns > cutoff_ns:
             continue
         try:
             value = float(row["shares"])
         except (KeyError, TypeError, ValueError):
             continue
-        if math.isfinite(value) and value > 0:
-            candidates.append((known_ns, value))
-    if not candidates:
+        if not (math.isfinite(value) and value > 0):
+            continue
+        raw_date = row.get("date")
+        rep_date = _ns_to_local_date(raw_date, timezone) if raw_date is not None else None
+        records.append((known_ns, rep_date, value))
+    records.sort(key=lambda item: item[0])
+    return records
+
+
+def _apply_pit_split_alignment(
+    shares_val: float,
+    report_date: str | None,
+    *,
+    as_of_date: str,
+    as_of_cutoff_ns: int,
+    split_events: list[tuple[str, float, float, int]],
+) -> float:
+    """Adjust reported shares by known split factors strictly between ``report_date`` and ``as_of_date`` (zero lookahead)."""
+    if report_date is None or not split_events:
+        return shares_val
+    mult = 1.0
+    for ex_date, split, _div, ev_known_ns in split_events:
+        if split != 1.0 and report_date < ex_date <= as_of_date and ev_known_ns <= as_of_cutoff_ns:
+            mult *= split
+    return shares_val * mult
+
+
+def resolve_shares_pit(
+    rows: list[dict[str, Any]],
+    *,
+    cutoff_ms: int | None = None,
+    cutoff_ns: int | None = None,
+    kind: str = "outstanding",
+    split_adjust: bool = False,
+    session_date_iso: str | None = None,
+    factor_rows: list[dict[str, Any]] | None = None,
+    timezone: str = "Asia/Shanghai",
+) -> float | None:
+    """Most recent ``kind`` (``outstanding`` or ``float``) shares known on or before ``cutoff_ns``.
+
+    When ``split_adjust=True`` and ``session_date_iso`` is given, aligns the reported share count by all known split
+    events in ``(report_date, session_date_iso]`` with ``knownAt <= cutoff_ns`` (zero lookahead).
+    """
+    resolved_cutoff_ns = _resolve_cutoff_ns(cutoff_ns=cutoff_ns, cutoff_ms=cutoff_ms)
+    records = _parse_pit_share_records(rows, cutoff_ns=resolved_cutoff_ns, kind=kind, timezone=timezone)
+    if not records:
         return None
-    candidates.sort(key=lambda item: item[0])
-    return candidates[-1][1]
+    _known_ns, rep_date, value = records[-1]
+    if split_adjust and session_date_iso is not None and factor_rows:
+        events = _extract_pit_factor_events_with_known(
+            list(factor_rows), session_date_iso=session_date_iso, cutoff_ns=resolved_cutoff_ns,
+        )
+        return _apply_pit_split_alignment(
+            value, rep_date, as_of_date=session_date_iso, as_of_cutoff_ns=resolved_cutoff_ns, split_events=events,
+        )
+    return value
+
+
+def _window_day_cutoffs_ns(
+    calendar_sessions: tuple[dict[str, Any], ...],
+    window_dates: list[str],
+    *,
+    session_date_iso: str,
+    cutoff_ns: int,
+    timezone: str,
+) -> list[int]:
+    """Per-trading-day close cutoff timestamps (strictly capped at ``cutoff_ns``) for rolling PIT share alignment."""
+    close_by_day = {str(s["date"]): s.get("close") for s in calendar_sessions if s.get("date")}
+    zone = ZoneInfo(timezone)
+    cutoffs: list[int] = []
+    for d in window_dates:
+        if d == session_date_iso:
+            cutoffs.append(cutoff_ns)
+            continue
+        raw_close = close_by_day.get(d)
+        day_ns: int | None = None
+        if isinstance(raw_close, str) and raw_close.strip():
+            try:
+                day_ns = _parse_iso_ns_strict(raw_close, field_name="sessionClose")
+            except DomainError:
+                day_ns = None
+        if day_ns is None:
+            parsed_d = date.fromisoformat(d)
+            moment = datetime(parsed_d.year, parsed_d.month, parsed_d.day, 15, 0, 0, tzinfo=zone)
+            delta = moment.astimezone(UTC) - _EPOCH_UTC
+            day_ns = (delta.days * 86_400 + delta.seconds) * _NS_PER_SEC
+        cutoffs.append(min(day_ns, cutoff_ns))
+    return cutoffs
+
+
+def _resolve_shares_series_pit(
+    rows: list[dict[str, Any]],
+    *,
+    window_dates: list[str],
+    day_cutoffs_ns: list[int],
+    cutoff_ns: int,
+    kind: str,
+    timezone: str,
+    split_adjust: bool,
+    split_events: list[tuple[str, float, float, int]],
+) -> pd.Series:
+    """Strictly causal daily share series aligned to ``window_dates`` (zero lookahead)."""
+    import bisect
+
+    records = _parse_pit_share_records(rows, cutoff_ns=cutoff_ns, kind=kind, timezone=timezone)
+    if not records:
+        return pd.Series(np.nan, index=window_dates, dtype=np.float64)
+    known_arr = [item[0] for item in records]
+    values = np.full(len(window_dates), np.nan, dtype=np.float64)
+    for idx, (d, d_cutoff_ns) in enumerate(zip(window_dates, day_cutoffs_ns, strict=True)):
+        pos = bisect.bisect_right(known_arr, d_cutoff_ns) - 1
+        if pos < 0:
+            continue
+        _kn, rep_date, sh_val = records[pos]
+        if split_adjust:
+            sh_val = _apply_pit_split_alignment(
+                sh_val, rep_date, as_of_date=d, as_of_cutoff_ns=d_cutoff_ns, split_events=split_events,
+            )
+        values[idx] = sh_val
+    return pd.Series(values, index=window_dates, dtype=np.float64)
 
 
 # ── Readiness Gate (G08) ───────────────────────────────────────────────────────────────────────────────────────────
@@ -1318,7 +1451,14 @@ def evaluate_watch_readiness(
                     ))
                 continue
 
-        if recipe.neutralize == "industry+size":
+        needs_turnover_shares = recipe.factor_kind in {"mean_turnover", "lowvol_lowturn_composite"}
+        needs_outstanding_shares = (
+            recipe.neutralize == "industry+size"
+            or (needs_turnover_shares and recipe.shares_kind == "outstanding")
+        )
+        needs_float_shares = needs_turnover_shares and recipe.shares_kind == "float"
+
+        if needs_outstanding_shares or needs_float_shares:
             sh_doc = bundle.shares.get(iid) or {}
             if sh_doc.get("problem"):
                 records.append(InstrumentGateRecord(
@@ -1329,35 +1469,67 @@ def evaluate_watch_readiness(
                     evidence={"problem": sh_doc["problem"]},
                 ))
                 continue
-            try:
-                sh = resolve_shares_pit(sh_doc.get("rows") or [], cutoff_ns=cutoff_ns)
-            except DomainError as exc:
-                records.append(InstrumentGateRecord(
-                    instrument_id=iid, symbol=symbol, name=name,
-                    coverage_class=CoverageClass.INVALID,
-                    exclusion_code="invalid_shares_row",
-                    reason=f"股本记录时间戳非法: {exc.message}",  # i18n: ignore
-                    evidence=dict(exc.details or {}),
-                ))
-                continue
-            if sh is None:
-                if strict_fact_coverage:
+            sh_rows = sh_doc.get("rows") or []
+            if needs_outstanding_shares:
+                try:
+                    sh = resolve_shares_pit(sh_rows, cutoff_ns=cutoff_ns, kind="outstanding")
+                except DomainError as exc:
                     records.append(InstrumentGateRecord(
                         instrument_id=iid, symbol=symbol, name=name,
-                        coverage_class=CoverageClass.UNKNOWN_MISSING,
-                        exclusion_code="missing_outstanding_shares",
-                        reason=f"观测日 {day_iso} 缺少已披露总股本数据（市值中性化必需输入）",
-                        evidence={"sessionDate": day_iso},
+                        coverage_class=CoverageClass.INVALID,
+                        exclusion_code="invalid_shares_row",
+                        reason=f"股本记录时间戳非法: {exc.message}",  # i18n: ignore
+                        evidence=dict(exc.details or {}),
                     ))
-                else:
+                    continue
+                if sh is None:
+                    if strict_fact_coverage:
+                        records.append(InstrumentGateRecord(
+                            instrument_id=iid, symbol=symbol, name=name,
+                            coverage_class=CoverageClass.UNKNOWN_MISSING,
+                            exclusion_code="missing_outstanding_shares",
+                            reason=f"观测日 {day_iso} 缺少已披露总股本数据（市值中性化必需输入）",
+                            evidence={"sessionDate": day_iso},
+                        ))
+                    else:
+                        records.append(InstrumentGateRecord(
+                            instrument_id=iid, symbol=symbol, name=name,
+                            coverage_class=CoverageClass.NOT_APPLICABLE,
+                            exclusion_code="no_industry_or_size",
+                            reason="缺少总股本，按原预处理规则排除",
+                            evidence={"sessionDate": day_iso},
+                        ))
+                    continue
+            if needs_float_shares:
+                try:
+                    sh_flt = resolve_shares_pit(sh_rows, cutoff_ns=cutoff_ns, kind="float")
+                except DomainError as exc:
                     records.append(InstrumentGateRecord(
                         instrument_id=iid, symbol=symbol, name=name,
-                        coverage_class=CoverageClass.NOT_APPLICABLE,
-                        exclusion_code="no_industry_or_size",
-                        reason="缺少总股本，按原预处理规则排除",
-                        evidence={"sessionDate": day_iso},
+                        coverage_class=CoverageClass.INVALID,
+                        exclusion_code="invalid_shares_row",
+                        reason=f"流通股本记录时间戳非法: {exc.message}",  # i18n: ignore
+                        evidence=dict(exc.details or {}),
                     ))
-                continue
+                    continue
+                if sh_flt is None:
+                    if strict_fact_coverage:
+                        records.append(InstrumentGateRecord(
+                            instrument_id=iid, symbol=symbol, name=name,
+                            coverage_class=CoverageClass.UNKNOWN_MISSING,
+                            exclusion_code="missing_float_shares",
+                            reason=f"观测日 {day_iso} 缺少已披露流通股本数据（流通换手率必需输入）",
+                            evidence={"sessionDate": day_iso, "sharesKind": "float"},
+                        ))
+                    else:
+                        records.append(InstrumentGateRecord(
+                            instrument_id=iid, symbol=symbol, name=name,
+                            coverage_class=CoverageClass.NOT_APPLICABLE,
+                            exclusion_code="no_float_shares",
+                            reason="缺少流通股本，按预处理规则排除",
+                            evidence={"sessionDate": day_iso, "sharesKind": "float"},
+                        ))
+                    continue
 
         validated_window_bars[iid] = tuple((d, by_day[d][0], by_day[d][1]) for d in f_dates_win)
         if adj_win is not None:
@@ -1521,20 +1693,76 @@ def _neutralize_1d(y: np.ndarray, industries: list[str | None] | None,
     return res
 
 
-def _compute_raw_factor(aligned_close: pd.Series, recipe: DailyWatchRecipe) -> float:
+def _compute_rolling_return_std(aligned_close: pd.Series, window: int) -> float:
+    returns = aligned_close / aligned_close.shift(1) - 1.0
+    rolled = returns.rolling(window, min_periods=1).std(ddof=1)
+    value = float(rolled.iloc[-1])
+    return value if math.isfinite(value) else float("nan")
+
+
+def _compute_mean_turnover(
+    aligned_volume: pd.Series,
+    aligned_shares: pd.Series,
+    *,
+    window: int,
+    min_periods: int,
+    use_log: bool,
+) -> float:
+    valid_vol = aligned_volume.where(aligned_volume > 0)
+    valid_sh = aligned_shares.where(aligned_shares > 0)
+    daily_turn = valid_vol / valid_sh
+    mean_turn = float(daily_turn.rolling(window, min_periods=min_periods).mean().iloc[-1])
+    if not (math.isfinite(mean_turn) and mean_turn > 0):
+        return float("nan")
+    return math.log(mean_turn) if use_log else mean_turn
+
+
+def _compute_raw_factor(
+    aligned_close: pd.Series,
+    recipe: DailyWatchRecipe,
+    *,
+    aligned_volume: pd.Series | None = None,
+    aligned_shares: pd.Series | None = None,
+) -> float:
     """Compute one instrument's raw factor value on the final day of ``aligned_close``."""
     if recipe.factor_kind == "rolling_return_std":
-        returns = aligned_close / aligned_close.shift(1) - 1.0
-        rolled = returns.rolling(recipe.lookback_window, min_periods=1).std(ddof=1)
-        value = float(rolled.iloc[-1])
-        return value if math.isfinite(value) else float("nan")
+        return _compute_rolling_return_std(aligned_close, recipe.lookback_window)
     if recipe.factor_kind == "return_reversal":
         ref = aligned_close.shift(recipe.lookback_window)
         ratio = -(aligned_close / ref - 1.0)
         value = float(ratio.iloc[-1])
         return value if math.isfinite(value) else float("nan")
+    if recipe.factor_kind == "momentum_skip":
+        num = aligned_close.shift(recipe.factor_skip_bars)
+        den = aligned_close.shift(recipe.lookback_window)
+        v_num = float(num.iloc[-1])
+        v_den = float(den.iloc[-1])
+        if not (math.isfinite(v_num) and v_num > 0 and math.isfinite(v_den) and v_den > 0):
+            return float("nan")
+        value = v_num / v_den - 1.0
+        return value if math.isfinite(value) else float("nan")
+    if recipe.factor_kind == "mean_turnover":
+        if aligned_volume is None or aligned_shares is None:
+            return float("nan")
+        tw = recipe.turnover_window if recipe.turnover_window is not None else recipe.lookback_window
+        min_p = recipe.turnover_min_periods if recipe.turnover_min_periods is not None else max(1, tw // 2)
+        return _compute_mean_turnover(
+            aligned_volume, aligned_shares, window=tw, min_periods=min_p, use_log=recipe.turnover_log,
+        )
     raise DomainError(code="invalid_recipe", message="unsupported factor kind",
                       details={"factorKind": recipe.factor_kind})
+
+
+def _apply_clip_and_scale(x: np.ndarray, recipe: DailyWatchRecipe) -> tuple[np.ndarray, np.ndarray]:
+    clipped = x.copy()
+    if recipe.extremes == "mad3":
+        clipped = _mad_clip_1d(clipped, mad_scale=recipe.mad_scale, k=recipe.mad_k)
+    elif recipe.extremes == "pct1":
+        clipped = _pct_clip_1d(clipped)
+    scaled = clipped.copy()
+    if recipe.scale == "zscore":
+        scaled = _zscore_1d(scaled, ddof=recipe.zscore_ddof)
+    return clipped, scaled
 
 
 def compute_daily_watch(
@@ -1565,6 +1793,14 @@ def compute_daily_watch(
     day_iso = bundle.session_date.isoformat()
     cutoff_ns = _parse_iso_ns_strict(bundle.data_cutoff_at, field_name="dataCutoffAt")
     window_dates = list(verdict.window_dates)
+    needs_turnover = recipe.factor_kind in {"mean_turnover", "lowvol_lowturn_composite"}
+    day_cutoffs_ns = (
+        _window_day_cutoffs_ns(
+            bundle.calendar_sessions, window_dates,
+            session_date_iso=day_iso, cutoff_ns=cutoff_ns, timezone=recipe.timezone,
+        )
+        if needs_turnover else []
+    )
     exclusions: list[dict[str, Any]] = []
     candidates: list[dict[str, Any]] = []
 
@@ -1587,6 +1823,7 @@ def compute_daily_watch(
         if cached_bars is not None:
             f_dates = [d for d, _c, _v in cached_bars]
             f_raw_closes = np.asarray([c for _d, c, _v in cached_bars], dtype=np.float64)
+            f_raw_volumes = np.asarray([v for _d, _c, v in cached_bars], dtype=np.float64)
         else:
             by_day, bar_invalid = _parse_and_validate_window_bars(
                 bundle.bars[iid], window_start_iso=window_start_iso, day_iso=day_iso,
@@ -1597,29 +1834,93 @@ def compute_daily_watch(
                                   details={"instrumentId": iid, **inv_evidence})
             f_dates = sorted(by_day)
             f_raw_closes = np.asarray([by_day[d][0] for d in f_dates], dtype=np.float64)
+            f_raw_volumes = np.asarray([by_day[d][1] for d in f_dates], dtype=np.float64)
 
         inst = bundle.instruments.get(iid) or {}
+        factor_rows = (bundle.factors.get(iid) or {}).get("rows") or []
         if recipe.adjustment == "raw" or not inst.get("adjustmentEligible", True):
             adj_closes = f_raw_closes.astype(np.float64, copy=True)
         elif iid in verdict.validated_adjusted_closes:
             adj_closes = np.asarray(verdict.validated_adjusted_closes[iid], dtype=np.float64)
         else:
-            factor_rows = (bundle.factors.get(iid) or {}).get("rows") or []
             adj_closes = adjust_close_pit(
                 f_dates, f_raw_closes, factor_rows,
                 session_date_iso=day_iso, cutoff_ns=cutoff_ns, adjustment=recipe.adjustment,
             )
         close_series = pd.Series(adj_closes, index=f_dates, dtype=np.float64).reindex(window_dates)
-        raw_value = _compute_raw_factor(close_series, recipe)
-        if not math.isfinite(raw_value):
-            exclusions.append({
-                "instrumentId": iid, "symbol": rec.symbol, "name": rec.name,
-                "coverageClass": CoverageClass.INSUFFICIENT_HISTORY.value,
-                "exclusionCode": "insufficient_return_pairs",
-                "reason": "窗口内有效收益率样本不足，无法计算有限波动率",
-                "evidence": {"windowBars": len(window_dates)},
-            })
-            continue
+
+        volume_series: pd.Series | None = None
+        shares_series: pd.Series | None = None
+        if needs_turnover:
+            volume_series = pd.Series(f_raw_volumes, index=f_dates, dtype=np.float64).reindex(window_dates)
+            split_events = (
+                _extract_pit_factor_events_with_known(
+                    list(factor_rows), session_date_iso=day_iso, cutoff_ns=cutoff_ns,
+                )
+                if recipe.split_adjust_shares and factor_rows else []
+            )
+            shares_series = _resolve_shares_series_pit(
+                (bundle.shares.get(iid) or {}).get("rows") or [],
+                window_dates=window_dates,
+                day_cutoffs_ns=day_cutoffs_ns,
+                cutoff_ns=cutoff_ns,
+                kind=recipe.shares_kind,
+                timezone=recipe.timezone,
+                split_adjust=recipe.split_adjust_shares,
+                split_events=split_events,
+            )
+
+        raw_vol: float | None = None
+        raw_turn: float | None = None
+        if recipe.factor_kind == "lowvol_lowturn_composite":
+            raw_vol = _compute_rolling_return_std(close_series, recipe.lookback_window)
+            tw = recipe.turnover_window if recipe.turnover_window is not None else 20
+            min_p = recipe.turnover_min_periods if recipe.turnover_min_periods is not None else max(1, tw // 2)
+            assert volume_series is not None and shares_series is not None
+            raw_turn = _compute_mean_turnover(
+                volume_series, shares_series, window=tw, min_periods=min_p, use_log=recipe.turnover_log,
+            )
+            if not math.isfinite(raw_vol):
+                exclusions.append({
+                    "instrumentId": iid, "symbol": rec.symbol, "name": rec.name,
+                    "coverageClass": CoverageClass.INSUFFICIENT_HISTORY.value,
+                    "exclusionCode": "insufficient_return_pairs",
+                    "reason": "窗口内有效收益率样本不足，无法计算有限波动率",
+                    "evidence": {"windowBars": len(window_dates)},
+                })
+                continue
+            if not math.isfinite(raw_turn):
+                exclusions.append({
+                    "instrumentId": iid, "symbol": rec.symbol, "name": rec.name,
+                    "coverageClass": CoverageClass.INSUFFICIENT_HISTORY.value,
+                    "exclusionCode": "insufficient_turnover_observations",
+                    "reason": "窗口内有效换手率交易日不足，无法计算有限换手率",
+                    "evidence": {"turnoverWindow": tw, "minPeriods": min_p},
+                })
+                continue
+            raw_value = float("nan")  # populated cross-sectionally from standardized components below
+        else:
+            raw_value = _compute_raw_factor(
+                close_series, recipe, aligned_volume=volume_series, aligned_shares=shares_series,
+            )
+            if not math.isfinite(raw_value):
+                excl_code = (
+                    "insufficient_turnover_observations"
+                    if recipe.factor_kind == "mean_turnover" else "insufficient_return_pairs"
+                )
+                excl_reason = (
+                    "窗口内有效换手率交易日不足，无法计算有限换手率"
+                    if recipe.factor_kind == "mean_turnover"
+                    else "窗口内有效收益率样本不足，无法计算有限因子值"
+                )
+                exclusions.append({
+                    "instrumentId": iid, "symbol": rec.symbol, "name": rec.name,
+                    "coverageClass": CoverageClass.INSUFFICIENT_HISTORY.value,
+                    "exclusionCode": excl_code,
+                    "reason": excl_reason,
+                    "evidence": {"windowBars": len(window_dates)},
+                })
+                continue
 
         raw_close_d = float(f_raw_closes[-1])
         industry = (
@@ -1638,6 +1939,8 @@ def compute_daily_watch(
             "symbol": rec.symbol,
             "name": rec.name,
             "rawValue": raw_value,
+            "rawVol": raw_vol,
+            "rawTurn": raw_turn,
             "rawClose": raw_close_d,
             "adjustedClose": float(adj_closes[-1]),
             "industry": industry,
@@ -1661,17 +1964,19 @@ def compute_daily_watch(
             preprocessing_stats={"candidatesBeforePreprocess": 0, "validAfterPreprocess": 0, "tiePairs": 0},
         )
 
-    raw_arr = np.asarray([c["rawValue"] for c in candidates], dtype=np.float64)
-    x = raw_arr.copy()
-    if recipe.extremes == "mad3":
-        x = _mad_clip_1d(x, mad_scale=recipe.mad_scale, k=recipe.mad_k)
-    elif recipe.extremes == "pct1":
-        x = _pct_clip_1d(x)
-    clipped_arr = x.copy()
+    if recipe.factor_kind == "lowvol_lowturn_composite":
+        vol_arr = np.asarray([c["rawVol"] for c in candidates], dtype=np.float64)
+        turn_arr = np.asarray([c["rawTurn"] for c in candidates], dtype=np.float64)
+        _, vol_z = _apply_clip_and_scale(vol_arr, recipe)
+        _, turn_z = _apply_clip_and_scale(turn_arr, recipe)
+        raw_arr = 0.5 * (-vol_z) + 0.5 * (-turn_z)
+        for idx, cand in enumerate(candidates):
+            cand["rawValue"] = float(raw_arr[idx]) if math.isfinite(raw_arr[idx]) else float("nan")
+    else:
+        raw_arr = np.asarray([c["rawValue"] for c in candidates], dtype=np.float64)
 
-    if recipe.scale == "zscore":
-        x = _zscore_1d(x, ddof=recipe.zscore_ddof)
-    scaled_arr = x.copy()
+    clipped_arr, scaled_arr = _apply_clip_and_scale(raw_arr, recipe)
+    x = scaled_arr.copy()
 
     if recipe.neutralize == "industry":
         x = _neutralize_1d(x, [c["industry"] for c in candidates], None)
@@ -1687,11 +1992,12 @@ def compute_daily_watch(
                 code, reason = "lost_in_scaling", "截尾或标准化后截面方差为 0，无法计算有效分值"
             else:
                 code, reason = "no_industry_or_size", "缺少行业或市值暴露，中性化后排除"
+            ev_raw = cand["rawValue"] if math.isfinite(cand["rawValue"]) else None
             exclusions.append({
                 "instrumentId": cand["instrumentId"], "symbol": cand["symbol"], "name": cand["name"],
                 "coverageClass": CoverageClass.NOT_APPLICABLE.value,
                 "exclusionCode": code, "reason": reason,
-                "evidence": {"rawValue": cand["rawValue"]},
+                "evidence": {"rawValue": ev_raw},
             })
             continue
         ranked_rows.append({
@@ -1700,6 +2006,7 @@ def compute_daily_watch(
             "name": cand["name"],
             "score": score,
             "rawValue": cand["rawValue"],
+            "rawVol": cand["rawVol"],
             "clippedValue": float(clipped_arr[idx]),
             "scaledValue": float(scaled_arr[idx]),
             "industry": cand["industry"],
@@ -1727,17 +2034,21 @@ def compute_daily_watch(
     ranked_rows.sort(key=lambda r: (sign * r["score"], r["symbol"], r["instrumentId"]))
 
     tie_pairs = 0
+    is_pure_vol = recipe.factor_kind == "rolling_return_std"
     full_ranking: list[dict[str, Any]] = []
     for pos, row in enumerate(ranked_rows, start=1):
         if pos > 1 and row["score"] == ranked_rows[pos - 2]["score"]:
             tie_pairs += 1
-        full_ranking.append({
+        entry: dict[str, Any] = {
             "rank": pos,
             "instrumentId": row["instrumentId"],
             "symbol": row["symbol"],
             "name": row["name"],
             "score": row["score"],
-            "rawVolatility": row["rawValue"],
+            "rawVolatility": (
+                row["rawValue"] if is_pure_vol
+                else (row["rawVol"] if row["rawVol"] is not None else None)
+            ),
             "industry": row["industry"],
             "rawClose": row["rawClose"],
             "adjustedClose": row["adjustedClose"],
@@ -1746,7 +2057,12 @@ def compute_daily_watch(
             "weight": None,
             "direction": None,
             "reasonCodes": [],
-        })
+        }
+        # Preserve exact schema & result_digest for rolling_return_std (e.g. LOWVOL_DAILY_V1); emit rawValue for
+        # non-volatility / composite factors so UI and reports show the true raw factor value.
+        if not is_pure_vol:
+            entry["rawValue"] = row["rawValue"]
+        full_ranking.append(entry)
 
     top_list = full_ranking[: recipe.top_n]
     exclusions.sort(key=lambda e: (e["symbol"], e["instrumentId"] or ""))
@@ -1921,7 +2237,7 @@ def build_watch_payload(
     targets = []
     for row in computation.top_list:
         delta = delta_by_id.get(row["instrumentId"])
-        targets.append({
+        target_row: dict[str, Any] = {
             "instrumentId": row["instrumentId"],
             "symbol": row["symbol"],
             "name": row["name"],
@@ -1936,7 +2252,10 @@ def build_watch_payload(
                             else (delta["status"] if delta else "selected")),
             "previousRank": delta["previousRank"] if delta else None,
             "rankChange": delta["rankChange"] if delta else None,
-        })
+        }
+        if "rawValue" in row:
+            target_row["rawValue"] = row["rawValue"]
+        targets.append(target_row)
     return {
         "schemaVersion": SCHEMA_VERSION,
         "workspaceId": workspace_id,
@@ -2034,10 +2353,25 @@ def sealed_watch_input_fingerprint(bundle: WatchInputBundle, recipe: DailyWatchR
                                    session_date_iso=day_iso, cutoff_ns=cutoff_ns, timezone=recipe.timezone)]
         for iid in valid_ids
     ] if recipe.neutralize in {"industry", "industry+size"} else [])
-    pit_shares_digest = content_digest([
-        [iid, resolve_shares_pit((bundle.shares.get(iid) or {}).get("rows") or [], cutoff_ns=cutoff_ns)]
-        for iid in valid_ids
-    ] if recipe.neutralize == "industry+size" else [])
+    needs_turnover_shares = recipe.factor_kind in {"mean_turnover", "lowvol_lowturn_composite"}
+    if needs_turnover_shares:
+        pit_shares_items = []
+        for iid in valid_ids:
+            sh_rows = (bundle.shares.get(iid) or {}).get("rows") or []
+            out_val = (
+                resolve_shares_pit(sh_rows, cutoff_ns=cutoff_ns, kind="outstanding")
+                if recipe.neutralize == "industry+size" else None
+            )
+            turn_recs = _parse_pit_share_records(
+                sh_rows, cutoff_ns=cutoff_ns, kind=recipe.shares_kind, timezone=recipe.timezone,
+            )
+            pit_shares_items.append([iid, out_val, [[kn, rd, val] for kn, rd, val in turn_recs]])
+        pit_shares_digest = content_digest(pit_shares_items)
+    else:
+        pit_shares_digest = content_digest([
+            [iid, resolve_shares_pit((bundle.shares.get(iid) or {}).get("rows") or [], cutoff_ns=cutoff_ns)]
+            for iid in valid_ids
+        ] if recipe.neutralize == "industry+size" else [])
     pit_members = sorted(
         (str(r.instrument_id or ""), str(r.symbol or ""), r.coverage_class.value, str(r.exclusion_code or ""))
         for r in verdict.records

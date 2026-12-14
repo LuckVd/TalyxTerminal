@@ -911,6 +911,12 @@ export function SnapshotBoard({
                   </dd>
                 </>
               )}
+              {pickedStock.rawValue != null && (
+                <>
+                  <dt>{t("Raw factor value")}</dt>
+                  <dd className="tx-num">{fixed(pickedStock.rawValue, 6)}</dd>
+                </>
+              )}
               <dt>{t("Industry")}</dt>
               <dd>{pickedStock.industry ?? "—"}</dd>
               {pickedStock.rawClose != null && (

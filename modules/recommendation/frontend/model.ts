@@ -143,6 +143,7 @@ export type Stock = {
   selected?: boolean;
   watchStatus?: string;
   rawVolatility?: number | null;
+  rawValue?: number | null;
   rawClose?: number | null;
   adjustedClose?: number | null;
   industry?: string | null;

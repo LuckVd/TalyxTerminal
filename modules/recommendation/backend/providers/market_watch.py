@@ -293,12 +293,21 @@ class MarketWatchSource:
                                   tzinfo=ZoneInfo(recipe.timezone)).isoformat()
         cutoff_ns = _iso_to_ns(cutoff_iso)
 
-        # Keep enough trading days for warmup + buffer
-        needed_sessions = recipe.warmup_bars + 1 + _WINDOW_BUFFER_TRADING_DAYS
+        # Keep enough trading days for warmup, new-listing filter (60d), and buffer.
+        min_required = max(recipe.warmup_bars + 1, recipe.new_listing_days if recipe.leave_out_new_listings else 0)
+        needed_sessions = min_required + _WINDOW_BUFFER_TRADING_DAYS
         window_sessions = sessions[-needed_sessions:] if len(sessions) > needed_sessions else sessions
         window_start_day = date.fromisoformat(str(window_sessions[0]["date"])) if window_sessions else cal_start
         window_start_iso = window_start_day.isoformat()
         window_start_ns = _local_midnight_ns(window_start_day, recipe.timezone)
+        factors_start_iso = (
+            min(window_start_iso, (session_date - timedelta(days=365)).isoformat())
+            if recipe.split_adjust_shares else window_start_iso
+        )
+        needs_shares = (
+            recipe.neutralize == "industry+size"
+            or recipe.factor_kind in {"mean_turnover", "lowvol_lowturn_composite"}
+        )
 
         if not recipe.index_symbol:
             raise DomainError(code="invalid_recipe", message="index universe recipe requires indexSymbol")
@@ -341,10 +350,10 @@ class MarketWatchSource:
                 bars_map[iid] = await self._read_raw_bars(
                     inst, start_ns=window_start_ns, end_ns=cutoff_ns, timezone=recipe.timezone,
                 )
-                if recipe.adjustment != "raw" and inst.get("adjustmentEligible", True):
+                if (recipe.adjustment != "raw" or recipe.split_adjust_shares) and inst.get("adjustmentEligible", True):
                     fac = await self._read_research_all({
                         "data": "factors", "symbols": [iid],
-                        "start": window_start_iso, "end": day_iso, "asOf": cutoff_iso, "limit": 500,
+                        "start": factors_start_iso, "end": day_iso, "asOf": cutoff_iso, "limit": 500,
                     })
                     fmeta = fac["meta"][0] if fac["meta"] else {}
                     factors_map[iid] = {
@@ -384,7 +393,7 @@ class MarketWatchSource:
                         "paginationError": cls["paginationError"],
                         "metaPresent": cls["metaPresent"],
                     }
-                if recipe.neutralize == "industry+size":
+                if needs_shares:
                     sh = await self._read_research_all({
                         "data": "shares", "symbols": [iid],
                         "end": day_iso, "asOf": cutoff_iso, "limit": 500,

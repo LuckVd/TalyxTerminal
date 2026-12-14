@@ -536,23 +536,28 @@ def render_watch_markdown(result: dict[str, Any]) -> str:
         lines.append(f"| Top20 日间变动 | 新进入 **{diff.get('enteredCount', 0)}** · 退出 **{diff.get('exitedCount', 0)}** · 继续留榜 **{diff.get('retainedCount', 0)}** |")
     lines.append("")
 
+    top_n_label = payload.get("selectedCount") or len(payload.get("targets") or [])
     if outcome == Outcome.EMPTY.value:
-        lines.append("## 2. 前 20 观察名单")
+        lines.append("## 2. 观察名单")
         lines.append("")
         lines.append("_经数据门禁证实：当日所有成分股均因可解释原因排除，有效排名数为 0，正常空榜（`outcome=empty`），非数据失败。_")
         lines.append("")
     else:
-        lines.append("## 2. 前 20 观察名单（按预处理低波分值由低到高）")
+        has_raw_value = any(row.get("rawValue") is not None for row in (payload.get("targets") or []))
+        raw_col_label = "原始因子值" if has_raw_value else "原始250日波动率"
+        lines.append(f"## 2. 前 {top_n_label} 观察名单（按预处理因子分值排序）")
         lines.append("")
-        lines.append("| 排名 | 股票代码 | 股票名称 | CSRC 行业 | 因子分值 | 原始250日波动率 | 上日排名 | 排名变化 | 留榜状态 |")
+        lines.append(f"| 排名 | 股票代码 | 股票名称 | CSRC 行业 | 因子分值 | {raw_col_label} | 上日排名 | 排名变化 | 留榜状态 |")
         lines.append("|---:|---|---|---|---:|---:|---:|---:|---|")
         for row in payload.get("targets") or []:
             prev_r = "—" if row.get("previousRank") is None else str(row["previousRank"])
             chg = _fmt_rank_change(row.get("rankChange"), first=first)
             st = _fmt_watch_status(str(row.get("watchStatus") or "selected"))
+            raw_num = row.get("rawValue") if has_raw_value else row.get("rawVolatility")
+            raw_text = f"{raw_num:.6f}" if raw_num is not None else "—"
             lines.append(
                 f"| {row['rank']} | `{row['symbol']}` | {row.get('name') or '—'} | {row.get('industry') or '—'} | "
-                f"{row['score']:+.6f} | {row['rawVolatility']:.6f} | {prev_r} | {chg} | {st} |"
+                f"{row['score']:+.6f} | {raw_text} | {prev_r} | {chg} | {st} |"
             )
         lines.append("")
 

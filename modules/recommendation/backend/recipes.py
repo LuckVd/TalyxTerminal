@@ -14,7 +14,14 @@ from typing import Any
 
 from .domain import DomainError, content_digest
 
-SUPPORTED_FACTOR_KINDS = frozenset({"rolling_return_std", "return_reversal"})
+SUPPORTED_FACTOR_KINDS = frozenset({
+    "rolling_return_std",
+    "return_reversal",
+    "mean_turnover",
+    "momentum_skip",
+    "lowvol_lowturn_composite",
+})
+SUPPORTED_SHARES_KINDS = frozenset({"outstanding", "float"})
 SUPPORTED_RANK_DIRECTIONS = frozenset({"asc", "desc"})
 SUPPORTED_EXTREMES = frozenset({"none", "mad3", "pct1"})
 SUPPORTED_SCALES = frozenset({"none", "zscore"})
@@ -61,6 +68,12 @@ class DailyWatchRecipe:
     derived_changes: tuple[dict[str, str], ...]
     original_only_omitted: tuple[dict[str, str], ...]
     expected_constituent_count: int | None = None
+    factor_skip_bars: int = 0
+    turnover_window: int | None = None
+    turnover_min_periods: int | None = None
+    turnover_log: bool = False
+    shares_kind: str = "outstanding"
+    split_adjust_shares: bool = False
 
     def __post_init__(self) -> None:
         if not self.recipe_id or not self.recipe_version:
@@ -68,6 +81,9 @@ class DailyWatchRecipe:
         if self.factor_kind not in SUPPORTED_FACTOR_KINDS:
             raise DomainError(code="invalid_recipe", message="unsupported factor kind",
                               details={"factorKind": self.factor_kind})
+        if self.shares_kind not in SUPPORTED_SHARES_KINDS:
+            raise DomainError(code="invalid_recipe", message="unsupported shares kind",
+                              details={"sharesKind": self.shares_kind})
         if self.rank_direction not in SUPPORTED_RANK_DIRECTIONS:
             raise DomainError(code="invalid_recipe", message="unsupported rank direction",
                               details={"rankDirection": self.rank_direction})
@@ -89,12 +105,50 @@ class DailyWatchRecipe:
             isinstance(self.expected_constituent_count, bool) or self.expected_constituent_count < 1
         ):
             raise DomainError(code="invalid_recipe", message="expected_constituent_count must be positive")
+        if isinstance(self.factor_skip_bars, bool) or self.factor_skip_bars < 0:
+            raise DomainError(code="invalid_recipe", message="factor_skip_bars must be non-negative")
+        if self.factor_kind == "momentum_skip" and not (0 < self.factor_skip_bars < self.lookback_window):
+            raise DomainError(code="invalid_recipe", message="momentum_skip requires 0 < factor_skip_bars < lookback_window")
+        if self.turnover_window is not None and (isinstance(self.turnover_window, bool) or self.turnover_window < 2):
+            raise DomainError(code="invalid_recipe", message="turnover_window must be >= 2")
+        if self.factor_kind == "lowvol_lowturn_composite" and self.turnover_window is None:
+            raise DomainError(code="invalid_recipe", message="lowvol_lowturn_composite requires turnover_window")
+        eff_turn_win = self.turnover_window if self.turnover_window is not None else self.lookback_window
+        if self.turnover_min_periods is not None and (
+            isinstance(self.turnover_min_periods, bool)
+            or self.turnover_min_periods < 1
+            or self.turnover_min_periods > eff_turn_win
+        ):
+            raise DomainError(code="invalid_recipe", message="turnover_min_periods must be between 1 and turnover window")
+        if not isinstance(self.turnover_log, bool) or not isinstance(self.split_adjust_shares, bool):
+            raise DomainError(code="invalid_recipe", message="turnover_log and split_adjust_shares must be boolean")
 
     def specification(self) -> dict[str, Any]:
         """Full canonical JSON specification hashed to produce ``recipeDigest``."""
         universe_spec: dict[str, Any] = {"kind": self.universe_kind, "indexSymbol": self.index_symbol}
         if self.expected_constituent_count is not None:
             universe_spec["expectedConstituentCount"] = self.expected_constituent_count
+        factor_spec: dict[str, Any] = {
+            "kind": self.factor_kind,
+            "formula": self.formula,
+            "lookbackWindow": self.lookback_window,
+            "warmupBars": self.warmup_bars,
+            "adjustment": self.adjustment,
+            "adjustmentAnchor": self.adjustment_anchor,
+        }
+        # Only emit new optional fields when non-default so LOWVOL_DAILY_V1.digest() stays bit-exact identical.
+        if self.factor_skip_bars > 0:
+            factor_spec["skipBars"] = self.factor_skip_bars
+        if self.turnover_window is not None:
+            factor_spec["turnoverWindow"] = self.turnover_window
+        if self.turnover_min_periods is not None:
+            factor_spec["turnoverMinPeriods"] = self.turnover_min_periods
+        if self.turnover_log:
+            factor_spec["turnoverLog"] = True
+        if self.shares_kind != "outstanding":
+            factor_spec["sharesKind"] = self.shares_kind
+        if self.split_adjust_shares:
+            factor_spec["splitAdjustShares"] = True
         return {
             "recipeId": self.recipe_id,
             "recipeVersion": self.recipe_version,
@@ -105,14 +159,7 @@ class DailyWatchRecipe:
             "timezone": self.timezone,
             "calendarId": self.calendar_id,
             "universe": universe_spec,
-            "factor": {
-                "kind": self.factor_kind,
-                "formula": self.formula,
-                "lookbackWindow": self.lookback_window,
-                "warmupBars": self.warmup_bars,
-                "adjustment": self.adjustment,
-                "adjustmentAnchor": self.adjustment_anchor,
-            },
+            "factor": factor_spec,
             "preprocessing": {
                 "leaveOut": {
                     "halted": self.leave_out_halted,
@@ -224,8 +271,249 @@ LOWVOL_DAILY_V1 = DailyWatchRecipe(
 )
 
 
+# ── Registered recipe #2: CSI 500 Low Volatility + Low Turnover Composite (csi500-lowvol-lowturn-v1) ───────────────
+
+CSI500_LOWVOL_LOWTURN_V1 = DailyWatchRecipe(
+    recipe_id="csi500-lowvol-lowturn-v1",
+    recipe_version="1.0.0",
+    strategy_name="中证500 低波低换手复合 Top20",
+    display_name="中证500低波低换手复合·独立日频观察榜 (csi500-lowvol-lowturn-v1)",
+    derived_from={
+        "strategyObjectId": "recipe:csi500-lowvol-lowturn-v1",
+        "baselineRunId": "study-20261214-csi500-lowvol-lowturn-v1",
+        "studyPeriod": "2019-01-02~2026-12-10",
+        "originalFormula": "0.5*(-Z(MAD3(Std($close/Ref($close,1)-1, 250)))) + 0.5*(-Z(MAD3(Log(Mean($volume/$shares_out, 20)))))",
+        "originalCadence": "daily",
+        "derivedCadence": "daily",
+    },
+    market="CN",
+    timezone="Asia/Shanghai",
+    calendar_id="XSHG",
+    universe_kind="index",
+    index_symbol="000905.SH",
+    factor_kind="lowvol_lowturn_composite",
+    formula="0.5*(-Z(Std($close/Ref($close,1)-1, 250))) + 0.5*(-Z(Log(Mean($volume/$shares_out, 20))))",
+    lookback_window=250,
+    warmup_bars=250,
+    adjustment="split_dividend",
+    adjustment_anchor="session_date",
+    leave_out_halted=True,
+    leave_out_new_listings=True,
+    leave_out_illiquid=False,
+    new_listing_days=60,
+    extremes="mad3",
+    mad_scale=1.4826,
+    mad_k=3.0,
+    scale="zscore",
+    zscore_ddof=1,
+    neutralize="industry+size",
+    size_basis="raw_close_x_outstanding_shares",
+    rank_direction="desc",
+    top_n=20,
+    tie_break=("symbol", "instrumentId"),
+    signal_edge="close",
+    reused_from_original=(
+        {"item": "universeAndGate", "detail": "复用中证500（000905.SH）500只独立预期成分规模与 G08 数据质量门禁"},  # i18n: ignore
+        {"item": "preprocessing", "detail": "双因子各自先经 MAD3（1.4826×MAD×3）截尾与 Z-Score（ddof=1）标准化，等权合成后再做 MAD3 → Z-Score → CSRC 行业+市值中性化"},  # i18n: ignore
+        {"item": "pointInTimeAdjustment", "detail": "总回报复权锚定观测日 D，换手率总股本按 report_date < exDate <= D 做无前视拆股对齐"},  # i18n: ignore
+    ),
+    derived_changes=(
+        {"item": "dualFactorComposite", "detail": "等权融合 250 日低波与 20 日对数低换手（最少 10 个有效交易日），降序取 Top 20，规避单一低换手的极冷门滞涨尾部"},  # i18n: ignore
+        {"item": "watchOnlyNoPositions", "detail": "独立日频观察榜，仅输出排名、入选名单与日间变化，不生成目标权重或交易指令"},  # i18n: ignore
+    ),
+    original_only_omitted=(
+        {"item": "positionSizingAndExecution", "detail": "独立研究配方无关联 Quant 历史持仓或模拟成交账本，不归属模拟回测收益"},  # i18n: ignore
+    ),
+    expected_constituent_count=500,
+    turnover_window=20,
+    turnover_min_periods=10,
+    turnover_log=True,
+    shares_kind="outstanding",
+    split_adjust_shares=True,
+)
+
+
+# ── Registered recipe #3: CSI 300 Low Volatility Blue-Chip (csi300-lowvol-v1) ──────────────────────────────────────
+
+CSI300_LOWVOL_V1 = DailyWatchRecipe(
+    recipe_id="csi300-lowvol-v1",
+    recipe_version="1.0.0",
+    strategy_name="沪深300 低波动蓝筹 Top15",
+    display_name="沪深300低波动蓝筹·独立日频观察榜 (csi300-lowvol-v1)",
+    derived_from={
+        "strategyObjectId": "recipe:csi300-lowvol-v1",
+        "baselineRunId": "study-20261214-csi300-lowvol-v1",
+        "studyPeriod": "2019-01-02~2026-12-10",
+        "originalFormula": "Std($close/Ref($close,1)-1, 250)",
+        "originalCadence": "daily",
+        "derivedCadence": "daily",
+    },
+    market="CN",
+    timezone="Asia/Shanghai",
+    calendar_id="XSHG",
+    universe_kind="index",
+    index_symbol="000300.SH",
+    factor_kind="rolling_return_std",
+    formula="Std($close/Ref($close,1)-1, 250)",
+    lookback_window=250,
+    warmup_bars=250,
+    adjustment="split_dividend",
+    adjustment_anchor="session_date",
+    leave_out_halted=True,
+    leave_out_new_listings=True,
+    leave_out_illiquid=False,
+    new_listing_days=60,
+    extremes="mad3",
+    mad_scale=1.4826,
+    mad_k=3.0,
+    scale="zscore",
+    zscore_ddof=1,
+    neutralize="industry+size",
+    size_basis="raw_close_x_outstanding_shares",
+    rank_direction="asc",
+    top_n=15,
+    tie_break=("symbol", "instrumentId"),
+    signal_edge="close",
+    reused_from_original=(
+        {"item": "factorOperator", "detail": "直接复用 250 日收益率波动率算子 Std($close/Ref($close,1)-1, 250) 与 MAD3 → Z-Score → 行业+市值中性化管线"},  # i18n: ignore
+        {"item": "pointInTimeAdjustment", "detail": "复权锚定观测日 D（split_dividend），严格满足 G07 无前视与 G08 数据门禁"},  # i18n: ignore
+    ),
+    derived_changes=(
+        {"item": "csi300BlueChipUniverse", "detail": "股票池切换为沪深300（000300.SH，独立预期规模 300 只），低波升序取 Top 15，与中证500 形成大盘蓝筹防御互补"},  # i18n: ignore
+        {"item": "watchOnlyNoPositions", "detail": "独立日频观察榜，仅输出排名、入选名单与日间变化，不生成目标权重或交易指令"},  # i18n: ignore
+    ),
+    original_only_omitted=(
+        {"item": "positionSizingAndExecution", "detail": "独立研究配方无关联 Quant 历史持仓或模拟成交账本，不归属模拟回测收益"},  # i18n: ignore
+    ),
+    expected_constituent_count=300,
+)
+
+
+# ── Registered recipe #4: CSI 300 Low Float Turnover Blue-Chip (csi300-low-turnover-v1) ───────────────────────────
+
+CSI300_LOW_TURNOVER_V1 = DailyWatchRecipe(
+    recipe_id="csi300-low-turnover-v1",
+    recipe_version="1.0.0",
+    strategy_name="沪深300 低换手蓝筹 Top15",
+    display_name="沪深300低换手蓝筹·独立日频观察榜 (csi300-low-turnover-v1)",
+    derived_from={
+        "strategyObjectId": "recipe:csi300-low-turnover-v1",
+        "baselineRunId": "study-20261214-csi300-low-turnover-v1",
+        "studyPeriod": "2019-01-02~2026-12-10",
+        "originalFormula": "Log(Mean($volume/$shares_float, 20))",
+        "originalCadence": "daily",
+        "derivedCadence": "daily",
+    },
+    market="CN",
+    timezone="Asia/Shanghai",
+    calendar_id="XSHG",
+    universe_kind="index",
+    index_symbol="000300.SH",
+    factor_kind="mean_turnover",
+    formula="Log(Mean($volume/$shares_float, 20))",
+    lookback_window=20,
+    warmup_bars=20,
+    adjustment="split_dividend",
+    adjustment_anchor="session_date",
+    leave_out_halted=True,
+    leave_out_new_listings=True,
+    leave_out_illiquid=False,
+    new_listing_days=60,
+    extremes="mad3",
+    mad_scale=1.4826,
+    mad_k=3.0,
+    scale="zscore",
+    zscore_ddof=1,
+    neutralize="industry+size",
+    size_basis="raw_close_x_outstanding_shares",
+    rank_direction="asc",
+    top_n=15,
+    tie_break=("symbol", "instrumentId"),
+    signal_edge="close",
+    reused_from_original=(
+        {"item": "preprocessing", "detail": "复用停牌/次新60日过滤、MAD3 截尾、Z-Score 与 CSRC 行业+市值（总股本口径）中性化管线"},  # i18n: ignore
+        {"item": "strictReadinessGate", "detail": "沪深300 预期成分 300 只，G08 门禁同时校验流通股本（float）与总股本（outstanding）时点完整"},  # i18n: ignore
+    ),
+    derived_changes=(
+        {"item": "floatLogTurnover", "detail": "采用 A 股流通股本换手率 20 日均值取对数 Log(Mean(volume/float_shares, 20))（最少 10 个有效交易日，拆股无前视对齐），避免大盘限售股扭曲与右偏尾部畸变，低换手升序取 Top 15"},  # i18n: ignore
+        {"item": "watchOnlyNoPositions", "detail": "独立日频观察榜，仅输出排名、入选名单与日间变化，不生成目标权重或交易指令"},  # i18n: ignore
+    ),
+    original_only_omitted=(
+        {"item": "positionSizingAndExecution", "detail": "独立研究配方无关联 Quant 历史持仓或模拟成交账本，不归属模拟回测收益"},  # i18n: ignore
+    ),
+    expected_constituent_count=300,
+    turnover_window=20,
+    turnover_min_periods=10,
+    turnover_log=True,
+    shares_kind="float",
+    split_adjust_shares=True,
+)
+
+
+# ── Registered recipe #5: CSI 300 12–1 Momentum Blue-Chip (csi300-momentum-12-1-v1) ───────────────────────────────
+
+CSI300_MOMENTUM_12_1_V1 = DailyWatchRecipe(
+    recipe_id="csi300-momentum-12-1-v1",
+    recipe_version="1.0.0",
+    strategy_name="沪深300 12–1 蓝筹动量 Top15",
+    display_name="沪深300 12–1蓝筹动量·独立日频观察榜 (csi300-momentum-12-1-v1)",
+    derived_from={
+        "strategyObjectId": "recipe:csi300-momentum-12-1-v1",
+        "baselineRunId": "study-20261214-csi300-momentum-12-1-v1",
+        "studyPeriod": "2019-01-02~2026-12-10",
+        "originalFormula": "Ref($close,20)/Ref($close,250)-1",
+        "originalCadence": "daily",
+        "derivedCadence": "daily",
+    },
+    market="CN",
+    timezone="Asia/Shanghai",
+    calendar_id="XSHG",
+    universe_kind="index",
+    index_symbol="000300.SH",
+    factor_kind="momentum_skip",
+    formula="Ref($close,20)/Ref($close,250)-1",
+    lookback_window=250,
+    warmup_bars=250,
+    adjustment="split_dividend",
+    adjustment_anchor="session_date",
+    leave_out_halted=True,
+    leave_out_new_listings=True,
+    leave_out_illiquid=False,
+    new_listing_days=60,
+    extremes="mad3",
+    mad_scale=1.4826,
+    mad_k=3.0,
+    scale="zscore",
+    zscore_ddof=1,
+    neutralize="industry+size",
+    size_basis="raw_close_x_outstanding_shares",
+    rank_direction="desc",
+    top_n=15,
+    tie_break=("symbol", "instrumentId"),
+    signal_edge="close",
+    reused_from_original=(
+        {"item": "preprocessing", "detail": "复用交易所日历对齐总回报复权价、停牌/次新60日过滤、MAD3 → Z-Score → CSRC 行业+市值中性化"},  # i18n: ignore
+        {"item": "strictReadinessGate", "detail": "沪深300 预期成分 300 只，满足 251 交易日热身窗口与 G07/G08 防前视与完整性门禁"},  # i18n: ignore
+    ),
+    derived_changes=(
+        {"item": "momentum12Minus1", "detail": "250 日收益跳过近 20 日短期反转（Ref($close,20)/Ref($close,250)-1），高动量降序取 Top 15，与低波/低换手策略形成趋势互补"},  # i18n: ignore
+        {"item": "styleRiskDisclosure", "detail": "风险提示：高弹性趋势风格、历史回撤较大，建议与低波/低换手分散观察"},  # i18n: ignore
+        {"item": "watchOnlyNoPositions", "detail": "独立日频观察榜，仅输出排名、入选名单与日间变化，不生成目标权重或交易指令"},  # i18n: ignore
+    ),
+    original_only_omitted=(
+        {"item": "positionSizingAndExecution", "detail": "独立研究配方无关联 Quant 历史持仓或模拟成交账本，不归属模拟回测收益"},  # i18n: ignore
+    ),
+    expected_constituent_count=300,
+    factor_skip_bars=20,
+)
+
+
 RECIPES: dict[str, DailyWatchRecipe] = {
     LOWVOL_DAILY_V1.recipe_id: LOWVOL_DAILY_V1,
+    CSI500_LOWVOL_LOWTURN_V1.recipe_id: CSI500_LOWVOL_LOWTURN_V1,
+    CSI300_LOWVOL_V1.recipe_id: CSI300_LOWVOL_V1,
+    CSI300_LOW_TURNOVER_V1.recipe_id: CSI300_LOW_TURNOVER_V1,
+    CSI300_MOMENTUM_12_1_V1.recipe_id: CSI300_MOMENTUM_12_1_V1,
 }
 
 
