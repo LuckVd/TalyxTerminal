@@ -58,6 +58,7 @@ from tests.unit.recommendation_evidence_fixture import (
     RUN_ID,
     SECTION_B_NS,
     build_synthetic_run,
+    materials_manifest_v035,
     materials_response,
 )
 from tests.unit.recommendation_fakes import SyntheticRunSource
@@ -199,12 +200,13 @@ def test_ledger_positive_weight_on_frozen_universe_non_ranked_symbol_is_rejected
 
 
 def test_native_producer_seeds_zero_weights_across_frozen_universe():
-    """Producer contract pin: ``modules/quant/native/strategy_presets.py`` initializes explicit ``0.0`` weights
-    across ``self.instrument_ids`` (the frozen universe), never only the current section's ranked rows."""
+    """Producer contract pin: ``modules/quant/native/strategy_presets.py`` (Quant v0.3.5 E4 signal preset)
+    explicitly assigns ``0.0`` weights to non-selected instruments in the present cross-section."""
     source = (Path(__file__).resolve().parents[2] / "modules/quant/native/strategy_presets.py") \
         .read_text(encoding="utf-8")
     assert re.search(
-        r"weights\s*=\s*\{str\(item\):\s*0\.0\s+for\s+item\s+in\s+self\.instrument_ids\b", source
+        r"targets\s*=\s*\{sym:\s*\(weight\s+if\s+sym\s+in\s+chosen_set\s+else\s+0\.0\)\s+for\s+sym\s+in\s+present\}",
+        source,
     ) is not None
 
 
@@ -213,7 +215,8 @@ def test_native_producer_seeds_zero_weights_across_frozen_universe():
 
 async def _run_with_real_module_process(run_fixture, callback):
     """Spin up a real ``talyx_sdk.process.ModuleProcess`` bound to a real loopback stream pair on the active
-    event loop, with a wire-speaking Host peer handling ``quant.list_runs`` and ``quant.read_run_materials``."""
+    event loop, with a wire-speaking Host peer handling Quant v0.3.5 ``quant.list_runs`` and
+    ``quant.read_run(part='materials')``."""
     wire_calls: list[dict] = []
     rpc_threads: list[int] = []
 
@@ -238,15 +241,14 @@ async def _run_with_real_module_process(run_fixture, callback):
                         items.append({
                             "runId": run_fixture.run_id,
                             "number": run_fixture.run_record["number"],
-                            "workspaceId": owner,
                             "state": run_fixture.run_record["state"],
                             "runKind": run_fixture.run_record["runKind"],
                         })
                     answer = {"items": items, "nextCursor": None, "total": len(items)}
                     writer.write(wire.frame({"t": "result", "id": envelope["id"]}, wire.encode(answer)))
                     await writer.drain()
-                elif cap == "quant.read_run_materials":
-                    answer = materials_response(run_fixture)
+                elif cap == "quant.read_run" and payload.get("part") == "materials":
+                    answer = materials_manifest_v035(run_fixture)
                     writer.write(wire.frame({"t": "result", "id": envelope["id"]}, wire.encode(answer)))
                     await writer.drain()
                 else:
@@ -333,7 +335,8 @@ def test_quant_evidence_source_records_history_on_real_module_process_loop(store
 
     result, wire_calls, rpc_threads, loop_thread = asyncio.run(scenario())
     assert result["verdict"] == "passed"
-    assert [call["cap"] for call in wire_calls] == ["quant.list_runs", "quant.read_run_materials"]
+    assert [call["cap"] for call in wire_calls] == ["quant.list_runs", "quant.read_run"]
+    assert wire_calls[1]["payload"] == {"runId": RUN_ID, "part": "materials"}
     assert all(call["ws"] == WORKSPACE for call in wire_calls)
     assert rpc_threads and all(tid == loop_thread for tid in rpc_threads)
     assert consume_threads and all(tid != loop_thread for tid in consume_threads)
@@ -370,7 +373,7 @@ def test_quant_evidence_source_refuses_foreign_workspace_before_materials_on_rea
     assert error.details["stage"] == "ownership"
     assert wire_calls and all(call["cap"] == "quant.list_runs" for call in wire_calls)
     assert all(call["ws"] == OTHER_WORKSPACE for call in wire_calls)
-    assert "quant.read_run_materials" not in [call["cap"] for call in wire_calls]
+    assert "quant.read_run" not in [call["cap"] for call in wire_calls]
     assert query_history(store, OTHER_WORKSPACE) == []
     assert store._conn().execute(
         "SELECT COUNT(*) AS n FROM day_slots WHERE workspace_id=?", (OTHER_WORKSPACE,)

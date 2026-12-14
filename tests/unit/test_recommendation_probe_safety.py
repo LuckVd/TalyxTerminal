@@ -9,6 +9,7 @@ stops before ``read_run_materials`` — the fake client asserts that.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 
 import pytest
@@ -20,7 +21,7 @@ from tests.unit.recommendation_evidence_fixture import (
     OBJECT_ID,
     RUN_ID,
     build_synthetic_run,
-    materials_response,
+    materials_manifest_v035,
 )
 
 OTHER_RUN = "run-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -45,6 +46,7 @@ class FakeQuantClient:
         self.error = error
         self.list_runs_calls: list[dict] = []
         self.materials_calls: list[str] = []
+        self.library_calls: list[dict] = []
         self.materials: dict | None = None
 
     async def list_runs(self, payload: dict, *, workspace: str | None = None) -> dict:
@@ -57,27 +59,32 @@ class FakeQuantClient:
                 return {key: value for key, value in page.items() if not key.startswith("_")}
         return {"items": [], "nextCursor": None, "total": 0}
 
-    async def read_run_materials(self, payload: dict, *, workspace: str | None = None) -> dict:
-        self.materials_calls.append(payload.get("runId"))
-        if self.materials is None:
-            raise AssertionError("read_run_materials must not be called in this scenario")
-        return self.materials
-
     async def read_run(self, payload: dict, *, workspace: str | None = None) -> dict:
+        if payload.get("part") == "materials":
+            self.materials_calls.append(payload.get("runId"))
+            if self.materials is None:
+                raise AssertionError("read_run(part='materials') must not be called in this scenario")
+            if self.materials.get("part") == "materials" and "data" in self.materials:
+                return self.materials
+            return {"runId": payload.get("runId"), "part": "materials", "data": self.materials}
         return {"data": {}}
 
     async def read_run_table(self, payload: dict, *, workspace: str | None = None) -> dict:
         return {"columns": [], "total": 0, "nextCursor": None, "rows": []}
 
-    async def read_library_item(self, payload: dict, *, workspace: str | None = None) -> dict:
-        return {}
+    async def read_library(self, payload: dict, *, workspace: str | None = None) -> dict:
+        self.library_calls.append(payload)
+        return {"item": {"name": payload.get("name")}, "selectedVersion": {"versionId": payload.get("versionId")}}
 
     async def read_library_values(self, payload: dict, *, workspace: str | None = None) -> dict:
         return {"meta": {}, "rows": []}
 
 
-def run_row(run_id: str, *, workspace: str = TRUSTED, state: str = "completed") -> dict:
-    return {"runId": run_id, "number": 1, "workspaceId": workspace, "state": state, "runKind": "run"}
+def run_row(run_id: str, *, workspace: str | None = None, state: str = "completed") -> dict:
+    row = {"runId": run_id, "number": 1, "state": state, "runKind": "single"}
+    if workspace is not None:
+        row["workspaceId"] = workspace
+    return row
 
 
 def probe_with(client: FakeQuantClient) -> QuantProbe:
@@ -87,12 +94,12 @@ def probe_with(client: FakeQuantClient) -> QuantProbe:
 
 
 def test_ownership_is_proven_by_paging_the_own_workspace(tmp_path):
-    fixture = build_synthetic_run(tmp_path / "quant")
+    fixture = build_synthetic_run(tmp_path / "quant", workspace_id=TRUSTED)
     client = FakeQuantClient([
         {"_cursor_in": None, "items": [run_row(OTHER_RUN)], "nextCursor": "1", "total": 2},
         {"_cursor_in": "1", "items": [run_row(RUN_ID)], "nextCursor": None, "total": 2},
     ])
-    client.materials = materials_response(fixture)
+    client.materials = materials_manifest_v035(fixture)
     probe = probe_with(client)
     ownership = asyncio_run(prove(probe))
     assert ownership["verified"] is True and ownership["pages"] == 2
@@ -106,6 +113,48 @@ def test_ownership_is_proven_by_paging_the_own_workspace(tmp_path):
     assert report["verdict"] == "passed"
     assert report["authorization"]["workspaceOwnership"]["verified"] is True
     assert report["authorization"]["useAuthorization"]["code"] == "use_authorization_not_claimed"
+
+
+def test_materials_workspace_and_object_mismatch_refuses_even_after_list_runs(tmp_path):
+    fixture = build_synthetic_run(tmp_path / "quant", workspace_id="ws-other")
+    client = FakeQuantClient([{"_cursor_in": None, "items": [run_row(RUN_ID)], "nextCursor": None, "total": 1}])
+    client.materials = materials_manifest_v035(fixture)
+    probe = probe_with(client)
+    with pytest.raises(OwnershipRefused) as refusal:
+        asyncio_run(probe.verify(RUN_ID, expectations=fixture.expectations, object_id=OBJECT_ID))
+    assert refusal.value.code == "source_workspace_mismatch"
+
+    fixture_owned = build_synthetic_run(tmp_path / "quant2", workspace_id=TRUSTED)
+    manifest = materials_manifest_v035(fixture_owned)
+    manifest["data"]["objectId"] = "other-object-id"
+    client.materials = manifest
+    with pytest.raises(OwnershipRefused) as obj_refusal:
+        asyncio_run(probe.verify(RUN_ID, expectations=fixture_owned.expectations, object_id=OBJECT_ID))
+    assert obj_refusal.value.code == "run_object_mismatch"
+
+
+def test_materials_handoff_file_ref_is_verified_and_read_without_path_leaks(tmp_path):
+    fixture = build_synthetic_run(tmp_path / "quant", workspace_id=TRUSTED)
+    manifest_data = materials_manifest_v035(fixture)["data"]
+    handoff_file = tmp_path / "secret-handoff-materials.json"
+    raw = json.dumps(manifest_data, ensure_ascii=False).encode("utf-8")
+    handoff_file.write_bytes(raw)
+    sha = hashlib.sha256(raw).hexdigest()
+
+    client = FakeQuantClient([{"_cursor_in": None, "items": [run_row(RUN_ID)], "nextCursor": None, "total": 1}])
+    client.materials = {"runId": RUN_ID, "part": "materials",
+                        "data": {"file": {"path": str(handoff_file), "sha256": sha, "bytes": len(raw)}}}
+    report = asyncio_run(probe_with(client).verify(RUN_ID, expectations=fixture.expectations, object_id=OBJECT_ID))
+    assert report["verdict"] == "passed"
+    assert str(tmp_path) not in json.dumps(report)
+
+    # Tampered sha256 refuses cleanly with no OS path leaked.
+    client.materials = {"runId": RUN_ID, "part": "materials",
+                        "data": {"file": {"path": str(handoff_file), "sha256": "0" * 64, "bytes": len(raw)}}}
+    with pytest.raises(ContractError) as exc:
+        asyncio_run(probe_with(client).verify(RUN_ID, expectations=fixture.expectations, object_id=OBJECT_ID))
+    assert exc.value.code == "conflict"
+    assert str(tmp_path) not in str(exc.value)
 
 
 def test_ownership_refuses_a_run_of_another_workspace_without_reading_materials():
@@ -192,13 +241,16 @@ def test_materials_data_pointers_are_never_echoed():
 
     client = FakeQuantClient()
     probe = probe_with(client)
-    client.materials = {"kind": "strategy", "runId": RUN_ID, "state": "completed",
-                        "data": {"barsPath": "/home/user/data/store/modules/quant/qruns/x/bars.parquet",
-                                 "infoPath": "/home/user/data/store/modules/quant/qruns/x/info.json"}}
-    answer = asyncio.run(probe.evidence(RUN_ID))
+    client.materials = {"objectKind": "strategy", "runId": RUN_ID, "state": "completed",
+                        "barsPath": "/home/user/data/store/modules/quant/runs/x/bars.parquet",
+                        "infoPath": "/home/user/data/store/modules/quant/runs/x/info.json",
+                        "runDirectory": "/home/user/data/store/modules/quant/runs/x",
+                        "files": []}
+    answer = asyncio.run(probe.evidence(RUN_ID, library_version="ver-abc"))
     assert answer["materials"]["data"] == {"keys": ["barsPath", "infoPath"]}
     assert "/home" not in json.dumps(answer["materials"])
-    client.materials = dict(client.materials, data=None)
+    assert client.library_calls == [{"versionId": "ver-abc"}]
+    client.materials = {"objectKind": "strategy", "runId": RUN_ID, "state": "completed", "files": []}
     assert asyncio.run(probe.evidence(RUN_ID))["materials"]["data"] is None
 
 

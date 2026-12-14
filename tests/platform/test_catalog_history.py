@@ -60,7 +60,7 @@ class WindowReads:
 
     async def call(self, action, payload, *, workspace):
         assert workspace == self.trusted
-        assert action in {"quant.list_runs", "quant.list_objects", "quant.read_run_materials", "quant.read_run"}
+        assert action in {"quant.list_runs", "quant.list_objects", "quant.read_run"}
         self.serial += 1
         frame = {"t": "call", "cap": action, "ws": workspace, "id": str(self.serial)}
         await self.socket.send(json.dumps(frame).encode() + b"\n" + json.dumps(payload).encode())
@@ -122,7 +122,7 @@ def _build_ranked_descending_run(
     corrupt_ledger_weight: bool = False,
 ) -> tuple[dict, dict]:
     """Synthetic #4-shaped ranked run: descending score order, top_n=10, 0.095 each, plus 1 skipped event."""
-    run_root = quant_dir / "qruns" / run_id
+    run_root = quant_dir / "runs" / run_id
     unit = "001---rev---top10---"
     report_dir = run_root / "output" / "python" / unit
     report_dir.mkdir(parents=True)
@@ -295,7 +295,7 @@ def _build_execution_only_run(
     include_orders: bool = True,
 ) -> tuple[dict, dict]:
     """Synthetic #1-shaped execution-only run: no decision/ranking evidence, only simulated orders & fills."""
-    run_root = quant_dir / "qruns" / run_id
+    run_root = quant_dir / "runs" / run_id
     (run_root / "output" / "strategy").mkdir(parents=True, exist_ok=True)
     native_etf = "510300_SH-CN-17076700.SIM_CNY"
     stable_etf = "vi2_" + hashlib.sha256(b"510300.SH").hexdigest()[:24]
@@ -631,7 +631,7 @@ def test_catalog_history_end_to_end_on_isolated_three_process_platform(tmp_path)
                     object_name="策略1 合成趋势过滤持有", created_ms=base_ms + 30_000, include_orders=True,
                 )
                 # Sweep run on #1 (no execution artifacts, runKind='sweep')
-                (quant_dir / "qruns" / RUN1_SWEEP_ID).mkdir(parents=True, exist_ok=True)
+                (quant_dir / "runs" / RUN1_SWEEP_ID).mkdir(parents=True, exist_ok=True)
                 rec1_sweep = {
                     "id": RUN1_SWEEP_ID, "objectId": RUN1_OBJECT_ID, "name": obj1["name"],
                     "objectKind": "strategy", "state": "completed", "number": 2, "runKind": "sweep",

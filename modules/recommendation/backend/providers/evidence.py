@@ -2,7 +2,8 @@
 references the Quant public contract returned (M2-A.2 rework of the M2-A.1 consumer).
 
 The rule this whole file enforces: **the only files that exist are the ones the contract returned.** Every read
-below resolves its path through the ``paths`` mapping of a ``quant.read_run_materials`` response — never by joining
+below resolves its path through the normalized ``paths`` mapping of a ``quant.read_run(part="materials")``
+response — never by joining
 a module-private directory, never by enumerating neighbours of a returned reference, never by trusting a relative
 path found inside a document for a file the contract did not hand over.
 
@@ -438,6 +439,68 @@ def _canonical_digest(value) -> str | None:
         return None
 
 
+def normalize_run_materials(raw: Any) -> dict[str, Any]:
+    """Normalize a Quant v0.3.5 ``read_run(part="materials")`` envelope/manifest or legacy materials dict into the
+    canonical consumer shape (``runId``, ``kind``, ``object``, ``state``, ``paths``, ``settings``, ``data``, ...).
+
+    Never trusts duplicate or malformed ``files`` entries: if ``files`` contains a non-dict item, non-string
+    ``name``/``path``, or a duplicate ``name``, ``paths`` is omitted so downstream checks refuse cleanly."""
+    if not isinstance(raw, dict):
+        return {}
+    source = raw["data"] if raw.get("part") == "materials" and isinstance(raw.get("data"), dict) else raw
+    if not isinstance(source, dict):
+        return {}
+
+    out: dict[str, Any] = {}
+    for key in ("runId", "state", "number", "objectId", "workspaceId", "runKind", "bindings"):
+        if key in source:
+            out[key] = source[key]
+    out["kind"] = source["kind"] if source.get("kind") is not None else source.get("objectKind")
+
+    if source.get("object") is not None:
+        out["object"] = source["object"]
+    elif isinstance(source.get("invocation"), dict) and isinstance(source["invocation"].get("title"), str):
+        out["object"] = source["invocation"]["title"]
+    elif "objectId" in source:
+        out["object"] = source["objectId"]
+
+    if isinstance(source.get("settings"), dict):
+        out["settings"] = source["settings"]
+    elif isinstance(source.get("effectiveSettings"), dict):
+        out["settings"] = source["effectiveSettings"]
+    else:
+        out["settings"] = {}
+
+    if source.get("dataTo") is not None:
+        out["dataTo"] = source["dataTo"]
+    elif isinstance(source.get("freezeMeta"), dict) and source["freezeMeta"].get("end") is not None:
+        out["dataTo"] = source["freezeMeta"]["end"]
+
+    if source.get("data") is not None:
+        out["data"] = source["data"]
+    else:
+        pointers = {k: source[k] for k in ("barsPath", "infoPath") if source.get(k) is not None}
+        out["data"] = pointers or None
+
+    if "paths" in source:
+        out["paths"] = source["paths"]
+    elif "files" in source and isinstance(source["files"], list):
+        paths: dict[str, str] = {}
+        valid = True
+        for item in source["files"]:
+            if not isinstance(item, dict):
+                valid = False
+                break
+            name, path = item.get("name"), item.get("path")
+            if not isinstance(name, str) or not isinstance(path, str) or name in paths:
+                valid = False
+                break
+            paths[name] = path
+        if valid:
+            out["paths"] = paths
+    return out
+
+
 # ── the consumer ────────────────────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -478,7 +541,14 @@ def consume_materials(materials: dict, expectations: GoldenExpectations | None =
         return entry
 
     try:
-        report = _consume(materials if isinstance(materials, dict) else {}, expectations, request_run_id,
+        normalized = (
+            normalize_run_materials(materials)
+            if isinstance(materials, dict)
+            and "paths" not in materials
+            and ("files" in materials or materials.get("part") == "materials")
+            else (materials if isinstance(materials, dict) else {})
+        )
+        report = _consume(normalized, expectations, request_run_id,
                           ownership, record, not_run, extract, cash_contract)
     except Exception:  # noqa: BLE001 - the consumer never escapes with an exception (paths stay unspoken)
         record("evidence_consumed", False, phase="structure", code="evidence_consumer_error")

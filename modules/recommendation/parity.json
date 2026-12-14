@@ -1,5 +1,5 @@
 {
-  "POST /probe/quant": {"userOnly": "M2-A.1 诊断探针（默认不注册，仅 TALYX_RECOMMENDATION_PROBE=1 的隔离环境启用）：经生成公开客户端调用 Quant 已声明的只读动作，并按 read_run_materials 实际返回的引用做只读证据消费核验；错误只返回稳定错误码，不含堆栈与机器路径，不产生任何写入或运行。"},
+  "POST /probe/quant": {"userOnly": "M2-A.1 诊断探针（默认不注册，仅 TALYX_RECOMMENDATION_PROBE=1 的隔离环境启用）：经生成公开客户端调用 Quant 已声明的只读动作，并按 read_run(part=\"materials\") 实际返回的引用做只读证据消费核验；错误只返回稳定错误码，不含堆栈与机器路径，不产生任何写入或运行。"},
   "GET /dashboard": {"userOnly": "本地个人面板状态：策略、绑定、任务、通知和历史列表，不含完整排名，不公开工作区数据。"},
   "GET /snapshots/{snapshot_id}": {"userOnly": "个人面板核对工作区内一份冻结快照的完整名单与依据。"},
   "GET /sources": {"userOnly": "在个人面板选择本地已完成回测作为历史来源，只读。"},

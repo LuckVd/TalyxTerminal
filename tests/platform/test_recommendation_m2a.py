@@ -69,7 +69,7 @@ def seed_isolated_quant(data_dir: Path) -> dict:
     """The isolated seed, recorded for the archive: which synthetic records and files were placed, and nothing
     from production. The run directory was already generated in place by the fixture builder."""
     quant_dir = data_dir / "modules" / "quant"
-    run_root = quant_dir / "qruns" / RUN_ID
+    run_root = quant_dir / "runs" / RUN_ID
     fixture = json.loads((data_dir / "m2a1-fixture.json").read_text(encoding="utf-8"))
 
     records = sqlite3.connect(quant_dir / "work-records.sqlite3")
@@ -87,7 +87,7 @@ def seed_isolated_quant(data_dir: Path) -> dict:
         "productionCopies": 0,
         "runId": RUN_ID,
         "objectId": OBJECT_ID,
-        "runDirectory": {"relative": f"qruns/{RUN_ID}",
+        "runDirectory": {"relative": f"runs/{RUN_ID}",
                          "files": sorted(str(path.relative_to(run_root)) for path in run_root.rglob("*")
                                          if path.is_file())},
         "recordsRows": ["qobject/" + OBJECT_ID, "qrun/" + RUN_ID],
@@ -353,14 +353,15 @@ async def record_formal(input: RecordInput, call: Call) -> dict[str, Any]:
 
     source = QuantEvidenceSource(CTX, workspace=workspace)
     materials_reads = 0
-    real_read_materials = source._probe.client.read_run_materials
+    real_read_run = source._probe.client.read_run
 
-    async def counted_read_materials(payload: dict, *, workspace: str | None = None):
+    async def counted_read_run(payload: dict, *, workspace: str | None = None):
         nonlocal materials_reads
-        materials_reads += 1
-        return await real_read_materials(payload, workspace=workspace)
+        if payload.get("part") == "materials":
+            materials_reads += 1
+        return await real_read_run(payload, workspace=workspace)
 
-    source._probe.client.read_run_materials = counted_read_materials
+    source._probe.client.read_run = counted_read_run
     record_async = getattr(history_module, "record_run_history_async", None)
     if record_async is None:
         return {"ok": False, "error": {"code": "record_run_history_async_missing"},

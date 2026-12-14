@@ -51,12 +51,11 @@ OTHER_SECTION_MS = SECTION_A_NS // 1_000_000
 
 
 def producer_order_sides() -> tuple[str, ...]:
-    """The ledger order directions, read from the producer's own mapping site — ``order_rows`` turns the native
-    engine's side into the ledger's ``Buy``/``Sell``. The producer module is read as text, never imported: it
-    only resolves inside the native runner environment."""
-    source = (Path(__file__).resolve().parents[2] / "modules/quant/native/strategy_report.py") \
+    """The order directions, read from the Quant v0.3.5 native strategy report's mapping site
+    (``modules/quant/native/strategy_engine/report.py``, ``order_rows``)."""
+    source = (Path(__file__).resolve().parents[2] / "modules/quant/native/strategy_engine/report.py") \
         .read_text(encoding="utf-8")
-    block = re.search(r'"side": "(Buy|Sell)" if str\(value\.get\("side"\)\) == "BUY" else "(Buy|Sell)"', source)
+    block = re.search(r'"side": "(Buy|Sell)" if o\.side == 1 else "(Buy|Sell)"', source)
     assert block is not None, "the native side mapping site moved; update this contract test"
     return (block.group(1), block.group(2))
 

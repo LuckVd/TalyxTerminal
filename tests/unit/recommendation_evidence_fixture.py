@@ -128,7 +128,7 @@ class SyntheticRun:
 
 def build_synthetic_run(data_root: Path, *, workspace_id: str = "seed-workspace",
                         positive_targets: int = TARGETS_PER_SECTION, ledger_cash: bool = True) -> SyntheticRun:
-    """Create the whole run under ``data_root/qruns/<runId>/`` and return its records and golden expectations.
+    """Create the whole run under ``data_root/runs/<runId>/`` and return its records and golden expectations.
 
     ``positive_targets`` sizes the strategy's equal-weight top-N (the default 18 mirrors the M2-A fixture; 20
     mirrors the real #8 semantics of 20 × 4.75% + 5% remaining cash), and ``ledger_cash`` decides whether the
@@ -139,7 +139,7 @@ def build_synthetic_run(data_root: Path, *, workspace_id: str = "seed-workspace"
 
     excluded = MEMBERS_AT_DECISION - positive_targets      # ranked-but-not-selected slots carry the explicit zeros
     invested = round(positive_targets * WEIGHT_EACH, 10)
-    run_root = data_root / "qruns" / RUN_ID
+    run_root = data_root / "runs" / RUN_ID
     report_dir = run_root / REPORT_DIR
     report_dir.mkdir(parents=True)
     (run_root / "output" / "data").mkdir(parents=True, exist_ok=True)
@@ -392,7 +392,7 @@ def build_synthetic_run(data_root: Path, *, workspace_id: str = "seed-workspace"
 
 def materials_response(fixture: SyntheticRun, *, references: set[str] | None = None,
                        state: str = "completed") -> dict:
-    """The ``read_run_materials`` shape the module would have received: paths are exactly the returned references,
+    """The normalized materials shape the consumer works on: paths are exactly the returned references,
     keyed run-root relative like the real contract. ``references`` narrows the returned set (a missing key means
     the contract did not return it — the file may still sit on disk, which is irrelevant by the rule this fixture
     exists to prove)."""
@@ -403,3 +403,36 @@ def materials_response(fixture: SyntheticRun, *, references: set[str] | None = N
             paths[path.relative_to(fixture.root).as_posix()] = str(path)
     return {"kind": "strategy", "object": OBJECT_NAME, "runId": RUN_ID, "number": 1, "state": state,
             "settings": {}, "metrics": {}, "dataTo": "2026-12-07", "failure": None, "paths": paths, "data": None}
+
+
+def materials_manifest_v035(fixture: SyntheticRun, *, references: set[str] | None = None,
+                            state: str = "completed") -> dict:
+    """The Quant v0.3.5 ``quant.read_run(part="materials")`` envelope shape: ``files:[{name,path,bytes}]``,
+    ``objectKind``, ``objectId``, ``workspaceId``, ``effectiveSettings``, ``runDirectory``, etc."""
+    files: list[dict] = []
+    for path in sorted(fixture.root.rglob("*")):
+        if path.is_file() and (references is None or path.relative_to(fixture.root).as_posix() in references):
+            files.append({
+                "name": path.relative_to(fixture.root).as_posix(),
+                "path": str(path),
+                "bytes": path.stat().st_size,
+            })
+    return {
+        "runId": fixture.run_id,
+        "part": "materials",
+        "data": {
+            "runId": fixture.run_id,
+            "objectId": fixture.object_id,
+            "objectKind": "strategy",
+            "runKind": fixture.run_record.get("runKind", "single"),
+            "state": state,
+            "workspaceId": fixture.run_record["workspaceId"],
+            "effectiveSettings": fixture.run_record.get("settings") or {},
+            "freezeId": None,
+            "barsPath": None,
+            "infoPath": None,
+            "freezeMeta": None,
+            "runDirectory": str(fixture.root),
+            "files": files,
+        },
+    }

@@ -58,14 +58,18 @@ EXAMPLE_SECTION_MS = SECTION_B_NS // 1_000_000
 
 
 def producer_order_keys() -> tuple[str, ...]:
-    """The native ledger's order keys, read from the producer's own serialization site — the contract the
-    consumer's fact keys and the fixture's ledger rows must both follow (M2-B.2). The producer module is read
-    as text, never imported: it only resolves inside the native runner environment."""
-    source = (Path(__file__).resolve().parents[2] / "modules/quant/native/strategy_report.py") \
+    """The native strategy report's order keys, read from the Quant v0.3.5 producer's serialization site
+    (``modules/quant/native/strategy_engine/report.py``) and mapped to the historical ledger's preserved fact
+    keys (where ``instrument`` is stored under ``name``). Confirms ``qty`` (never ``quantity``) and the full
+    set of execution facts stay pinned to the native producer."""
+    source = (Path(__file__).resolve().parents[2] / "modules/quant/native/strategy_engine/report.py") \
         .read_text(encoding="utf-8")
-    block = re.search(r'"orders": \[\{(.*?)\} for row in mine\]', source, re.DOTALL)
-    assert block is not None, "the native orders serialization site moved; update this contract test"
-    return tuple(re.findall(r'"([a-z_]+)":\s*row\[', block.group(1)))
+    block = re.search(r"order_rows\.append\(\{(.*?)\}\)", source, re.DOTALL)
+    assert block is not None, "the native order_rows serialization site moved; update this contract test"
+    native_keys = tuple(re.findall(r'"([a-zA-Z_]+)":\s*', block.group(1)))
+    assert "quantity" not in native_keys and "qty" in native_keys
+    assert {"instrument", "side", "qty", "filled", "price", "status", "reason"} <= set(native_keys)
+    return ("name", "side", "qty", "filled", "price", "status", "reason")
 
 
 def make_config(run) -> BindingConfig:

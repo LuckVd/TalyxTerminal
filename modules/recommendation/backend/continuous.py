@@ -11,8 +11,9 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo
 
-from .domain import BindingConfig, DomainError, request_key
 from talyx_sdk.i18n import t
+
+from .domain import BindingConfig, DomainError, request_key
 
 
 def _require(ok, code: str, field: str) -> None:
@@ -45,19 +46,19 @@ def continuous_preflight(config: BindingConfig | None = None, *, session_date: s
     if config is None or config.signal_pins:
         missing("independentRollingVersions", "没有已核验的独立滚动信号和逐项入库、发布收据。",
                 "保留原钉版；独立版本须核对配方、精确标签、覆盖、修订和历史差异。",
-                "quant.publish_run / quant.read_library_values", "no_verified_rolling_signal_version")
+                "quant.publish_snapshot / quant.read_library_values", "no_verified_rolling_signal_version")
     missing("frozenStrategy", "复制当前对象不能证明复现了历史策略源码、参数、设置及环境。",
             "由 Quant 对获准的冻结版本创建隔离运行，核对指纹，禁止回写原对象。",
-            "quant.create_object(copyOf, fromRun) / quant.read_run_materials")
+            "quant.create_object(fromRun) / quant.read_run(part=\"materials\")")
     missing("sealedInputsOnly", "原生启动不能指定封存清单并强制禁止隐式补采。",
             "需要只消费核验快照的原生入口、行情任务终态、交易日历和收盘覆盖凭据。",
             "quant.start_run(objectId)")
     missing("recoverableSubmission", "无法凭调用方关联键安全认领和核对提交结果不明的任务。",
             "需要按工作区和归属隔离的幂等提交、查回和取消；未知任务不可重提。",
-            "quant.start_run / quant.list_runs / quant.cancel_run")
+            "quant.start_run / quant.list_runs / quant.manage_run(op=\"cancel\")")
     missing("nativePrefixParity", "尚未证明截断运行末态可作为连续账户状态。",
             "从固定起点、热身及初始资本重放，对照次日长运行前缀的决策、挂单、成交、持仓和资金。",
-            "quant.read_run_materials / G03 / G07")
+            "quant.read_run(part=\"materials\") / G03 / G07")
     return {"status": "blocked", "jobState": "blocked", "supported": False, "published": False,
             "submitted": False, "snapshotId": None, "parity": "unverified", "publication": "research_only",
             "channels": ["decision", "simulation"], "sessionDate": _day(session_date) if session_date is not None else None,

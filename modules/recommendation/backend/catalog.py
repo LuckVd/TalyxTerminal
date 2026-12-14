@@ -2,7 +2,7 @@
 
 Every read from Quant goes through the module's own ``ctx`` over the generated public
 :class:`QuantClient` and :class:`QuantEvidenceSource` (``quant.list_objects``,
-``quant.list_runs(scope="workspace", state="completed")``, ``quant.read_run_materials``,
+``quant.list_runs(scope="workspace", state="completed")``, ``quant.read_run(part="materials")``,
 and optionally ``quant.read_run(part="code")``). No backtest is ever started, no file
 outside returned material references is opened, and no OS/machine path is ever leaked in
 answers or errors.
@@ -80,6 +80,7 @@ from .providers.evidence import (
     consume_materials,
     resolve_index_reference,
 )
+from .providers.quant_probe import read_run_materials
 from .providers.run_source import QuantEvidenceSource
 from .store import Store
 
@@ -100,7 +101,7 @@ _ORDERS_REFERENCE = "output/strategy/orders.parquet"
 _FILLS_REFERENCE = "output/strategy/fills.parquet"
 _EXECUTION_ORDER_COLUMNS = ("id", "time", "instrument", "side", "qty", "filled", "price", "status", "reason")
 _EXECUTION_FILL_COLUMNS = ("instrument", "time", "side", "price", "quantity")
-_UNSUPPORTED_RUN_KINDS = frozenset({"sweep", "walkForward", "combine", "publish"})
+_UNSUPPORTED_RUN_KINDS = frozenset({"sweep", "walkForward", "walk_forward", "combine", "publish"})
 _MARKET_TIMEZONES = {"CN": "Asia/Shanghai", "HK": "Asia/Hong_Kong", "US": "America/New_York"}
 _CALENDAR_TIMEZONES = {
     "XSHG": "Asia/Shanghai",
@@ -853,7 +854,9 @@ async def _list_object_completed_runs(client: QuantClient, workspace_id: str, ob
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            if row.get("workspaceId") != workspace_id or row.get("state") != "completed":
+            if "workspaceId" in row and row.get("workspaceId") != workspace_id:
+                continue
+            if row.get("state") != "completed":
                 continue
             if isinstance(row.get("runId"), str) and row["runId"]:
                 items.append(row)
@@ -905,8 +908,13 @@ async def _compute_source_digest(
                 text = item.get("text")
                 if isinstance(text, str) and text:
                     chunks.setdefault(item["file"], []).append(text)
-        next_cursor = page.get("nextCursor") if isinstance(page, dict) else None
-        if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+        raw_next = page.get("nextCursor") if isinstance(page, dict) else None
+        if raw_next is None and isinstance(page, dict) and isinstance(page.get("data"), dict):
+            next_offset = page["data"].get("nextOffset")
+            if isinstance(next_offset, int) and not isinstance(next_offset, bool):
+                raw_next = str(next_offset)
+        next_cursor = raw_next if isinstance(raw_next, str) else None
+        if not next_cursor or next_cursor in seen_cursors:
             break
         seen_cursors.add(next_cursor)
         cursor = next_cursor
@@ -1301,7 +1309,7 @@ async def list_completed_runs(ctx, workspace_id: str) -> list[dict]:
             )
             continue
         try:
-            materials = await client.read_run_materials({"runId": run_id}, workspace=workspace)
+            materials = await read_run_materials(client, run_id, workspace=workspace)
         except Exception as error:  # noqa: BLE001 - never leak raw transport/OS errors in catalog listing
             rows.append(
                 {
@@ -1313,6 +1321,20 @@ async def list_completed_runs(ctx, workspace_id: str) -> list[dict]:
                     "capability": "unsupported",
                     "channels": [],
                     "reason": f"materials_unavailable:{_safe_code(error)}",
+                }
+            )
+            continue
+        if "workspaceId" in materials and materials.get("workspaceId") != workspace:
+            rows.append(
+                {
+                    "objectId": object_id,
+                    "runId": run_id,
+                    "name": name,
+                    "profile": detect_profile(name, run_id=run_id),
+                    "bindingId": binding_id,
+                    "capability": "unsupported",
+                    "channels": [],
+                    "reason": "source_workspace_mismatch",
                 }
             )
             continue

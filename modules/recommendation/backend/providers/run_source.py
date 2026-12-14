@@ -28,5 +28,8 @@ class QuantEvidenceSource:
         ownership = await self._probe.prove_ownership(object_id, run_id)
         if not ownership.get("verified"):
             return {"ownership": ownership, "materials": None}
-        materials = await self._probe.client.read_run_materials({"runId": run_id}, workspace=self.workspace)
+        materials = await self._probe.read_materials(run_id)
+        refusal = self._probe.verify_materials_owner(materials, object_id, run_id, ownership)
+        if refusal is not None:
+            return {"ownership": refusal, "materials": None}
         return {"ownership": ownership, "materials": materials}

@@ -130,21 +130,20 @@ def test_the_formal_quant_source_chains_proof_then_materials(monkeypatch, tmp_pa
     class StubProbe:
         def __init__(self, verified):
             self.verified = verified
-            read_calls: list[str] = []
-
-            class Client:
-                async def read_run_materials(self, payload, *, workspace):
-                    read_calls.append(payload["runId"])
-                    return {"runId": payload["runId"], "paths": {"invocation.json": str(tmp_path / "i.json")}}
-
-            self.client = Client()
-            self.read_calls = read_calls
+            self.read_calls: list[str] = []
 
         async def prove_ownership(self, object_id, run_id):
             if self.verified:
                 return {"verified": True, "objectId": object_id, "runId": run_id, "runWorkspaceId": WORKSPACE,
                         "scope": "workspace", "stateFilter": "completed", "pages": 1}
             return {"verified": False, "code": "run_not_in_workspace"}
+
+        async def read_materials(self, run_id):
+            self.read_calls.append(run_id)
+            return {"runId": run_id, "paths": {"invocation.json": str(tmp_path / "i.json")}}
+
+        def verify_materials_owner(self, materials, object_id, run_id, ownership):
+            return None
 
     probe = StubProbe(verified=True)
     monkeypatch.setattr("modules.recommendation.backend.providers.run_source.QuantProbe", lambda ctx, workspace: probe)

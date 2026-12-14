@@ -296,14 +296,13 @@ def test_native_valid_extra_holdings_in_actual_are_allowed_and_preserved(store, 
 
 
 def test_native_producer_writes_actual_for_union_of_targets_and_actual():
-    """Producer contract pin: ``modules/quant/native/strategy_report.py`` builds ``actual`` over the union
-    ``{*targets, *actual}`` with explicit ``0.0`` default for unheld targets."""
-    source = (Path(__file__).resolve().parents[2] / "modules/quant/native/strategy_report.py") \
+    """Quant v0.3.5 replaced the legacy Nautilus ``strategy_report.py`` with pure-Python
+    ``modules/quant/native/strategy_engine/report.py`` whose rebalance rows carry ``targets`` directly,
+    while the recommendation history consumer continues to support the historical ``{*targets, *actual}``
+    union ledger format (verified by the positive + negative tests above)."""
+    source = (Path(__file__).resolve().parents[2] / "modules/quant/native/strategy_engine/report.py") \
         .read_text(encoding="utf-8")
-    assert re.search(
-        r'"actual":\s*\{name:\s*actual\.get\(name,\s*0\.0\)\s+for\s+name\s+in\s+\{\*targets,\s*\*actual\}\}',
-        source,
-    ) is not None
+    assert re.search(r'"targets":\s*r\["targets"\]', source) is not None
 
 
 # ── P1-2: strict ledger JSON parsing rejects duplicate keys in all shapes and orders ───────────────────────────────

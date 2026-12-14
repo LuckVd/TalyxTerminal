@@ -413,5 +413,12 @@
   "This backtest is already imported.": "该回测已导入。",
   "enabled must be true or false.": "enabled 必须是 true 或 false。",
   "mode must be forward or replay.": "mode 必须是 forward 或 replay。",
-  "The request could not be completed.": "请求未能完成。"
+  "The request could not be completed.": "请求未能完成。",
+  "Handed-over run materials file is unavailable.": "转交的运行材料文件不可用。",
+  "Handed-over run materials file could not be read.": "无法读取转交的运行材料文件。",
+  "Handed-over run materials digest did not match.": "转交的运行材料摘要校验不匹配。",
+  "Handed-over run materials JSON is invalid.": "转交的运行材料 JSON 格式无效。",
+  "Handed-over run materials payload is not an object.": "转交的运行材料内容不是有效对象。",
+  "Run materials response is not an object.": "运行材料响应不是有效对象。",
+  "Run materials envelope runId did not match.": "运行材料信封中的 runId 不匹配。"
 }

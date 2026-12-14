@@ -69,14 +69,17 @@ def _seed_exec_run(root: Path, run_id: str, orders: list[dict], *, declared_rows
                        "columns": list(schema.names)}],
     }
     (run_root / "output" / "result-index.json").write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
-    paths = {
-        "invocation.json": str(run_root / "invocation.json"),
-        "info.json": str(run_root / "info.json"),
-        "output/result-index.json": str(run_root / "output" / "result-index.json"),
-        "output/strategy/orders.parquet": str(run_root / "output" / "strategy" / "orders.parquet"),
-    }
-    return {"kind": "strategy", "object": "策略1 单测", "runId": run_id, "state": "completed",
-            "settings": {}, "paths": paths}
+    files = [
+        {"name": name, "path": path, "bytes": Path(path).stat().st_size}
+        for name, path in (
+            ("invocation.json", str(run_root / "invocation.json")),
+            ("info.json", str(run_root / "info.json")),
+            ("output/result-index.json", str(run_root / "output" / "result-index.json")),
+            ("output/strategy/orders.parquet", str(run_root / "output" / "strategy" / "orders.parquet")),
+        )
+    ]
+    return {"objectKind": "strategy", "runId": run_id, "state": "completed",
+            "effectiveSettings": {}, "files": files, "runDirectory": str(run_root)}
 
 
 class _SingleRunCtx:
@@ -84,7 +87,7 @@ class _SingleRunCtx:
         self.workspace = workspace
         self.object_id = object_id
         self.run_id = run_id
-        self.materials = materials
+        self.materials = {**materials, "objectId": object_id, "workspaceId": workspace}
 
     async def call(self, action: str, payload: dict, *, workspace: str | None = None):
         if action == "quant.list_objects":
@@ -92,13 +95,13 @@ class _SingleRunCtx:
                                "workspaceId": self.workspace}], "nextCursor": None}
         if action == "quant.list_runs":
             if workspace == self.workspace and payload.get("objectId") == self.object_id:
-                return {"items": [{"runId": self.run_id, "workspaceId": self.workspace, "state": "completed",
-                                   "runKind": "run", "createdAt": "2026-12-10T00:00:00Z"}], "nextCursor": None}
+                return {"items": [{"runId": self.run_id, "number": 1, "state": "completed",
+                                   "runKind": "single", "createdAt": "2026-12-10T00:00:00Z"}], "nextCursor": None}
             return {"items": [], "nextCursor": None}
-        if action == "quant.read_run_materials":
-            return self.materials
         if action == "quant.read_run":
-            return {"runId": self.run_id, "part": "code", "data": {"files": []}, "nextCursor": None}
+            if payload.get("part") == "materials":
+                return {"runId": self.run_id, "part": "materials", "data": self.materials}
+            return {"runId": self.run_id, "part": "code", "data": {"files": [], "chars": 0, "nextOffset": None}}
         raise AssertionError(f"unexpected action {action}")
 
 

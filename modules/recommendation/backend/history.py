@@ -4,7 +4,7 @@ The recording rule is absolute: **rows enter the store only from a fully verifie
 recorder proved itself** (M2-B.1). The recorder accepts evidence through one protocol only —
 :class:`RunEvidenceSource` — a source that proves workspace ownership with the public ``quant.list_runs`` proof
 (``scope=workspace``, the selected object, ``state=completed``, paged to the end) and then reads the run's
-materials through the public ``read_run_materials`` contract. There is no parameter that hands the recorder a
+materials through the public ``read_run(part="materials")`` contract. There is no parameter that hands the recorder a
 materials blob or an ownership dictionary: the formal path is the Quant source over the generated public client,
 the synthetic tests implement the same protocol over isolated seeds, and every identity the proof names —
 workspace, binding revision (read back from the store, never trusted from the caller), object, original run,
@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 from datetime import UTC, date, datetime
 from typing import Protocol
 
@@ -45,6 +46,7 @@ from .providers.evidence import GoldenExpectations, consume_materials
 from .store import Store
 
 DEFAULT_ACTOR = "history-replay"
+_LOG = logging.getLogger(__name__)
 _LEASE_TTL_MS = 600_000
 _HISTORY_CHANNELS = (Channel.DECISION, Channel.SIMULATION)
 
@@ -268,6 +270,9 @@ def assert_source_identity(materials: dict, *, request_run_id: str, config: Bind
     if materials.get("runId") != request_run_id:
         raise _source_refused("materials_run_mismatch", stage="identity",
                               returned=materials.get("runId"), requested=request_run_id)
+    if "objectId" in materials and materials.get("objectId") not in (None, config.object_id):
+        raise _source_refused("materials_object_mismatch", stage="identity",
+                              returned=materials.get("objectId"), expected=config.object_id)
     if config.baseline_run_id != request_run_id:
         raise _source_refused("baseline_run_mismatch", stage="identity",
                               baselineRunId=config.baseline_run_id, requested=request_run_id)
@@ -346,7 +351,7 @@ def audit_batch_failure(store: Store, workspace_id: str, config: BindingConfig, 
                           {"bindingId": config.binding_id, "errorCode": error.code,
                            "details": error.details or {}}, actor=actor)
     except Exception:  # noqa: BLE001 - the trace is best-effort; the original error still propagates
-        pass
+        _LOG.debug("best-effort audit_batch_failure write failed for binding %s", config.binding_id, exc_info=True)
 
 
 def _now_ms() -> int:
