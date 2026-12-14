@@ -222,5 +222,5 @@ class DeskStore(Store):
     def already_ran(self, ws, binding, revision, day):
         with self._lock:
             return bool(self._conn().execute("SELECT 1 FROM desk_jobs WHERE ws=? AND binding=? AND revision=? "
-                                             "AND mode='forward' AND day=? AND (state='succeeded' OR ended IS NULL)",
+                                             "AND mode='forward' AND day=? AND state!='cancelled'",
                                              (ws, binding, revision, day)).fetchone())

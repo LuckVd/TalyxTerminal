@@ -400,14 +400,19 @@ export function TodayView({
                 {gapJob.result.blockingCodes.map(code => `${blockingCodeLabel(code)} (${code})`).join(" · ")}
               </>
             )}
-            {gapJob.result?.message && !gapJob.result?.blockingCodes?.length && gapJob.result.message}
             {gapJob.result?.missingSymbols && gapJob.result.missingSymbols.length > 0 && (
               <>
-                {" — "}
+                {gapJob.result?.blockingCodes?.length ? " — " : ""}
                 {t("Missing symbols ({count}): {symbols}", {
                   count: gapJob.result.missingSymbols.length,
                   symbols: gapJob.result.missingSymbols.slice(0, 12).join(", "),
                 })}
+              </>
+            )}
+            {gapJob.result?.message && (
+              <>
+                {(gapJob.result?.blockingCodes?.length || gapJob.result?.missingSymbols?.length) ? " — " : ""}
+                {gapJob.result.message}
               </>
             )}
             {shownSummary && (

@@ -9,6 +9,7 @@ import {
   normalizeResonance, percent, runRequest, searchRank, shiftDate,
   type Binding, type Dashboard, type Job, type Payload, type Recipe, type Snapshot, type Summary,
 } from "./model";
+import { ManageView } from "./ManageView";
 import { SnapshotBoard } from "./SnapshotBoard";
 import { TodayView } from "./TodayView";
 
@@ -379,5 +380,108 @@ describe("recommendation UI markup smoke tests", () => {
     expect(html).toContain("coverage_unexplained");
     expect(html).toContain("600519.SH");
     expect(html).toContain("Run historical replay");
+  });
+
+  it("TodayView shows the blocking reason message when a blocked run has no missing symbols", () => {
+    const wholePoolMissing: Dashboard = {
+      today: "2026-12-14",
+      now: "2026-12-14T21:40:00+08:00",
+      recipes: [sampleRecipe],
+      bindings: [],
+      history: [],
+      jobs: [{
+        id: "j-block-empty",
+        bindingId: "bind-watch-1",
+        revision: 1,
+        mode: "forward",
+        sessionDate: "2026-12-14",
+        state: "blocked",
+        stage: "readiness",
+        createdAtMs: 1_700_000_000_000,
+        finishedAtMs: 1_700_000_001_000,
+        cancellable: false,
+        result: {
+          blockingCodes: ["coverage_unexplained"],
+          missingSymbols: [],
+          message: "时点有效成分数（0）与配方预期成分数（500）不一致；观测日 2026-12-14 缺少有效的指数成分股历史记录",
+        },
+      }],
+      continuous: { status: "blocked", blockingCodes: [], reasons: [] },
+      notifications: false,
+    };
+
+    const html = renderToStaticMarkup(createElement(TodayView, {
+      dashboard: wholePoolMissing,
+      recipeId: sampleRecipe.recipeId,
+      onSelectRecipe: () => {},
+      channel: "watch",
+      onSelectChannel: () => {},
+      selectedSnapshotId: null,
+      onSelectSnapshot: () => {},
+      snapshot: null,
+      snapshotLoading: false,
+      snapshotError: null,
+      onRetrySnapshot: () => {},
+      onStartRun: async () => {},
+      onCancelJob: async () => {},
+      onToggleBinding: async () => {},
+      actionBusy: false,
+      splitWidth: 360,
+      onSplitWidth: () => {},
+      narrow: false,
+      onLookupInstrument: () => {},
+      onOpenManage: () => {},
+    }));
+    expect(html).toContain("coverage_unexplained");
+    // The human-readable blocking reason must be visible even without per-symbol missing entries
+    expect(html).toContain("时点有效成分数（0）与配方预期成分数（500）不一致");
+    expect(html).toContain("观测日 2026-12-14 缺少有效的指数成分股历史记录");
+    expect(html).not.toContain("Missing symbols");
+    expect(html).toContain("Data gate blocked");
+  });
+
+  it("ManageView shows the blocking reason message for a blocked job with no missing symbols", () => {
+    const dashboard: Dashboard = {
+      today: "2026-12-14",
+      now: "2026-12-14T21:40:00+08:00",
+      recipes: [sampleRecipe],
+      bindings: [],
+      history: [],
+      jobs: [{
+        id: "j-block-empty",
+        bindingId: "bind-watch-1",
+        revision: 1,
+        mode: "forward",
+        sessionDate: "2026-12-14",
+        state: "blocked",
+        stage: "readiness",
+        createdAtMs: 1_700_000_000_000,
+        finishedAtMs: 1_700_000_001_000,
+        cancellable: false,
+        result: {
+          blockingCodes: ["coverage_unexplained"],
+          missingSymbols: [],
+          message: "时点有效成分数（0）与配方预期成分数（500）不一致",
+        },
+      }],
+      continuous: { status: "blocked", blockingCodes: [], reasons: [] },
+      notifications: false,
+    };
+    const stubCtx = { routes: { fetch: async () => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ items: [] }) }) } } as unknown as ModuleContext;
+
+    const html = renderToStaticMarkup(createElement(ManageView, {
+      ctx: stubCtx,
+      dashboard,
+      actionBusy: false,
+      onToggleBinding: async () => {},
+      onStartRun: async () => {},
+      onCancelJob: async () => {},
+      onSetNotifications: async () => {},
+      onRefreshDashboard: async () => {},
+      onOpenSnapshotId: () => {},
+    }));
+    expect(html).toContain("coverage_unexplained");
+    expect(html).toContain("时点有效成分数（0）与配方预期成分数（500）不一致");
+    expect(html).not.toContain("Blocked by data gate");
   });
 });

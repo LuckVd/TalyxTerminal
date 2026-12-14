@@ -58,13 +58,40 @@ def status_of(error: Exception) -> int:
     return _STATUS.get(getattr(error, "code", ""), 400 if isinstance(error, DomainError) else 500)
 
 
+_SUMMARY_MESSAGE_LIMIT = 300
+
+
+def _blocking_message(result: dict) -> str | None:
+    reasons = result.get("blockingReasons") or []
+    parts: list[str] = []
+    seen: set[str] = set()
+    for item in reasons:
+        raw = item.get("message") if isinstance(item, dict) else (item if isinstance(item, str) else None)
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if text and text not in seen:
+            seen.add(text)
+            parts.append(text)
+    if not parts:
+        return None
+    joined = "；".join(parts)
+    if len(joined) > _SUMMARY_MESSAGE_LIMIT:
+        return joined[: _SUMMARY_MESSAGE_LIMIT - 1] + "…"
+    return joined
+
+
 def summary(result: dict) -> dict:
     payload = result.get("payload") or {}
     missing = sorted({row.get("symbol") for row in result.get("exclusions") or []
                       if row.get("coverageClass") in {"unknown_missing", "invalid"} and row.get("symbol")})
-    return {"snapshotId": result.get("snapshotId"), "reused": bool(result.get("reused")),
-            "blockingCodes": list(result.get("blockingCodes") or []), "missingSymbols": missing[:30],
-            "outcome": payload.get("outcome"), "sessionDate": payload.get("sessionDate") or result.get("sessionDate")}
+    out = {"snapshotId": result.get("snapshotId"), "reused": bool(result.get("reused")),
+           "blockingCodes": list(result.get("blockingCodes") or []), "missingSymbols": missing[:30],
+           "outcome": payload.get("outcome"), "sessionDate": payload.get("sessionDate") or result.get("sessionDate")}
+    message = _blocking_message(result)
+    if message:
+        out["message"] = message
+    return out
 
 
 class Desk:

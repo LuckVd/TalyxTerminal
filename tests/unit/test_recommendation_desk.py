@@ -114,6 +114,137 @@ def test_restart_reconciles_by_receipt_never_by_guess(tmp_path):
     assert again.already_ran(WS, binding, 1, "2026-12-11") is False
 
 
+def test_already_ran_watermark_covers_blocked_and_failed_but_not_cancelled(tmp_path):
+    """A forward day that ended ``blocked`` or ``failed`` must NOT be re-queued every scheduler tick; only a
+    cancelled attempt leaves the day open for a rerun (§3 one-run-per-day watermark)."""
+    store = opened(tmp_path / "desk.sqlite3")
+    binding = watch_config(WS, LOWVOL_DAILY_V1).binding_id
+    request = {"recipeId": LOWVOL_DAILY_V1.recipe_id}
+
+    # blocked forward run on 2026-12-14 -> watermark set, while manual POST /runs enqueue still works
+    store.enqueue(WS, "f-blocked", binding, 1, "forward", "2026-12-14", request)
+    assert store.already_ran(WS, binding, 1, "2026-12-14") is True  # in-flight counts as ran
+    store.claim()
+    store.finish(WS, "f-blocked", "blocked", "readiness", {"blockingCodes": ["coverage_unexplained"]})
+    assert store.already_ran(WS, binding, 1, "2026-12-14") is True
+    manual = store.enqueue(WS, "f-manual", binding, 1, "forward", "2026-12-14", request)
+    assert manual["state"] == "queued"
+    store.cancel(WS, "f-manual")
+
+    # failed forward run on 2026-12-15 -> watermark set
+    store.enqueue(WS, "f-failed", binding, 1, "forward", "2026-12-15", request)
+    store.claim()
+    store.finish(WS, "f-failed", "failed", "error", {"errorCode": "handler_error"})
+    assert store.already_ran(WS, binding, 1, "2026-12-15") is True
+
+    # cancelled forward run on 2026-12-16 -> day stays open for a rerun
+    store.enqueue(WS, "f-cancel", binding, 1, "forward", "2026-12-16", request)
+    store.claim()
+    store.cancel(WS, "f-cancel")
+    assert store.already_ran(WS, binding, 1, "2026-12-16") is False
+
+    # succeeded forward run still counts
+    store.enqueue(WS, "f-ok", binding, 1, "forward", "2026-12-17", request)
+    store.claim()
+    store.finish(WS, "f-ok", "succeeded", "published", {"snapshotId": "s-ok"})
+    assert store.already_ran(WS, binding, 1, "2026-12-17") is True
+
+    # replay jobs never set the forward watermark
+    store.enqueue(WS, "r-1", binding, 1, "replay", "2026-12-18", request)
+    assert store.already_ran(WS, binding, 1, "2026-12-18") is False
+
+
+@pytest.mark.parametrize("terminal_state,terminal_stage", [("blocked", "readiness"), ("failed", "error")])
+def test_scheduler_does_not_requeue_after_blocked_or_failed_forward(tmp_path, monkeypatch, terminal_state, terminal_stage):
+    """``Desk.schedule()`` must enqueue exactly one forward job per binding/day even when the previous forward
+    run ended ``blocked`` or ``failed``, while a ``cancelled`` job may be re-queued."""
+    import asyncio
+
+    from modules.recommendation.backend import desk as desk_module
+    from modules.recommendation.backend import forward as forward_module
+    from modules.recommendation.backend.desk import Desk
+
+    store = opened(tmp_path / f"desk-{terminal_state}.sqlite3")
+    ensure_watch_binding(store, WS, LOWVOL_DAILY_V1)
+    binding = watch_config(WS, LOWVOL_DAILY_V1).binding_id
+    store.record_revision_validation(WS, binding, 1, {"parity": "passed"})
+    store.activate_revision(WS, binding, 1, expected_active_revision=None)
+    store.set_activation(WS, binding, 1, Activation.ENABLED)
+
+    class ReadySource:
+        workspace = WS
+
+        async def forward_session(self, *_args, **_kwargs):
+            return {"status": "ready", "sessionDate": "2026-12-14"}
+
+        async def forward_ready(self, *_args, **_kwargs):
+            return {"status": "ready", "receipt": {"jobId": "job-1"}}
+
+    source = ReadySource()
+    monkeypatch.setattr(forward_module, "forward_session", source.forward_session)
+    monkeypatch.setattr(forward_module, "forward_ready", source.forward_ready)
+    monkeypatch.setattr(desk_module, "_local_date", lambda _tz: date(2026, 12, 14))
+
+    desk = Desk(None, store)
+    desk.source = lambda _ws: source  # type: ignore[assignment]
+
+    # Tick 1: enqueue first forward job, cancel it -> Tick 2 may re-enqueue
+    asyncio.run(desk.schedule())
+    first = store.claim()
+    assert first is not None
+    store.cancel(WS, first[1]["id"])
+    assert store.already_ran(WS, binding, 1, "2026-12-14") is False
+
+    asyncio.run(desk.schedule())
+    second = store.claim()
+    assert second is not None and second[1]["id"] != first[1]["id"]
+    store.finish(WS, second[1]["id"], terminal_state, terminal_stage, {"blockingCodes": ["coverage_unexplained"]})
+
+    # Ticks 3 & 4: must NOT enqueue any further forward job after blocked/failed
+    asyncio.run(desk.schedule())
+    asyncio.run(desk.schedule())
+    non_cancelled = [
+        j for j in store.dashboard(WS)["jobs"]
+        if j["mode"] == "forward" and j["sessionDate"] == "2026-12-14" and j["state"] != "cancelled"
+    ]
+    assert len(non_cancelled) == 1 and non_cancelled[0]["state"] == terminal_state
+
+
+def test_summary_passes_through_blocking_reason_message():
+    from modules.recommendation.backend.desk import summary
+
+    blocked = {
+        "status": "blocked", "published": False, "snapshotId": None, "blockingCodes": ["coverage_unexplained"],
+        "blockingReasons": [
+            {"code": "coverage_unexplained", "message": "时点有效成分数（0）与配方预期成分数（500）不一致"},
+            {"code": "coverage_unexplained", "message": "观测日 2026-12-14 缺少有效的指数成分股历史记录"},
+            {"code": "coverage_unexplained", "message": "时点有效成分数（0）与配方预期成分数（500）不一致"},  # duplicate
+        ],
+        "exclusions": [], "sessionDate": "2026-12-14", "payload": None,
+    }
+    out = summary(blocked)
+    assert out["blockingCodes"] == ["coverage_unexplained"]
+    assert out["missingSymbols"] == []
+    assert out["message"] == "时点有效成分数（0）与配方预期成分数（500）不一致；观测日 2026-12-14 缺少有效的指数成分股历史记录"
+
+    # Long messages are capped at 300 chars with an ellipsis, never dropped
+    long_blocked = {**blocked, "blockingReasons": [{"code": "x", "message": "甲" * 500}]}
+    long_out = summary(long_blocked)
+    assert len(long_out["message"]) == 300 and long_out["message"].endswith("…")
+
+    # Published / non-blocked results keep the original structure (no message key)
+    published = summary({"status": "published", "published": True, "snapshotId": "s-1", "payload": {"outcome": "selected", "sessionDate": "2026-12-10"}})
+    assert "message" not in published and published["snapshotId"] == "s-1" and published["missingSymbols"] == []
+
+    # Missing-symbol exclusions still flow through alongside the message
+    with_missing = summary({
+        **blocked,
+        "exclusions": [{"symbol": "301611.SZ", "coverageClass": "unknown_missing"},
+                       {"symbol": "600000.SH", "coverageClass": "valid"}],
+    })
+    assert with_missing["missingSymbols"] == ["301611.SZ"] and "message" in with_missing
+
+
 def test_notifications_only_for_enabled_live_runs_and_deduplicated(tmp_path):
     store = opened(tmp_path / "desk.sqlite3")
     binding = watch_config(WS, LOWVOL_DAILY_V1).binding_id

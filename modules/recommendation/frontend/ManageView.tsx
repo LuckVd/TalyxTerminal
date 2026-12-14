@@ -413,9 +413,11 @@ export function ManageView({
                                     })}
                                   </span>
                                 )}
-                                {!codes.length && !missing.length && (
-                                  <span className="rec-sub">{job.result?.message ?? t("Blocked by data gate")}</span>
-                                )}
+                                {job.result?.message ? (
+                                  <span className="rec-sub">{job.result.message}</span>
+                                ) : (!codes.length && !missing.length && (
+                                  <span className="rec-sub">{t("Blocked by data gate")}</span>
+                                ))}
                               </div>
                             )}
                             {job.state === "failed" && (
