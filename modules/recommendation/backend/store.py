@@ -1660,11 +1660,15 @@ class Store:
                                    (workspace_id, snapshot_id)).fetchone(), code="not_found", what="snapshot")
             payload = json.loads(snapshot["payload_json"])
             business = {key: value for key, value in payload.items() if key != "snapshotId"}
-            return {"snapshotId": snapshot_id, "slotId": snapshot["slot_id"], "revisionNo": snapshot["revision_no"],
-                    "requestKey": snapshot["request_key"], "manifestId": snapshot["manifest_id"],
-                    "contentDigest": snapshot["content_digest"], "resultDigest": result_digest(business),
-                    "validity": snapshot["validity"], "publishedAtMs": snapshot["published_at_ms"],
-                    "previousSnapshotId": snapshot["previous_snapshot_id"], "payload": payload}
+            result = {"snapshotId": snapshot_id, "slotId": snapshot["slot_id"], "revisionNo": snapshot["revision_no"],
+                      "requestKey": snapshot["request_key"], "manifestId": snapshot["manifest_id"],
+                      "contentDigest": snapshot["content_digest"], "resultDigest": result_digest(business),
+                      "validity": snapshot["validity"], "publishedAtMs": snapshot["published_at_ms"],
+                      "previousSnapshotId": snapshot["previous_snapshot_id"], "payload": payload}
+        revision_comparisons = self.get_revision_comparisons(workspace_id, snapshot_id)
+        if revision_comparisons:
+            result["revisionComparisons"] = revision_comparisons
+        return result
 
     def list_items(self, workspace_id: str, snapshot_id: str) -> list[dict]:
         with self._lock:
@@ -1834,6 +1838,74 @@ class Store:
             "snapshotId": row["snapshot_id"], "revisionNo": row["revision_no"], "requestKey": row["request_key"],
             "mode": row["mode"], "payload": payload,
         }
+
+    def forward_snapshot_dates_after(self, workspace_id: str, binding_id: str, revision: int,
+                                    after_date: str, recipe_id: str, recipe_digest: str) -> list[str]:
+        with self._lock:
+            rows = self._conn().execute(
+                "SELECT DISTINCT d.session_date FROM day_slots d JOIN snapshots s"
+                " ON s.workspace_id=d.workspace_id AND s.slot_id=d.slot_id"
+                " WHERE d.workspace_id=? AND d.binding_id=? AND d.revision=? AND d.mode='forward'"
+                " AND d.channel='watch' AND d.session_date>? AND s.snapshot_id=d.success_snapshot_id"
+                " AND json_extract(s.payload_json,'$.recipeId')=?"
+                " AND json_extract(s.payload_json,'$.recipeDigest')=?"
+                " ORDER BY d.session_date ASC", (workspace_id, binding_id, int(revision), after_date,
+                                                 recipe_id, recipe_digest)).fetchall()
+        return [str(r["session_date"]) for r in rows]
+
+    def downstream_forward_snapshots_for_base(self, workspace_id: str, binding_id: str, revision: int,
+                                              recipe_id: str, recipe_digest: str, base_date: str,
+                                              old_base_snapshot_id: str | None) -> list[dict]:
+        with self._lock:
+            rows = self._conn().execute(
+                "SELECT s.snapshot_id, s.revision_no, s.payload_json, d.session_date"
+                " FROM snapshots s JOIN day_slots d ON d.workspace_id=s.workspace_id AND d.slot_id=s.slot_id"
+                " WHERE s.workspace_id=? AND d.binding_id=? AND d.revision=? AND d.mode='forward'"
+                " AND d.channel='watch' AND d.session_date>? AND s.snapshot_id=d.success_snapshot_id"
+                " AND json_extract(s.payload_json,'$.recipeId')=?"
+                " AND json_extract(s.payload_json,'$.recipeDigest')=?"
+                " ORDER BY d.session_date ASC", (workspace_id, binding_id, int(revision), base_date,
+                                                 recipe_id, recipe_digest)).fetchall()
+        out = []
+        for row in rows:
+            payload = json.loads(row["payload_json"])
+            diff = payload.get("diff") or {}
+            if diff.get("previousSessionDate") != base_date:
+                continue
+            if old_base_snapshot_id and diff.get("previousSnapshotId") not in {old_base_snapshot_id, None}:
+                # still consider when the downstream was published against another snapshot of the same base date
+                pass
+            out.append({"snapshotId": row["snapshot_id"], "sessionDate": row["session_date"],
+                        "revisionNo": row["revision_no"], "payload": payload})
+        return out
+
+    def record_revision_comparison(self, workspace_id: str, *, downstream_snapshot_id: str,
+                                   base_session_date: str, old_base_snapshot_id: str | None,
+                                   new_base_snapshot_id: str, comparison: dict) -> None:
+        now = self._now()
+        with self._tx() as tx:
+            tx.execute("""CREATE TABLE IF NOT EXISTS snapshot_revision_comparisons (
+                workspace_id TEXT NOT NULL, downstream_snapshot_id TEXT NOT NULL,
+                base_session_date TEXT NOT NULL, old_base_snapshot_id TEXT, new_base_snapshot_id TEXT NOT NULL,
+                comparison_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+                PRIMARY KEY(workspace_id, downstream_snapshot_id, new_base_snapshot_id))""")
+            tx.execute("INSERT OR REPLACE INTO snapshot_revision_comparisons VALUES (?,?,?,?,?,?,?)",
+                       (workspace_id, downstream_snapshot_id, base_session_date, old_base_snapshot_id,
+                        new_base_snapshot_id, canonical_json(comparison), now))
+
+    def get_revision_comparisons(self, workspace_id: str, snapshot_id: str) -> list[dict]:
+        with self._lock:
+            try:
+                rows = self._conn().execute(
+                    "SELECT * FROM snapshot_revision_comparisons WHERE workspace_id=? AND downstream_snapshot_id=?"
+                    " ORDER BY created_at_ms DESC, new_base_snapshot_id DESC",
+                    (workspace_id, snapshot_id)).fetchall()
+            except sqlite3.OperationalError:
+                return []
+        return [{"baseSessionDate": r["base_session_date"], "oldBaseSnapshotId": r["old_base_snapshot_id"],
+                 "newBaseSnapshotId": r["new_base_snapshot_id"],
+                 "comparison": json.loads(r["comparison_json"]),
+                 "createdAtMs": r["created_at_ms"]} for r in rows]
 
     def list_slot_attempts(self, workspace_id: str, slot_id: int) -> list[dict]:
         """All recorded attempts on one day slot in chronological attempt order."""

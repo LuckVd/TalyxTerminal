@@ -326,6 +326,28 @@ def _persist_watch_bundle(
             store.release_lease(workspace_id, slot_id, lease.token)
 
     stored = store.get_snapshot(workspace_id, snapshot_id)
+    if (revision_delta and revision_delta.get("changed") and previous_same_day is not None
+            and not stored["payload"].get("tentative")
+            and hasattr(store, "downstream_forward_snapshots_for_base")):
+        try:
+            downstreams = store.downstream_forward_snapshots_for_base(
+                workspace_id, binding_id, revision, recipe.recipe_id, recipe.digest(),
+                session_date.isoformat(), previous_same_day["snapshotId"])
+            for downstream in downstreams:
+                try:
+                    refreshed = compare_watch_snapshots(
+                        stored["payload"], downstream["payload"],
+                        gap_trading_days=list((downstream["payload"].get("diff") or {}).get("gapTradingDays") or []),
+                    )
+                except DomainError:
+                    continue
+                store.record_revision_comparison(
+                    workspace_id, downstream_snapshot_id=downstream["snapshotId"],
+                    base_session_date=session_date.isoformat(),
+                    old_base_snapshot_id=previous_same_day["snapshotId"],
+                    new_base_snapshot_id=snapshot_id, comparison=refreshed)
+        except Exception:  # noqa: BLE001 - downstream artifact must not fail the publication
+            pass
     return {
         "status": "published",
         "published": True,

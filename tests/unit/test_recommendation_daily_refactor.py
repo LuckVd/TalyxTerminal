@@ -9,6 +9,7 @@ from datetime import UTC, date, datetime
 import pytest
 from fastapi.testclient import TestClient
 
+from modules.recommendation.backend import backfill
 from modules.recommendation.backend import desk as desk_module
 from modules.recommendation.backend import forward as forward_module
 from modules.recommendation.backend.backfill import build_fetch_request, next_backfill_at
@@ -340,15 +341,29 @@ def test_backfill_schedule_times_and_fetch_request_only_missing():
     assert next_backfill_at(fri, datetime(2026, 12, 11, 16, 0, tzinfo=SH)) == "2026-12-12T02:00:00+08:00"
     assert next_backfill_at(fri, datetime(2026, 12, 12, 2, 30, tzinfo=SH)) == "2026-12-12T04:00:00+08:00"
     assert next_backfill_at(fri, datetime(2026, 12, 12, 4, 30, tzinfo=SH)) == "2026-12-12T07:00:00+08:00"
-    req = build_fetch_request(LOWVOL_DAILY_V1, fri, [
+    reqs = build_fetch_request(LOWVOL_DAILY_V1, fri, [
         {"symbol": "600000.SH", "fields": ["bars"]},
         {"symbol": "600001.SH", "fields": ["bars", "shares"]},
     ])
-    assert req["symbols"] == ["600000.SH", "600001.SH"]
-    kinds = {k["kind"] for k in req["data"]}
-    assert kinds == {"bars", "shares"}
-    assert req["end"] == "2026-12-11"
-    assert req["billing"] == "free"
+    assert isinstance(reqs, list) and len(reqs) == 2
+    bars_req = next(r for r in reqs if r["data"][0]["kind"] == "bars")
+    shares_req = next(r for r in reqs if r["data"][0]["kind"] == "shares")
+    # A missing bars and B missing bars+shares: bars request only covers the bar day for both; shares only B with lookback.
+    assert bars_req["symbols"] == ["600000.SH", "600001.SH"]
+    assert bars_req["start"] == bars_req["end"] == "2026-12-11"
+    assert shares_req["symbols"] == ["600001.SH"]
+    assert shares_req["end"] == "2026-12-11" and shares_req["start"] == "2025-11-06"
+    assert all(r["billing"] == "free" for r in reqs)
+    # A missing bars only, B missing shares only: groups never mix symbols or field ranges.
+    split = build_fetch_request(LOWVOL_DAILY_V1, fri, [
+        {"symbol": "600000.SH", "fields": ["bars"]},
+        {"symbol": "600002.SH", "fields": ["shares"]},
+    ])
+    assert len(split) == 2
+    s_bars = next(r for r in split if r["data"][0]["kind"] == "bars")
+    s_shares = next(r for r in split if r["data"][0]["kind"] == "shares")
+    assert s_bars["symbols"] == ["600000.SH"] and s_bars["start"] == "2026-12-11"
+    assert s_shares["symbols"] == ["600002.SH"] and s_shares["start"] == "2025-11-06"
 
 
 class _BackfillSource:
@@ -632,6 +647,9 @@ def test_recipe_routes_crud_preview_and_custom_run(tmp_path, monkeypatch, fwd_fi
         })
         assert bad.status_code == 400
         # preview returns ranked rows with match scores using the current source bundle
+        target_resp = client.get("/recipes/lowvol-daily-v1/target", headers=headers)
+        assert target_resp.status_code == 200, target_resp.text
+        assert target_resp.json()["sessionDate"] == fwd_fixture["day1_iso"]
         prev = client.post("/recipes/preview", headers=headers, json={
             "templateId": "lowvol-daily-v1", "name": "Preview", "sessionDate": fwd_fixture["day1_iso"],
             "overrides": {"indexSymbol": "000905.SH", "lookbackWindow": 120, "topN": 5},
@@ -773,3 +791,335 @@ def test_two_custom_strategies_restart_and_run_independently(tmp_path):
         assert len(all_history) == 2
     finally:
         reopened.close()
+
+
+def test_historical_backfill_and_tentative_do_not_create_realtime_notices(tmp_path):
+    store = DeskStore(tmp_path / "desk.sqlite3"); store.open_desk()
+    ensure_watch_binding(store, WORKSPACE, LOWVOL_DAILY_V1)
+    binding = watch_config(WORKSPACE, LOWVOL_DAILY_V1).binding_id
+    store.preferences(WORKSPACE, True)
+    base_summary = {"snapshotId": "snap-x", "reused": False, "revisionNo": 1}
+    # Historical backfill (realtime False) must not produce a published notice.
+    store.enqueue(WORKSPACE, "hist-1", binding, 1, "forward", "2026-12-10",
+                  {"recipeId": "lowvol-daily-v1", "manual": True, "backfill": True})
+    store.claim()
+    store.finish(WORKSPACE, "hist-1", "succeeded", "published",
+                 {**base_summary, "realtime": False, "revisionKind": None})
+    assert store.dashboard(WORKSPACE)["notices"] == []
+    # Tentative list must not create realtime enter/exit notices either.
+    store.enqueue(WORKSPACE, "tent-1", binding, 1, "forward", "2026-12-11",
+                  {"recipeId": "lowvol-daily-v1", "manual": True})
+    store.claim()
+    store.finish(WORKSPACE, "tent-1", "succeeded", "published",
+                 {**base_summary, "realtime": True, "tentative": True})
+    assert store.dashboard(WORKSPACE)["notices"] == []
+    # A real-time complete publication does create the published notice.
+    store.enqueue(WORKSPACE, "live-1", binding, 1, "forward", "2026-12-14",
+                  {"recipeId": "lowvol-daily-v1"})
+    store.claim()
+    store.finish(WORKSPACE, "live-1", "succeeded", "published",
+                 {**base_summary, "realtime": True, "tentative": False})
+    notices = store.dashboard(WORKSPACE)["notices"]
+    assert len(notices) == 1 and notices[0]["kind"] == "published"
+    store.close()
+
+
+def test_long_holiday_daily_patrol_and_null_next_not_due(tmp_path):
+    day = date(2026, 9, 30)  # before a long holiday: no trading days pass, but > 7 natural days
+    now = datetime(2026, 10, 8, 8, 0, tzinfo=SH)
+    nxt = next_backfill_at(day, now)
+    assert nxt == "2026-10-09T07:00:00+08:00"
+    assert backfill.next_backfill_at(day, datetime(2026, 10, 8, 6, 0, tzinfo=SH)) == "2026-10-08T07:00:00+08:00"
+    store = DeskStore(tmp_path / "desk.sqlite3"); store.open_desk()
+    ensure_watch_binding(store, WORKSPACE, LOWVOL_DAILY_V1)
+    binding = watch_config(WORKSPACE, LOWVOL_DAILY_V1).binding_id
+    # NULL next_at must never be treated as immediately due.
+    store.upsert_backfill(WORKSPACE, binding, 1, "lowvol-daily-v1", day.isoformat(),
+                          missing_stocks=[{"symbol": "600000.SH", "fields": ["bars"]}],
+                          next_at_ms=None)
+    assert store.pending_backfills(10**15) == []
+    slot = int(datetime(2026, 10, 8, 7, 0, tzinfo=SH).timestamp() * 1000)
+    store.upsert_backfill(WORKSPACE, binding, 1, "lowvol-daily-v1", day.isoformat(),
+                          missing_stocks=[{"symbol": "600000.SH", "fields": ["bars"]}],
+                          next_at_ms=slot)
+    assert len(store.pending_backfills(slot + 120_000)) == 1  # the 07:00 daily slot is due once
+    # After that failed patrol, the next slot is the next day 07:00: 120 seconds later it is not due again.
+    next_day_slot = int(datetime(2026, 10, 9, 7, 0, tzinfo=SH).timestamp() * 1000)
+    store.upsert_backfill(WORKSPACE, binding, 1, "lowvol-daily-v1", day.isoformat(),
+                          missing_stocks=[{"symbol": "600000.SH", "fields": ["bars"]}],
+                          next_at_ms=next_day_slot)
+    assert store.pending_backfills(slot + 240_000) == []
+    assert len(store.pending_backfills(next_day_slot)) == 1
+    store.close()
+
+
+class _DiscoverySource:
+    """Fake Market source for restart discovery: missing one stock first, full after fetch_gap."""
+    workspace = WORKSPACE
+    def __init__(self, sessions, bundle, missing_bundle):
+        self._sessions = sessions
+        self.bundle = bundle
+        self.missing_bundle = missing_bundle
+        self.full = False
+        self.fetch_requests: list[dict] = []
+        self.collect_calls: list[str] = []
+    async def _calendar_sessions(self, calendar_id, start_date, end_date):
+        return {"calendarId": calendar_id, "timezone": "Asia/Shanghai", "evidence": "verified",
+                "coveredFrom": "2020-01-01", "coveredUntil": "2027-12-31",
+                "sessions": [s for s in self._sessions if start_date.isoformat() <= s["date"] <= end_date.isoformat()]}
+    async def _read_downloads(self, *, complete=False):
+        return ()
+    async def trading_days_between(self, calendar_id, after_date, before_date):
+        return sorted(str(s["date"]) for s in self._sessions if after_date.isoformat() < s["date"] < before_date.isoformat())
+    async def collect(self, recipe, session_date, *, progress=None, should_cancel=None):
+        self.collect_calls.append(session_date.isoformat())
+        if progress:
+            await progress({"phase": "reading", "done": 500, "total": 500, "message": "读取行情 500/500"})
+        return self.bundle if self.full else self.missing_bundle
+    async def fetch_gap(self, request):
+        self.fetch_requests.append(request)
+        self.full = True
+        return {"jobId": "fetch-restart", "state": "completed", "failures": [], "failureCount": 0,
+                "completed": 1, "rows": 1}
+
+
+def test_restart_discovers_friday_without_target_checks_fetches_and_recomputes(tmp_path, monkeypatch):
+    days = _trading_days(date(2025, 1, 1), 700)
+    days = [d for d in days if d <= "2026-12-11"]
+    fri_iso = days[-1]
+    fri = date.fromisoformat(fri_iso)
+    sessions = _calendar_sessions_for(days)
+    # The fixture days are generic weekdays; map the last one onto Friday 2026-12-11 for this scenario.
+    sessions = [{"date": s["date"], "open": s["open"], "close": s["close"], "breaks": []} for s in sessions]
+    bundle = _build_500_bundle(days, len(days) - 1, seed=21)
+    # drop one constituent bar so the restart coverage check publishes tentative and requests backfill
+    bars = dict(bundle.bars)
+    victim = dict(bars["vi2_fwd_0000"])
+    victim["dates"] = victim["dates"][:-1]
+    victim["close"] = victim["close"][:-1]
+    victim["volume"] = victim["volume"][:-1]
+    victim["lastBarDate"] = victim["dates"][-1]
+    bars["vi2_fwd_0000"] = victim
+    missing_bundle = dataclasses.replace(bundle, bars=bars)
+
+    t_enable = _sh_dt(fri.year, fri.month, fri.day, 14, 0)
+    t_restart = _sh_dt(fri.year, fri.month, fri.day + 1, 3, 0)
+    clock = FakeClock(int(t_enable.astimezone(UTC).timestamp() * 1000))
+    path = tmp_path / "desk.sqlite3"
+    store = DeskStore(path, now=clock); store.open_desk()
+    ensure_watch_binding(store, WORKSPACE, LOWVOL_DAILY_V1)
+    binding = watch_config(WORKSPACE, LOWVOL_DAILY_V1).binding_id
+    store.record_revision_validation(WORKSPACE, binding, 1, {"parity": "passed"})
+    store.activate_revision(WORKSPACE, binding, 1, expected_active_revision=None)
+    store.set_activation(WORKSPACE, binding, 1, Activation.ENABLED)
+    store.close()
+
+    clock.now_ms = int(t_restart.astimezone(UTC).timestamp() * 1000)
+    _pin_now(monkeypatch, t_restart)
+    monkeypatch.setattr(desk_module, "_now_utc", lambda: t_restart.astimezone(UTC))
+    reopened = DeskStore(path, now=clock); reopened.open_desk()
+    source = _DiscoverySource(sessions, bundle, missing_bundle)
+    desk = Desk(None, reopened)
+    desk.source = lambda ws: source  # type: ignore[assignment]
+
+    async def scenario():
+        runner = asyncio.create_task(desk.run())
+        try:
+            deadline = asyncio.get_running_loop().time() + 6.0
+            while asyncio.get_running_loop().time() < deadline:
+                snaps = reopened.query_history(WORKSPACE, binding_id=binding, channel="watch", mode="forward", limit=20)
+                if len(snaps) >= 2:
+                    break
+                await asyncio.sleep(0.05)
+            snaps = reopened.query_history(WORKSPACE, binding_id=binding, channel="watch", mode="forward", limit=20)
+            assert len(snaps) >= 2
+            assert source.fetch_requests, "restart discovery should have fetched the missing gap"
+            assert source.collect_calls and source.collect_calls[0] == fri_iso
+            latest = reopened.latest_watch_snapshot_on_day(
+                WORKSPACE, binding_id=binding, revision=1, market="CN", channel=Channel.WATCH,
+                mode=Mode.FORWARD, session_date=fri, recipe_id="lowvol-daily-v1",
+                recipe_digest=LOWVOL_DAILY_V1.digest())
+            assert latest["payload"]["tentative"] is False and latest["revisionNo"] == 2
+            target = reopened.get_backfill(WORKSPACE, binding, 1, fri_iso)
+            assert target["state"] == "done"
+        finally:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+            for task in list(desk._backfill_tasks.values()):
+                task.cancel()
+
+    asyncio.run(scenario())
+    reopened.close()
+
+
+def test_slow_backfill_does_not_block_manual_queue_and_fetch_requests_are_grouped(tmp_path, fwd_fixture):
+    d1 = date.fromisoformat(fwd_fixture["day1_iso"])
+    t1 = _sh_dt(d1.year, d1.month, d1.day, 15, 15)
+    clock = FakeClock(int(t1.astimezone(UTC).timestamp() * 1000))
+    store, binding_id = _live_store(tmp_path, clock, use_desk=True)
+    try:
+        ensure_watch_binding(store, WORKSPACE, LOWVOL_DAILY_V1)
+        other_binding = watch_config(WORKSPACE, LOWVOL_DAILY_V1).binding_id
+        store.upsert_backfill(WORKSPACE, binding_id, 1, "lowvol-daily-v1", d1.isoformat(),
+                              missing_stocks=[{"symbol": "600000.SH", "fields": ["bars"]},
+                                              {"symbol": "600002.SH", "fields": ["shares"]}],
+                              next_at_ms=clock.now_ms - 1)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls: list[dict] = []
+
+        class SlowSource:
+            workspace = WORKSPACE
+            async def trading_days_between(self, *a, **k): return []
+            async def fetch_gap(self, request):
+                calls.append(request)
+                started.set()
+                await release.wait()
+                return {"jobId": "slow-fetch", "state": "completed", "failures": [], "failureCount": 0,
+                        "completed": 1, "rows": 1}
+
+        source = SlowSource()
+        desk = Desk(None, store)
+        desk.source = lambda ws: source  # type: ignore[assignment]
+        executed: list[str] = []
+
+        async def fake_execute(ws, job, request):
+            executed.append(job["id"])
+            store.finish(ws, job["id"], "succeeded", "published",
+                         {"snapshotId": "manual-snap", "realtime": True})
+
+        desk.execute = fake_execute  # type: ignore[assignment]
+
+        async def scenario():
+            runner = asyncio.create_task(desk.run())
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2.0)
+                # Manual job for another strategy is claimed and executed while the backfill fetch is still waiting.
+                store.enqueue(WORKSPACE, "manual-job", other_binding, 1, "replay", d1.isoformat(),
+                              {"recipeId": "lowvol-daily-v1"})
+                desk.wake()
+                deadline = asyncio.get_running_loop().time() + 1.5
+                while asyncio.get_running_loop().time() < deadline:
+                    if "manual-job" in executed:
+                        break
+                    await asyncio.sleep(0.02)
+                assert "manual-job" in executed
+                assert not release.is_set()
+            finally:
+                release.set()
+                runner.cancel()
+                await asyncio.gather(runner, return_exceptions=True)
+                for task in list(desk._backfill_tasks.values()):
+                    task.cancel()
+
+        asyncio.run(scenario())
+        # Grouped: one bars request for 600000 only (day range), one shares request for 600002 only (lookback).
+        assert len(calls) == 2
+        bars_req = next(r for r in calls if r["data"][0]["kind"] == "bars")
+        shares_req = next(r for r in calls if r["data"][0]["kind"] == "shares")
+        assert bars_req["symbols"] == ["600000.SH"] and bars_req["start"] == bars_req["end"] == d1.isoformat()
+        assert shares_req["symbols"] == ["600002.SH"] and shares_req["start"] < d1.isoformat()
+    finally:
+        store.close()
+
+
+def test_downstream_published_comparison_revised_after_backfill(tmp_path, monkeypatch, fwd_fixture):
+    d1 = date.fromisoformat(fwd_fixture["day1_iso"])
+    d2 = date.fromisoformat(fwd_fixture["day2_iso"])
+    t1 = _sh_dt(d1.year, d1.month, d1.day, 15, 15)
+    clock = FakeClock(int(t1.astimezone(UTC).timestamp() * 1000))
+    store, binding_id = _live_store(tmp_path, clock, use_desk=True)
+    try:
+        _pin_now(monkeypatch, t1)
+        src1 = _FakeForwardSource(sessions=fwd_fixture["sessions"], downloads=[], bundle=fwd_fixture["bundle_day1"])
+        r1 = asyncio.run(run_forward_watch(store, workspace_id=WORKSPACE, binding_id=binding_id, revision=1,
+                                          recipe_id="lowvol-daily-v1", source=src1))
+        assert r1["status"] == "published"
+        t2 = _sh_dt(d2.year, d2.month, d2.day, 15, 15)
+        clock.now_ms = int(t2.astimezone(UTC).timestamp() * 1000)
+        _pin_now(monkeypatch, t2)
+        # D+1 is published against D v1.
+        class DaySource(_FakeForwardSource):
+            def __init__(self, *a, bundles=None, **k):
+                super().__init__(*a, **k)
+                self.bundles = bundles or {}
+                self._selected = None
+            async def collect(self, recipe, session_date):
+                self._selected = self.bundles[session_date]
+                self.collect_calls.append((recipe.recipe_id, session_date))
+                return self._selected
+        # change D input after D+1 published: fill different value/factor -> genuine revision of D
+        changed_bars = dict(fwd_fixture["bundle_day1"].bars)
+        victim = "vi2_fwd_0000"
+        bar = dict(changed_bars[victim]); closes = list(bar["close"]); closes[-1] *= 1.05
+        bar["close"] = closes; changed_bars[victim] = bar
+        revised_bundle_day1 = dataclasses.replace(fwd_fixture["bundle_day1"], bars=changed_bars)
+        src_both = DaySource(sessions=fwd_fixture["sessions"], downloads=[],
+                             bundles={d1: revised_bundle_day1, d2: fwd_fixture["bundle_day2"]})
+        r2 = asyncio.run(run_forward_watch(store, workspace_id=WORKSPACE, binding_id=binding_id, revision=1,
+                                          recipe_id="lowvol-daily-v1", source=src_both, session_date=d2))
+        assert r2["status"] == "published" and r2["revisionNo"] == 1
+        d1_snapshot_v1 = r1["snapshotId"]
+
+        # Backfill/revision of D via a Desk forward job triggers downstream recompute of D+1 and an artifact.
+        desk = Desk(None, store)
+        desk.source = lambda ws: src_both  # type: ignore[assignment]
+        store.enqueue(WORKSPACE, "revise-d1", binding_id, 1, "forward", d1.isoformat(),
+                      {"recipeId": "lowvol-daily-v1", "manual": True, "backfill": True})
+        claimed = store.claim(); assert claimed is not None
+        asyncio.run(desk.execute(*claimed))
+        d1_snaps = store.query_history(WORKSPACE, binding_id=binding_id, date_from=d1, date_to=d1,
+                                       channel="watch", mode="forward", limit=10)
+        assert len(d1_snaps) == 2
+        revived = store.get_snapshot(WORKSPACE, max(d1_snaps, key=lambda row: row["revisionNo"])["snapshotId"])
+        assert revived["revisionNo"] == 2 and revived["payload"]["revisionKind"] == "data_revision"
+        # the old D version is still queryable unchanged
+        assert store.get_snapshot(WORKSPACE, r1["snapshotId"])["revisionNo"] == 1
+        # Enqueue downstream recompute job created by Desk.execute; run it against D+1 data.
+        downstream_claimed = store.claim(); assert downstream_claimed is not None
+        assert downstream_claimed[1]["sessionDate"] == d2.isoformat()
+        asyncio.run(desk.execute(*downstream_claimed))
+        d2_snaps = store.query_history(WORKSPACE, binding_id=binding_id, date_from=d2, date_to=d2,
+                                       channel="watch", mode="forward", limit=10)
+        assert len(d2_snaps) == 2  # old D+1 version remains queryable
+        old_d2 = store.get_snapshot(WORKSPACE, r2["snapshotId"])
+        assert old_d2["payload"]["diff"]["previousSnapshotId"] == d1_snapshot_v1
+        new_d2_id = max(d2_snaps, key=lambda row: row["revisionNo"])["snapshotId"]
+        assert new_d2_id != r2["snapshotId"]
+        new_d2 = store.get_snapshot(WORKSPACE, new_d2_id)
+        assert new_d2["revisionNo"] == 2
+        assert new_d2["payload"]["diff"]["previousSnapshotId"] == revived["snapshotId"]
+        assert new_d2["payload"]["diff"]["exitedDetails"] == new_d2["payload"]["diff"].get("exitedDetails", [])
+        # Old snapshot still accessible and unchanged.
+        assert store.get_snapshot(WORKSPACE, r2["snapshotId"])["payload"]["diff"]["previousSnapshotId"] == d1_snapshot_v1
+    finally:
+        store.close()
+
+
+def test_resonance_watch_sources_expose_readable_strategy_and_match_score(tmp_path):
+    import uuid
+
+    from modules.recommendation.backend.domain import AdapterKind, BindingConfig
+    from modules.recommendation.backend.insights import resonance
+    from modules.recommendation.backend.store import Store
+    days = [d for d in _trading_days(date(2024, 10, 1), 280)]
+    idx = 265
+    day = date.fromisoformat(days[idx])
+    rec50 = _test_recipe(50, recipe_id="test-lowvol-res50")
+    cfg = BindingConfig(binding_id=str(uuid.uuid4()), object_id="obj", baseline_run_id="run",
+                        source_digest="s", params_digest=rec50.digest(), settings_digest="set",
+                        engine_identity="test", adapter_kind=AdapterKind.RANKED_TARGETS,
+                        channels=frozenset({Channel.WATCH}), rolling_policy=rec50.recipe_id)
+    store = Store(tmp_path / "res.sqlite3"); store.migrate(); store.create_binding(WORKSPACE, cfg)
+    out = run_watch_day(store, workspace_id=WORKSPACE, binding_id=cfg.binding_id, revision=1,
+                        session_date=day, recipe=rec50, bundle=_synthetic_bundle(days, idx, n_stocks=50, seed=7))
+    assert out["status"] == "published"
+    res = resonance(store, WORKSPACE, session_date=day.isoformat(), market="CN", channel="watch", mode="replay")
+    assert res["rows"], res
+    src = res["rows"][0]["sources"][0]
+    assert src["strategyName"] == rec50.strategy_name
+    assert src["channel"] == "watch"
+    assert src["matchScore"] == out["payload"]["targets"][[t["instrumentId"] for t in out["payload"]["targets"]].index(
+        res["rows"][0]["instrumentId"])]["matchScore"]
+    assert src["rankedCount"] == 50
+    assert isinstance(src["score"], (int, float))

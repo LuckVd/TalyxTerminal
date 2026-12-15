@@ -312,8 +312,15 @@ class DeskStore(Store):
         now, ws, binding, day = self._now(), row['ws'], row['binding'], row['day']
         tx.execute('UPDATE desk_jobs SET state=?,stage=?,result=?,ended=?,updated=? WHERE ws=? AND id=?',
                    (state, stage, json.dumps(result), now, now, ws, row['id']))
-        if row['mode'] != 'forward' or not tx.execute(
-                'SELECT 1 FROM desk_preferences WHERE ws=? AND notifications=1', (ws,)).fetchone():
+        if row['mode'] != 'forward':
+            return
+        # Historical backfills and tentative lists never generate real-time enter/exit alerts or notices.
+        if result.get('realtime') is False or result.get('tentative'):
+            if state == 'succeeded':
+                tx.execute("DELETE FROM desk_alerts WHERE ws=? AND binding=? AND day=? AND kind='blocked'",
+                           (ws, binding, day))
+            return
+        if not tx.execute('SELECT 1 FROM desk_preferences WHERE ws=? AND notifications=1', (ws,)).fetchone():
             return
         kind = 'blocked'
         if state == 'succeeded':
@@ -322,15 +329,12 @@ class DeskStore(Store):
                        (ws, binding, day))
             if result.get('reused'):
                 return
-            if result.get('tentative'):
-                kind = 'tentative'
-            elif result.get('revisionKind') == 'data_revision' or (result.get('revisionNo') or 1) > 1:
+            if result.get('revisionKind') == 'data_revision' or (result.get('revisionNo') or 1) > 1:
                 # Same-day data revision must not duplicate the original published alert.
                 return
-            else:
-                prior = tx.execute('SELECT kind FROM desk_alerts WHERE ws=? AND binding=? ORDER BY created DESC LIMIT 1',
-                                   (ws, binding)).fetchone()
-                kind = 'recovered' if prior and prior[0] == 'blocked' else 'published'
+            prior = tx.execute('SELECT kind FROM desk_alerts WHERE ws=? AND binding=? ORDER BY created DESC LIMIT 1',
+                               (ws, binding)).fetchone()
+            kind = 'recovered' if prior and prior[0] == 'blocked' else 'published'
         notice = {'id': row['id'], 'bindingId': binding, 'sessionDate': day, 'kind': kind, 'createdAtMs': now, **result}
         tx.execute('INSERT OR IGNORE INTO desk_alerts VALUES (?,?,?,?,?,?)',
                    (ws, binding, day, kind, json.dumps(notice), now))
@@ -408,11 +412,17 @@ class DeskStore(Store):
                                        (ws, binding, revision, day)).fetchone()
             return self._backfill_row(row) if row is not None else None
 
+    def binding_updated_at(self, ws, binding):
+        with self._lock:
+            row = self._conn().execute("SELECT updated_at_ms FROM bindings WHERE workspace_id=? AND binding_id=?",
+                                       (ws, binding)).fetchone()
+            return int(row["updated_at_ms"]) if row is not None else None
+
     def pending_backfills(self, now_ms=None, limit=100):
         with self._lock:
             rows = self._conn().execute(
-                "SELECT * FROM desk_backfill WHERE state='pending' AND (next_at_ms IS NULL OR next_at_ms<=?) "
-                "ORDER BY COALESCE(next_at_ms,0), updated_ms LIMIT ?", (now_ms if now_ms is not None else self._now(), limit)
+                "SELECT * FROM desk_backfill WHERE state='pending' AND next_at_ms IS NOT NULL AND next_at_ms<=? "
+                "ORDER BY next_at_ms, updated_ms LIMIT ?", (now_ms if now_ms is not None else self._now(), limit)
             ).fetchall()
             return [self._backfill_row(r) for r in rows]
 

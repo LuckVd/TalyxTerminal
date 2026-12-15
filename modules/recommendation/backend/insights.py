@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from .domain import DomainError, Mode
 from .store import Store
+from .watch_engine import compute_match_scores
 
 _CN = ZoneInfo("Asia/Shanghai")
 _HORIZONS = (1, 5, 10, 20)
@@ -181,15 +182,33 @@ def _tally(store, workspace, day, roster, samples, instrument_id=None):
             absent.append({**source, "reason": reason})
             continue
         source = {**source, "recipeId": payload.get("recipeId"), "recipeVersion": payload.get("recipeVersion"),
+                  "strategyName": payload.get("strategyName"),
                   "outcome": payload["outcome"]}
         valid.append(source)
+        ranking_rows = list(payload.get("ranking") or [])
+        score_map = {}
+        if payload.get("channel") == "watch" and ranking_rows:
+            computed = compute_match_scores(ranking_rows)
+            score_map = {row.get("instrumentId"): score
+                         for row, score in zip(ranking_rows, computed, strict=True)
+                         if row.get("instrumentId")}
+        ranked_count = payload.get("rankedCount")
+        if ranked_count is None and ranking_rows:
+            ranked_count = len(ranking_rows)
         for target in _targets(payload):
             iid = target["instrumentId"]
             if instrument_id is not None and iid != instrument_id:
                 continue
             item = rows.setdefault(iid, {"instrumentId": iid, "symbol": target["symbol"], "name": target["name"],
                                          "sources": [], "votes": 0})
+            watch_target = payload.get("channel") == "watch"
+            match_score = target.get("matchScore") if watch_target else None
+            if watch_target and match_score is None:
+                match_score = score_map.get(iid)
             item["sources"].append({**source, "rank": target["rank"], "score": target.get("score"),
+                                     "matchScore": match_score,
+                                     "rankedCount": ranked_count if watch_target else None,
+                                     "channel": payload.get("channel"),
                                      "weight": target.get("weight")})
             item["votes"] += 1
     summary = {"sessionDate": day, "validCount": len(valid), "absent": absent, "familyCount": len(roster)}

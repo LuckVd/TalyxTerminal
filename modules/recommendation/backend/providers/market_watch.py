@@ -439,7 +439,7 @@ class MarketWatchSource:
             if inst is None:
                 return
             try:
-                await self._load_one_inner(iid, inst)
+                await _load_one_inner(iid, inst)
             except DomainError as exc:
                 if exc.code == "attempt_cancelled":
                     raise

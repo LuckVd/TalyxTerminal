@@ -16,13 +16,14 @@ from fastapi import FastAPI, Request, Response
 from talyx_sdk.i18n import t
 
 from .backfill import (
-    build_fetch_request,
+    build_fetch_requests,
+    due_ms_on_discovery,
     fetch_missing,
     schedule_ms,
 )
 from .continuous import continuous_preflight
 from .desk_store import DeskStore, watch_config
-from .domain import Activation, DomainError, Mode, content_digest
+from .domain import Activation, Channel, DomainError, Mode, content_digest
 from .insights import instrument_history, resonance
 from .recipes import (
     RECIPES,
@@ -139,6 +140,9 @@ class Desk:
         self._current_task: asyncio.Task | None = None
         self.states: dict[str, dict] = {}
         self._last_schedule_ms = 0
+        self._backfill_tasks: dict[tuple, asyncio.Task] = {}
+        self._backfill_semaphore = asyncio.Semaphore(int(os.environ.get(
+            "TALYX_RECOMMENDATION_BACKFILL_CONCURRENCY", "1")))
 
     def wake(self) -> None:
         """A job the panel just queued runs at once instead of at the next poll."""
@@ -169,6 +173,7 @@ class Desk:
         self._current_job_id = job_id
         self._current_task = asyncio.current_task()
         should_cancel = lambda: self.store.job(ws, job_id)["state"] == "cancelled"
+        downstream_trigger = None
 
         async def report(update: dict) -> None:
             progress = {**update, "updatedAtMs": int(datetime.now(UTC).timestamp() * 1000)}
@@ -198,7 +203,12 @@ class Desk:
                     if outcome.get("published"):
                         state, stage = "succeeded", "published"
                         if outcome.get("tentative"):
-                            next_ms = schedule_ms(target_day, _now_utc())
+                            existing_target = await asyncio.to_thread(
+                                self.store.get_backfill, ws, job["bindingId"], revision, target_day.isoformat())
+                            next_ms = due_ms_on_discovery(
+                                target_day, _now_utc(),
+                                attempts=(existing_target or {}).get("attempts", 0),
+                                last_attempt_ms=(existing_target or {}).get("lastAttemptAtMs"))
                             fields = {}
                             for item in outcome.get("missingStocks") or []:
                                 for fname in item.get("fields") or []:
@@ -210,11 +220,21 @@ class Desk:
                         else:
                             await asyncio.to_thread(
                                 self.store.complete_backfill, ws, job["bindingId"], revision, target_day.isoformat())
+                        if not outcome.get("reused") and (
+                                outcome.get("revisionKind") == "data_revision"
+                                or outcome.get("revisedFromSnapshotId")
+                                or request.get("recompute")):
+                            downstream_trigger = (ws, job["bindingId"], revision, recipe, target_day)
                     else:
                         state, stage = "blocked", "readiness"
                         codes = set(outcome.get("blockingCodes") or [])
                         if codes & {"coverage_unexplained", "market_incomplete", "signal_stale"}:
-                            next_ms = schedule_ms(target_day, _now_utc())
+                            existing_target = await asyncio.to_thread(
+                                self.store.get_backfill, ws, job["bindingId"], revision, target_day.isoformat())
+                            next_ms = due_ms_on_discovery(
+                                target_day, _now_utc(),
+                                attempts=(existing_target or {}).get("attempts", 0),
+                                last_attempt_ms=(existing_target or {}).get("lastAttemptAtMs"))
                             missing_stocks = outcome.get("missingStocks") or []
                             await asyncio.to_thread(
                                 self.store.upsert_backfill, ws, job["bindingId"], revision, recipe.recipe_id,
@@ -265,6 +285,31 @@ class Desk:
             self._current_job_id = None
             self._current_task = None
         await asyncio.to_thread(self.store.finish, ws, job_id, state, stage, result)
+        if downstream_trigger is not None:
+            d_ws, d_binding, d_revision, d_recipe, d_day = downstream_trigger
+            try:
+                await self._enqueue_downstream_recompute(d_ws, d_binding, d_revision, d_recipe, d_day)
+            except Exception:  # noqa: BLE001 - downstream recalculation must not fail the published job
+                log.exception("Failed to enqueue downstream recompute after revision")
+
+    async def _enqueue_downstream_recompute(self, ws: str, binding: str, revision: int,
+                                            recipe: DailyWatchRecipe, day: date) -> None:
+        if not hasattr(self.store, "forward_snapshot_dates_after"):
+            return
+        later = await asyncio.to_thread(
+            self.store.forward_snapshot_dates_after, ws, binding, revision, day.isoformat(),
+            recipe.recipe_id, recipe.digest())
+        if not later:
+            return
+        next_day = later[0]
+        try:
+            await asyncio.to_thread(
+                self.store.enqueue, ws, uuid.uuid4().hex, binding, revision, "forward", next_day,
+                {"recipeId": recipe.recipe_id, "manual": True, "backfill": True, "recompute": True})
+            self.wake()
+        except DomainError as error:
+            if error.code not in {"job_busy", "conflict"}:
+                raise
 
     async def _auto_replay(self, ws: str, job: dict, request: dict, recipe: DailyWatchRecipe, revision: int,
                            actor: str, report, should_cancel) -> dict:
@@ -322,82 +367,202 @@ class Desk:
             "sessionDate": outcome["payload"]["sessionDate"], "mode": outcome["payload"]["mode"],
         }, actor="desk")
 
-    async def _process_backfills(self) -> None:
-        """Execute persisted unfinished targets whose scheduled time has arrived (including after a restart)."""
-        now_ms = int(_now_utc().timestamp() * 1000)
+    def _store_now_ms(self) -> int:
         store_now = getattr(self.store, "_now", None)
         if callable(store_now):
             try:
-                now_ms = int(store_now())
+                return int(store_now())
             except Exception:  # noqa: BLE001
                 pass
-        now_dt = datetime.fromtimestamp(now_ms / 1000, tz=UTC).astimezone(ZoneInfo("Asia/Shanghai"))
-        for target in await asyncio.to_thread(self.store.pending_backfills, now_ms):
-            ws = target["workspaceId"]
-            try:
-                recipe = self.recipe(ws, target["recipeId"])
-            except DomainError:
-                await asyncio.to_thread(self.store.drop_backfill, ws, target["bindingId"], target["revision"],
-                                        target["sessionDate"], reason="unknown_recipe")
+        return int(_now_utc().timestamp() * 1000)
+
+    def _launch_backfills(self) -> None:
+        """Start due backfill targets as bounded background tasks, never blocking the manual job queue."""
+        now_ms = self._store_now_ms()
+        try:
+            targets = self.store.pending_backfills(now_ms)
+        except Exception:  # noqa: BLE001
+            log.exception("Could not read pending backfill targets")
+            return
+        for target in targets:
+            key = (target["workspaceId"], target["bindingId"], target["revision"], target["sessionDate"])
+            existing = self._backfill_tasks.get(key)
+            if existing is not None and not existing.done():
                 continue
-            day = date.fromisoformat(target["sessionDate"])
-            today = now_dt.date()
-            if day > today:
+            task = asyncio.create_task(self._run_backfill_target(target, key))
+            self._backfill_tasks[key] = task
+
+            def _done(_task, _key=key):
+                if self._backfill_tasks.get(_key) is _task:
+                    self._backfill_tasks.pop(_key, None)
+
+            task.add_done_callback(_done)
+
+    async def _process_backfills(self) -> None:
+        """Launch due targets and wait for them (used by tests and explicit drains)."""
+        self._launch_backfills()
+        tasks = list(self._backfill_tasks.values())
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _run_backfill_target(self, target: dict, key: tuple) -> None:
+        async with self._backfill_semaphore:
+            try:
+                await self._execute_backfill_target(target)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - one failed target must not stop others
+                log.exception("Backfill target %s failed", key)
+
+    async def _execute_backfill_target(self, target: dict) -> None:
+        ws = target["workspaceId"]
+        try:
+            recipe = self.recipe(ws, target["recipeId"])
+        except DomainError:
+            await asyncio.to_thread(self.store.drop_backfill, ws, target["bindingId"], target["revision"],
+                                    target["sessionDate"], reason="unknown_recipe")
+            return
+        day = date.fromisoformat(target["sessionDate"])
+        now_ms = self._store_now_ms()
+        now_dt = datetime.fromtimestamp(now_ms / 1000, tz=UTC).astimezone(ZoneInfo("Asia/Shanghai"))
+        today = now_dt.date()
+        if day > today:
+            return
+        source = self.source(ws)
+        # Keep chasing only the most recent five trading days; older targets remain manual.
+        try:
+            gap_days = await source.trading_days_between(recipe.calendar_id, day, today)
+        except Exception:  # noqa: BLE001
+            gap_days = []
+        if len(gap_days) >= 5 and day < today:
+            await asyncio.to_thread(self.store.drop_backfill, ws, target["bindingId"], target["revision"],
+                                    target["sessionDate"], reason="beyond_5_trading_days")
+            return
+        latest_job = await asyncio.to_thread(self.store.latest_forward_job, ws, target["bindingId"],
+                                             target["revision"], target["sessionDate"])
+        if latest_job and latest_job["state"] in {"queued", "running"}:
+            return
+        try:
+            active_download = await self._has_related_active_download(source, recipe, day)
+        except Exception:  # noqa: BLE001
+            active_download = False
+        if active_download:
+            await asyncio.to_thread(
+                self.store.upsert_backfill, ws, target["bindingId"], target["revision"], recipe.recipe_id,
+                target["sessionDate"], missing_stocks=target.get("missingStocks") or [],
+                fields=target.get("fields") or {}, next_at_ms=now_ms + POLL_SECONDS * 1000,
+                last_error="行情下载仍在进行中，完成后继续核验", last_error_code="download_in_progress")
+            return
+        request_preview = build_fetch_requests(recipe, day, target.get("missingStocks") or [])
+        download_key = content_digest(request_preview)
+        fetch_result = await fetch_missing(source, recipe, day, target.get("missingStocks") or [])
+        if fetch_result.get("ok"):
+            next_ms = schedule_ms(day, now_dt)
+            await asyncio.to_thread(
+                self.store.upsert_backfill, ws, target["bindingId"], target["revision"], recipe.recipe_id,
+                target["sessionDate"], missing_stocks=target.get("missingStocks") or [],
+                fields=target.get("fields") or {}, next_at_ms=next_ms, last_error=None,
+                last_error_code=None, attempts_delta=1, download_key=download_key,
+                last_job_id=fetch_result.get("jobId"))
+            try:
+                await asyncio.to_thread(
+                    self.store.enqueue, ws, uuid.uuid4().hex, target["bindingId"], target["revision"],
+                    "forward", target["sessionDate"],
+                    {"recipeId": recipe.recipe_id, "manual": True, "backfill": True})
+                self.wake()
+            except DomainError as error:
+                if error.code not in {"job_busy", "conflict"}:
+                    raise
+        else:
+            next_ms = schedule_ms(day, now_dt)
+            await asyncio.to_thread(
+                self.store.upsert_backfill, ws, target["bindingId"], target["revision"], recipe.recipe_id,
+                target["sessionDate"], missing_stocks=target.get("missingStocks") or [],
+                fields=target.get("fields") or {}, next_at_ms=next_ms,
+                last_error=fetch_result.get("message"), last_error_code=fetch_result.get("code"),
+                attempts_delta=1, download_key=download_key)
+
+    async def _discover_missed_sessions(self) -> None:
+        """On restart, discover recent closed trading days an enabled strategy missed while the service was offline."""
+        from .forward import _parse_moment
+        now_dt = _now_utc().astimezone(ZoneInfo("Asia/Shanghai"))
+        today = now_dt.date()
+        for ws, binding, revision, recipe_id in await asyncio.to_thread(self.store.enabled):
+            recipe = RECIPES.get(recipe_id) or self.store.get_custom_recipe(ws, recipe_id)
+            if recipe is None:
                 continue
             source = self.source(ws)
-            # Keep chasing only the most recent five trading days; older targets remain manual.
+            reader = getattr(source, "_calendar_sessions", None) or getattr(source, "calendar", None)
+            if not callable(reader):
+                continue
+            zone = ZoneInfo(recipe.timezone)
+            now_local = _now_utc().astimezone(zone)
             try:
-                gap_days = await source.trading_days_between(recipe.calendar_id, day, today)
-            except Exception:  # noqa: BLE001
-                gap_days = []
-            if len(gap_days) >= 5 and day < today:
-                await asyncio.to_thread(self.store.drop_backfill, ws, target["bindingId"], target["revision"],
-                                        target["sessionDate"], reason="beyond_5_trading_days")
+                cal = await reader(recipe.calendar_id, today - timedelta(days=24), today)
+            except Exception:  # noqa: BLE001 - calendar unavailable: normal scheduler states handle it
                 continue
-            latest_job = await asyncio.to_thread(self.store.latest_forward_job, ws, target["bindingId"],
-                                                 target["revision"], target["sessionDate"])
-            if latest_job and latest_job["state"] in {"queued", "running"}:
+            if not isinstance(cal, dict) or cal.get("evidence") != "verified":
                 continue
-            # Avoid duplicate downloads: an active related download already covers this gap.
-            try:
-                active_download = await self._has_related_active_download(source, recipe, day)
-            except Exception:  # noqa: BLE001
-                active_download = False
-            if active_download:
-                await asyncio.to_thread(
-                    self.store.upsert_backfill, ws, target["bindingId"], target["revision"], recipe.recipe_id,
-                    target["sessionDate"], missing_stocks=target.get("missingStocks") or [],
-                    fields=target.get("fields") or {}, next_at_ms=now_ms + POLL_SECONDS * 1000,
-                    last_error="行情下载仍在进行中，完成后继续核验", last_error_code="download_in_progress")
-                continue
-            request_preview = build_fetch_request(recipe, day, target.get("missingStocks") or [])
-            download_key = content_digest(request_preview)
-            fetch_result = await fetch_missing(source, recipe, day, target.get("missingStocks") or [])
-            if fetch_result.get("ok"):
-                next_ms = schedule_ms(day, now_dt)
-                await asyncio.to_thread(
-                    self.store.upsert_backfill, ws, target["bindingId"], target["revision"], recipe.recipe_id,
-                    target["sessionDate"], missing_stocks=target.get("missingStocks") or [],
-                    fields=target.get("fields") or {}, next_at_ms=next_ms, last_error=None,
-                    last_error_code=None, attempts_delta=1, download_key=download_key,
-                    last_job_id=fetch_result.get("jobId"))
+            parsed_sessions: list[tuple[date, dict]] = []
+            for row in cal.get("sessions") or []:
+                if not isinstance(row, dict) or not row.get("date"):
+                    continue
+                try:
+                    sday = date.fromisoformat(str(row["date"]))
+                except ValueError:
+                    continue
+                moment = _parse_moment(row.get("close"), zone)
+                if moment is not None and moment[0] <= now_local and sday <= today:
+                    parsed_sessions.append((sday, row))
+            parsed_sessions.sort(key=lambda item: item[0])
+            recent = parsed_sessions[-5:]
+            updated_ms = await asyncio.to_thread(self.store.binding_updated_at, ws, binding)
+            since_day = None
+            if updated_ms:
+                since_day = datetime.fromtimestamp(updated_ms / 1000, tz=UTC).astimezone(zone).date()
+            for sday, _row in reversed(recent):
+                if since_day is not None and sday < since_day:
+                    continue
+                day_iso = sday.isoformat()
+                latest_snapshot = await asyncio.to_thread(
+                    self.store.latest_watch_snapshot_on_day, ws, binding_id=binding, revision=revision,
+                    market=recipe.market, channel=Channel.WATCH, mode=Mode.FORWARD, session_date=sday,
+                    recipe_id=recipe.recipe_id, recipe_digest=recipe.digest())
+                if latest_snapshot is not None:
+                    payload = latest_snapshot.get("payload") or {}
+                    if payload.get("tentative"):
+                        existing = await asyncio.to_thread(
+                            self.store.get_backfill, ws, binding, revision, day_iso)
+                        if existing is None or existing.get("state") != "pending":
+                            missing_stocks = payload.get("missingStocks") or []
+                            fields: dict[str, list[str]] = {}
+                            for item in missing_stocks:
+                                for fname in item.get("fields") or []:
+                                    fields.setdefault(fname, []).append(item.get("symbol"))
+                            next_ms = due_ms_on_discovery(
+                                sday, now_local,
+                                attempts=(existing or {}).get("attempts", 0),
+                                last_attempt_ms=(existing or {}).get("lastAttemptAtMs"))
+                            await asyncio.to_thread(
+                                self.store.upsert_backfill, ws, binding, revision, recipe.recipe_id, day_iso,
+                                missing_stocks=missing_stocks, fields=fields, next_at_ms=next_ms,
+                                last_error="重启后发现未补齐的暂定榜，继续补采", last_error_code="restart_discovered")
+                    continue
+                latest_job = await asyncio.to_thread(self.store.latest_forward_job, ws, binding, revision, day_iso)
+                if latest_job is not None:
+                    continue
+                existing = await asyncio.to_thread(self.store.get_backfill, ws, binding, revision, day_iso)
+                if existing is not None and existing.get("state") == "pending":
+                    continue
                 try:
                     await asyncio.to_thread(
-                        self.store.enqueue, ws, uuid.uuid4().hex, target["bindingId"], target["revision"],
-                        "forward", target["sessionDate"],
-                        {"recipeId": recipe.recipe_id, "manual": True, "backfill": True})
+                        self.store.enqueue, ws, uuid.uuid4().hex, binding, revision, "forward", day_iso,
+                        {"recipeId": recipe.recipe_id, "manual": True, "backfill": True, "discovered": True})
                     self.wake()
                 except DomainError as error:
                     if error.code not in {"job_busy", "conflict"}:
                         raise
-            else:
-                next_ms = schedule_ms(day, now_dt)
-                await asyncio.to_thread(
-                    self.store.upsert_backfill, ws, target["bindingId"], target["revision"], recipe.recipe_id,
-                    target["sessionDate"], missing_stocks=target.get("missingStocks") or [],
-                    fields=target.get("fields") or {}, next_at_ms=next_ms,
-                    last_error=fetch_result.get("message"), last_error_code=fetch_result.get("code"),
-                    attempts_delta=1, download_key=download_key)
+                break
 
     async def _has_related_active_download(self, source, recipe: DailyWatchRecipe, day: date) -> bool:
         from .forward import _read_download_jobs
@@ -423,8 +588,12 @@ class Desk:
         return False
 
     async def schedule(self) -> None:
-        """Run due backfills, then queue one automatic forward run per enabled strategy after today's close."""
-        await self._process_backfills()
+        """Discover missed sessions, launch due backfills without blocking, then queue today's automatic runs."""
+        try:
+            await self._discover_missed_sessions()
+        except Exception:  # noqa: BLE001 - discovery must not stop manual queue service
+            log.exception("Missed-session discovery failed")
+        self._launch_backfills()
         for ws, binding, revision, recipe_id in await asyncio.to_thread(self.store.enabled):
             recipe = RECIPES.get(recipe_id)
             if recipe is None:
@@ -467,31 +636,40 @@ class Desk:
         self._last_schedule_ms = int(datetime.now(UTC).timestamp() * 1000)
 
     async def run(self) -> None:
-        while True:
-            # Clear BEFORE claiming/scheduling so a wake() arriving during work is never lost.
-            self.wakeup.clear()
-            try:
-                await self.schedule()
-                processed = 0
-                while processed < 20:
-                    claimed = await asyncio.to_thread(self.store.claim)
-                    if claimed is None:
-                        break
-                    processed += 1
-                    await self.execute(*claimed)
-                if processed >= 20:
-                    # Give the scheduler a chance even under a continuous queue.
+        try:
+            while True:
+                # Clear BEFORE claiming/scheduling so a wake() arriving during work is never lost.
+                self.wakeup.clear()
+                try:
+                    await self.schedule()
+                    processed = 0
+                    while processed < 20:
+                        claimed = await asyncio.to_thread(self.store.claim)
+                        if claimed is None:
+                            break
+                        processed += 1
+                        await self.execute(*claimed)
+                    if processed >= 20 or processed > 0:
+                        # Run the scheduler again after work so newly created backfill targets and downstream
+                        # recomputations are handled promptly (and scheduling is never starved by the queue).
+                        continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - a bad poll must not stop later days
+                    log.exception("Scheduler tick failed")
+                if self.wakeup.is_set():
                     continue
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001 - a bad poll must not stop later days
-                log.exception("Scheduler tick failed")
-            if self.wakeup.is_set():
-                continue
-            try:
-                await asyncio.wait_for(self.wakeup.wait(), POLL_SECONDS)
-            except TimeoutError:
-                pass
+                try:
+                    await asyncio.wait_for(self.wakeup.wait(), POLL_SECONDS)
+                except TimeoutError:
+                    pass
+        finally:
+            tasks = list(self._backfill_tasks.values())
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def dashboard(desk: Desk, ws: str) -> dict:
@@ -729,6 +907,16 @@ def routes(desk: Desk, probe=None):
     async def get_recipe_templates(request: Request):
         async def call(_ws, _):
             return {"items": await need(template_catalog)}
+        return await handle(request, call)
+
+    @app.get("/recipes/{recipe_id}/target")
+    async def get_recipe_target(request: Request):
+        recipe_id = text(request.path_params["recipe_id"], "id")
+        async def call(ws, _):
+            recipe = await asyncio.to_thread(desk.recipe, ws, recipe_id)
+            from .forward import forward_target
+            target = await forward_target(desk.source(ws), recipe.recipe_id, recipe=recipe)
+            return {**target, "recipeId": recipe.recipe_id, "displayDate": target.get("sessionDate")}
         return await handle(request, call)
 
     @app.post("/recipes")
