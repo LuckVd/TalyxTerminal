@@ -3,12 +3,12 @@ from __future__ import annotations
 
 from datetime import date
 
-from modules.recommendation.backend.desk import Desk, dashboard as desk_dashboard
+from modules.recommendation.backend.desk import Desk
+from modules.recommendation.backend.desk import dashboard as desk_dashboard
 from modules.recommendation.backend.desk_store import DeskStore, watch_config
 from modules.recommendation.backend.domain import (
     Activation,
     Channel,
-    JobState,
     Mode,
     Outcome,
     Publication,
@@ -19,6 +19,8 @@ from modules.recommendation.backend.recipes import LOWVOL_DAILY_V1
 from modules.recommendation.backend.store import Store
 from tests.unit.recommendation_fakes import (
     WORKSPACE as WS,
+)
+from tests.unit.recommendation_fakes import (
     FakeClock,
     activating_a_binding,
     binding_config,

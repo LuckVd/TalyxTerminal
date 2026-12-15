@@ -362,10 +362,13 @@ export type SortKey = "rank" | "previousRank" | "rankChange" | "score" | "weight
 export const isBusy = (job: Job) => job.state === "queued" || job.state === "running";
 export const isFailure = (job: Job) => job.state === "blocked" || job.state === "failed";
 
-export function isLiveSnapshot(item?: { mode?: string; validity?: string; realtime?: boolean | null; tentative?: boolean } | null): boolean {
+export function isLiveSnapshot(item?: {
+  mode?: string; validity?: string; realtime?: boolean | null; tentative?: boolean; sessionDate?: string | null;
+} | null, today?: string | null): boolean {
   return Boolean(
     item && item.mode === "forward" && item.validity === "current"
-    && item.realtime !== false && !item.tentative,
+    && item.realtime !== false && !item.tentative
+    && (!today || !item.sessionDate || item.sessionDate === today),
   );
 }
 
@@ -382,10 +385,112 @@ export function bestSnapshot(history: Summary[], mode?: Mode): Summary | undefin
   const valid = sortSummariesNewest(history).filter(
     row => row.isLatest && row.validity !== "expired" && (!mode || row.mode === mode),
   );
-  const forwardCurrent = valid.filter(row => row.mode === "forward" && row.validity === "current");
-  return forwardCurrent.find(row => row.realtime !== false && !row.tentative)
-    ?? forwardCurrent[0]
-    ?? valid.find(row => row.mode !== "forward" && row.validity === "historical");
+  if (valid.length === 0) return undefined;
+  // Trading day first: a newer tentative list or non-realtime revision is still the newest day's list and must not
+  // be hidden behind an older complete live snapshot. Within that day prefer the official forward-current row
+  // (then latest published/revision via sort order) over a replay of the same date.
+  const latestDate = valid[0]!.sessionDate;
+  const sameDay = valid.filter(row => row.sessionDate === latestDate);
+  return sameDay.find(row => row.mode === "forward" && row.validity === "current")
+    ?? sameDay[0];
+}
+
+export type DraftRecipeParams = {
+  name?: string;
+  indexSymbol?: string;
+  lookbackWindow: number;
+  topN: number;
+  turnoverWindow?: number;
+  skipBars?: number;
+  previewDate?: string;
+};
+
+export function buildDraftRecipe(base: Recipe | Template | undefined, draft: DraftRecipeParams): Recipe | undefined {
+  if (!base) return undefined;
+  const kind = base.factor.kind;
+  const idx = draft.indexSymbol || base.universe.indexSymbol || "000905.SH";
+  const lookback = Number(draft.lookbackWindow) || base.factor.lookbackWindow;
+  const topN = Number(draft.topN) || base.ranking.topN;
+  const hasTurnover = kind === "mean_turnover" || kind === "lowvol_lowturn_composite";
+  const turnoverWindow = hasTurnover ? (Number(draft.turnoverWindow) || base.factor.turnoverWindow || 20)
+    : base.factor.turnoverWindow;
+  const skipBars = kind === "momentum_skip" ? (Number(draft.skipBars) || base.factor.skipBars || 20)
+    : base.factor.skipBars;
+  const shares = (base.templateId || base.recipeId) === "csi300-low-turnover-v1" ? "shares_float" : "shares_out";
+  let formula = base.factor.formula;
+  if (kind === "rolling_return_std") formula = `Std($close/Ref($close,1)-1, ${lookback})`;
+  else if (kind === "momentum_skip") formula = `Ref($close,${skipBars ?? 20})/Ref($close,${lookback})-1`;
+  else if (kind === "mean_turnover") formula = `Log(Mean($volume/${shares}, ${turnoverWindow ?? 20}))`;
+  else if (kind === "lowvol_lowturn_composite") {
+    formula = `0.5*(-Z(Std($close/Ref($close,1)-1, ${lookback}))) + 0.5*(-Z(Log(Mean($volume/${shares}, ${turnoverWindow ?? 20}))))`;
+  }
+  return {
+    ...base,
+    recipeId: base.recipeId,
+    strategyName: (draft.name?.trim() || base.strategyName),
+    displayName: base.displayName,
+    universe: {
+      ...base.universe,
+      indexSymbol: idx,
+      expectedConstituentCount: idx === "000300.SH" ? 300 : idx === "000905.SH" ? 500 : base.universe.expectedConstituentCount,
+    },
+    factor: {
+      ...base.factor,
+      kind,
+      formula,
+      lookbackWindow: lookback,
+      turnoverWindow,
+      skipBars,
+    },
+    ranking: { ...base.ranking, topN },
+  };
+}
+
+export function previewDraftSignature(draft: DraftRecipeParams): string {
+  return [draft.name ?? "", draft.indexSymbol ?? "", draft.lookbackWindow, draft.topN,
+    draft.turnoverWindow ?? "", draft.skipBars ?? "", draft.previewDate ?? ""].join("|");
+}
+
+export function resolveDisplayedSummary(
+  allHistory: Summary[], channelRows: Summary[], channel: Channel, bindingId: string | null,
+  selectedSnapshotId: string | null,
+): Summary | undefined {
+  if (selectedSnapshotId) {
+    const exact = allHistory.find(row => row.snapshotId === selectedSnapshotId);
+    if (exact && exact.channel === channel && (!bindingId || exact.bindingId === bindingId)) return exact;
+  }
+  return bestSnapshot(channelRows);
+}
+
+export type TodayPrimaryAction = {
+  kind: "trial" | "generate" | "loading" | "waiting" | "closed" | "unavailable" | "busy";
+  mode: "replay" | "forward" | null;
+  sessionDate: string;
+  enabled: boolean;
+};
+
+export function todayPrimaryAction(opts: {
+  verified: boolean;
+  targetInfo?: { sessionDate?: string | null; status?: string } | null;
+  targetLoading?: boolean;
+  targetError?: string | null;
+  busy?: boolean;
+}): TodayPrimaryAction {
+  if (opts.busy) return { kind: "busy", mode: null, sessionDate: "", enabled: false };
+  if (!opts.verified) return { kind: "trial", mode: "replay", sessionDate: "", enabled: true };
+  if (opts.targetLoading) return { kind: "loading", mode: null, sessionDate: "", enabled: false };
+  if (opts.targetError) return { kind: "unavailable", mode: null, sessionDate: "", enabled: false };
+  if (opts.targetInfo === undefined) {
+    return { kind: "generate", mode: "forward", sessionDate: "", enabled: true };
+  }
+  if (opts.targetInfo === null) return { kind: "unavailable", mode: null, sessionDate: "", enabled: false };
+  const status = opts.targetInfo.status;
+  const date = opts.targetInfo.sessionDate || "";
+  if (status && status !== "ready") {
+    return { kind: status === "waiting_market" ? "waiting" : "closed", mode: null, sessionDate: date, enabled: false };
+  }
+  if (!date) return { kind: "unavailable", mode: null, sessionDate: "", enabled: false };
+  return { kind: "generate", mode: "forward", sessionDate: date, enabled: true };
 }
 
 export function historyBindingFor(recipe: Recipe | undefined, bindings: Binding[]): string | null {
@@ -605,10 +710,10 @@ export function selectionReason(recipe: Recipe | undefined, row: Stock): string 
   const limit = recipe?.ranking?.topN ?? 0;
   const rank = row.rank ?? 0;
   switch (recipe?.factor?.kind) {
-    case "rolling_return_std": return `波动率较低，进入前 ${limit}（第 ${rank} 名）`;
-    case "mean_turnover": return `换手率较低，进入前 ${limit}（第 ${rank} 名）`;
-    case "momentum_skip": return `12–1 动量居前，进入前 ${limit}（第 ${rank} 名）`;
-    case "lowvol_lowturn_composite": return `低波与低换手综合居前，进入前 ${limit}（第 ${rank} 名）`;
+    case "rolling_return_std": return `行业与市值调整后波动相对较低，进入前 ${limit}（第 ${rank} 名）`;
+    case "mean_turnover": return `行业与市值调整后换手相对较低，进入前 ${limit}（第 ${rank} 名）`;
+    case "momentum_skip": return `行业与市值调整后 12–1 动量相对居前，进入前 ${limit}（第 ${rank} 名）`;
+    case "lowvol_lowturn_composite": return `行业与市值调整后低波与低换手综合居前，进入前 ${limit}（第 ${rank} 名）`;
     default: return limit > 0 ? `排名进入前 ${limit}（第 ${rank} 名）` : `排名第 ${rank}`;
   }
 }
@@ -622,15 +727,15 @@ export function strategyRationale(recipe: Recipe | undefined): string {
   const direction = recipe.ranking.direction === "asc" ? "越低越靠前" : "越高越靠前";
   switch (recipe.factor.kind) {
     case "rolling_return_std":
-      return `${pool} · 选取近 ${recipe.factor.lookbackWindow} 日收益波动最低的 ${top} 只（波动率${direction}）`;
+      return `${pool} · 按近 ${recipe.factor.lookbackWindow} 日收益波动率计算，并经行业与市值调整后，选取调整后相对最低的 ${top} 只（调整后分值${direction}）`;
     case "mean_turnover":
-      return `${pool} · 选取近 ${recipe.factor.turnoverWindow ?? 20} 日换手率最低的 ${top} 只（换手率${direction}）`;
+      return `${pool} · 按近 ${recipe.factor.turnoverWindow ?? 20} 日平均换手率计算，并经行业与市值调整后，选取调整后相对最低的 ${top} 只（调整后分值${direction}）`;
     case "momentum_skip":
-      return `${pool} · 选取近 ${recipe.factor.lookbackWindow} 日（跳过近 ${recipe.factor.skipBars ?? 20} 日）涨幅居前的 ${top} 只（动量${direction}）`;
+      return `${pool} · 按近 ${recipe.factor.lookbackWindow} 日（跳过近 ${recipe.factor.skipBars ?? 20} 日）区间涨幅计算，并经行业与市值调整后，选取调整后相对居前的 ${top} 只（调整后分值${direction}）`;
     case "lowvol_lowturn_composite":
-      return `${pool} · 选取低波动与低换手综合最优的 ${top} 只（综合分${direction}）`;
+      return `${pool} · 综合低波动与低换手两项因子，并经行业与市值调整后，选取调整后相对居前的 ${top} 只（调整后综合分${direction}）`;
     default:
-      return `${pool} · 按 ${recipe.factor.formula} 选取前 ${top} 只`;
+      return `${pool} · 经行业与市值调整后，按 ${recipe.factor.formula} 选取前 ${top} 只`;
   }
 }
 

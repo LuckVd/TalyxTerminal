@@ -253,14 +253,14 @@ export function strategyRationaleText(recipe?: Recipe): string {
   const direction = recipe.ranking.direction === "asc" ? "越低越靠前" : "越高越靠前";
   switch (recipe.factor.kind) {
     case "rolling_return_std":
-      return `${pool} · 选取近 ${recipe.factor.lookbackWindow} 日收益波动最低的 ${top} 只（波动率${direction}）`;
+      return `${pool} · 按近 ${recipe.factor.lookbackWindow} 日收益波动率计算，并经行业与市值调整后，选取调整后相对最低的 ${top} 只（调整后分值${direction}）`;
     case "mean_turnover":
-      return `${pool} · 选取近 ${recipe.factor.turnoverWindow ?? 20} 日换手率最低的 ${top} 只（换手率${direction}）`;
+      return `${pool} · 按近 ${recipe.factor.turnoverWindow ?? 20} 日平均换手率计算，并经行业与市值调整后，选取调整后相对最低的 ${top} 只（调整后分值${direction}）`;
     case "momentum_skip":
-      return `${pool} · 选取近 ${recipe.factor.lookbackWindow} 日（跳过近 ${recipe.factor.skipBars ?? 20} 日）涨幅居前的 ${top} 只（动量${direction}）`;
+      return `${pool} · 按近 ${recipe.factor.lookbackWindow} 日（跳过近 ${recipe.factor.skipBars ?? 20} 日）区间涨幅计算，并经行业与市值调整后，选取调整后相对居前的 ${top} 只（调整后分值${direction}）`;
     case "lowvol_lowturn_composite":
-      return `${pool} · 选取低波动与低换手综合最优的 ${top} 只（综合分${direction}）`;
+      return `${pool} · 综合低波动与低换手两项因子，并经行业与市值调整后，选取调整后相对居前的 ${top} 只（调整后综合分${direction}）`;
     default:
-      return `${pool} · 按 ${recipe.factor.formula} 选取前 ${top} 只`;
+      return `${pool} · 经行业与市值调整后，按 ${recipe.factor.formula} 选取前 ${top} 只`;
   }
 }

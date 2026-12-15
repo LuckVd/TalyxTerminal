@@ -128,12 +128,12 @@ describe("actual metric display and selection reason", () => {
     expect(actualMetrics(baseRecipe(), {}).length).toBe(1);
   });
 
-  it("provides a human selection reason per factor kind", () => {
-    expect(selectionReason(baseRecipe(), { instrumentId: "a", rank: 3 })).toContain("波动率较低");
+  it("provides a human selection reason per factor kind and states the industry/size adjustment", () => {
+    expect(selectionReason(baseRecipe(), { instrumentId: "a", rank: 3 })).toContain("行业与市值调整后波动相对较低");
     expect(selectionReason(baseRecipe({
       factor: { kind: "momentum_skip", formula: "Ref", lookbackWindow: 250, adjustment: "split_dividend", skipBars: 20 },
       ranking: { topN: 15, direction: "desc" },
-    }), { instrumentId: "a", rank: 2 })).toContain("动量居前");
+    }), { instrumentId: "a", rank: 2 })).toContain("调整后 12–1 动量相对居前");
   });
 });
 
@@ -171,7 +171,12 @@ describe("tentative list surface", () => {
   });
 });
 
-import { bestSnapshot, isLiveSnapshot, type Summary } from "./model";
+import {
+  bestSnapshot, buildDraftRecipe, isLiveSnapshot, previewDraftSignature, resolveDisplayedSummary,
+  todayPrimaryAction, type Dashboard, type Summary,
+} from "./model";
+import { strategyRationaleText } from "./labels";
+import { TodayView } from "./TodayView";
 
 describe("realtime snapshot classification", () => {
   const summary = (over: Partial<Summary>): Summary => ({
@@ -179,17 +184,112 @@ describe("realtime snapshot classification", () => {
     sessionDate: "2026-12-14", channel: "watch", mode: "forward", outcome: "selected",
     validity: "current", isLatest: true, publishedAtMs: 1, ...over,
   });
-  it("does not label historical backfill or tentative snapshots as live", () => {
+  it("does not label historical backfill, tentative snapshots or stale dates as live", () => {
     expect(isLiveSnapshot(summary({ realtime: true }))).toBe(true);
     expect(isLiveSnapshot(summary({ realtime: false }))).toBe(false);
     expect(isLiveSnapshot(summary({ realtime: true, tentative: true }))).toBe(false);
+    expect(isLiveSnapshot(summary({ sessionDate: "2026-12-14", realtime: true }), "2026-12-15")).toBe(false);
+    expect(isLiveSnapshot(summary({ sessionDate: "2026-12-15", realtime: true }), "2026-12-15")).toBe(true);
   });
-  it("bestSnapshot prefers a realtime complete current list before historical revision/tentative fallbacks", () => {
-    const revised = summary({ snapshotId: "rev", realtime: false, revisionKind: "data_revision" });
-    const live = summary({ snapshotId: "live", sessionDate: "2026-12-13", realtime: true });
-    expect(bestSnapshot([revised, live])?.snapshotId).toBe("live");
-    expect(bestSnapshot([revised])?.snapshotId).toBe("rev");
-    const tent = summary({ snapshotId: "tent", tentative: true, realtime: true });
-    expect(bestSnapshot([tent])?.snapshotId).toBe("tent");
+
+  it("bestSnapshot prioritises the latest trading day even when it is tentative or a non-realtime revision", () => {
+    const live14 = summary({ snapshotId: "live14", sessionDate: "2026-12-14", realtime: true });
+    const tent15 = summary({ snapshotId: "tent15", sessionDate: "2026-12-15", tentative: true, realtime: true });
+    const rev15 = summary({ snapshotId: "rev15", sessionDate: "2026-12-15", realtime: false, revisionKind: "data_revision" });
+    expect(bestSnapshot([live14, tent15])?.snapshotId).toBe("tent15");
+    expect(bestSnapshot([live14, rev15])?.snapshotId).toBe("rev15");
+    expect(isLiveSnapshot(bestSnapshot([live14, tent15]), "2026-12-15")).toBe(false);
+    expect(isLiveSnapshot(bestSnapshot([live14, rev15]), "2026-12-15")).toBe(false);
+    // Multi-version same day picks the latest revision (highest revisionNo) over an older one.
+    const v1 = summary({ snapshotId: "v1", sessionDate: "2026-12-15", revisionNo: 1, tentative: true, isLatest: true, publishedAtMs: 10 });
+    const v2 = summary({ snapshotId: "v2", sessionDate: "2026-12-15", revisionNo: 2, isLatest: true, publishedAtMs: 20 });
+    expect(bestSnapshot([v1, v2])?.snapshotId).toBe("v2");
+    // Latest-day replay does not override a same-day forward current list.
+    const replay15 = summary({ snapshotId: "replay15", sessionDate: "2026-12-15", mode: "replay", validity: "historical", isLatest: true, publishedAtMs: 99 });
+    expect(bestSnapshot([replay15, live14, v2])?.snapshotId).toBe("v2");
+  });
+
+  it("fixed historical selection is respected while default selection follows the newest day", () => {
+    const live14 = summary({ snapshotId: "live14", sessionDate: "2026-12-14", realtime: true });
+    const tent15 = summary({ snapshotId: "tent15", sessionDate: "2026-12-15", tentative: true, realtime: true });
+    const rows = [tent15, live14];
+    expect(resolveDisplayedSummary(rows, rows, "watch", "b", null)?.snapshotId).toBe("tent15");
+    expect(resolveDisplayedSummary(rows, rows, "watch", "b", "live14")?.snapshotId).toBe("live14");
+    // A replay from another binding/channel cannot steal the fixed selection.
+    expect(resolveDisplayedSummary(rows, rows, "watch", "b", "other")).toBeDefined();
+    expect(resolveDisplayedSummary(rows, rows, "watch", "b", "other")?.snapshotId).toBe("tent15");
+  });
+});
+
+describe("today primary action target state", () => {
+  const renderToday = (over: Record<string, unknown>) => {
+    const recipe = baseRecipe();
+    const dashboard: Dashboard = {
+      today: "2026-12-15", now: "2026-12-15T16:00:00+08:00", recipes: [recipe],
+      bindings: [{ bindingId: "b", activation: "enabled", currentRevision: 1, activeRevision: 1,
+        verified: true, recipeId: recipe.recipeId, baselineRunId: "run" }],
+      history: [], jobs: [], continuous: { status: "ok", blockingCodes: [], reasons: [] }, notifications: false,
+      ...(over.dashboard as object ?? {}),
+    };
+    return renderToStaticMarkup(createElement(TodayView, {
+      dashboard, recipeId: recipe.recipeId, onSelectRecipe: () => {}, channel: "watch", onSelectChannel: () => {},
+      selectedSnapshotId: null, onSelectSnapshot: () => {}, snapshot: null, snapshotLoading: false,
+      snapshotError: null, onRetrySnapshot: () => {}, onStartRun: async () => {}, onCancelJob: async () => {},
+      onToggleBinding: async () => {}, actionBusy: false, splitWidth: 360, onSplitWidth: () => {},
+      narrow: false, onLookupInstrument: () => {}, onOpenManage: () => {},
+      ...over,
+    }));
+  };
+
+  it("uses the backend-resolved target date in the button and disables closed/loading/failed states", () => {
+    expect(todayPrimaryAction({ verified: true, targetInfo: { status: "ready", sessionDate: "2026-12-15" } }))
+      .toMatchObject({ kind: "generate", enabled: true, sessionDate: "2026-12-15", mode: "forward" });
+    expect(todayPrimaryAction({ verified: true, targetLoading: true, targetInfo: null }))
+      .toMatchObject({ kind: "loading", enabled: false });
+    expect(todayPrimaryAction({ verified: true, targetError: "network", targetInfo: null }))
+      .toMatchObject({ kind: "unavailable", enabled: false });
+    expect(todayPrimaryAction({ verified: true, targetInfo: { status: "closed", sessionDate: null } }))
+      .toMatchObject({ kind: "closed", enabled: false });
+    expect(todayPrimaryAction({ verified: true, targetInfo: { status: "waiting_market", sessionDate: "2026-12-15" } }))
+      .toMatchObject({ kind: "waiting", enabled: false });
+    expect(todayPrimaryAction({ verified: false, targetInfo: null }))
+      .toMatchObject({ kind: "trial", enabled: true, mode: "replay" });
+
+    const readyHtml = renderToday({ targetInfo: { recipeId: "lowvol-daily-v1", status: "ready", sessionDate: "2026-12-15" } });
+    expect(readyHtml).toContain("Generate 2026-12-15 list");
+    expect(readyHtml).toContain("Run target");
+    const loadingHtml = renderToday({ targetInfo: null, targetLoading: true, targetError: null });
+    expect(loadingHtml).toContain("Resolving target trading day…");
+    expect(loadingHtml).not.toContain(">Market closed<");
+    const errorHtml = renderToday({ targetInfo: null, targetLoading: false, targetError: "network down" });
+    expect(errorHtml).toContain("Target date unavailable");
+    expect(errorHtml).not.toContain(">Market closed<");
+  });
+});
+
+describe("draft recipe description and preview invalidation signatures", () => {
+  it("builds the 120-day top-5 description from the draft and states adjusted relative ranking", () => {
+    const draft = buildDraftRecipe(baseRecipe(), {
+      name: "我的中证500低波", indexSymbol: "000300.SH", lookbackWindow: 120, topN: 5,
+    });
+    expect(draft?.universe.indexSymbol).toBe("000300.SH");
+    expect(draft?.universe.expectedConstituentCount).toBe(300);
+    expect(draft?.factor.lookbackWindow).toBe(120);
+    expect(draft?.ranking.topN).toBe(5);
+    const text = strategyRationaleText(draft);
+    expect(text).toContain("120");
+    expect(text).toContain("5 只");
+    expect(text).toContain("行业与市值调整");
+    expect(text).not.toContain("250");
+    expect(text).not.toContain("20 只");
+  });
+  it("changes the preview signature whenever pool, window, topN or date changes", () => {
+    const base = { name: "a", indexSymbol: "000905.SH", lookbackWindow: 250, topN: 20, previewDate: "2026-12-10" };
+    const sig = previewDraftSignature(base);
+    expect(previewDraftSignature({ ...base, indexSymbol: "000300.SH" })).not.toBe(sig);
+    expect(previewDraftSignature({ ...base, lookbackWindow: 120 })).not.toBe(sig);
+    expect(previewDraftSignature({ ...base, topN: 5 })).not.toBe(sig);
+    expect(previewDraftSignature({ ...base, previewDate: "2026-12-11" })).not.toBe(sig);
+    expect(previewDraftSignature({ ...base })).toBe(sig);
   });
 });

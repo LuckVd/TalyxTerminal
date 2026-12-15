@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   TxAlert, TxButton, TxDialog, TxDisclosure, TxField, TxIcon, TxInput, TxRow, TxSelect,
   TxSettingsGroup, TxSettingsNote, TxSettingsPage, TxSkeleton, TxStatus, TxSwitch, TxTable, TxTd, TxTh,
@@ -11,8 +11,8 @@ import {
   noticeKindLabel, poolLabel, shortStrategyName, strategyRationaleText, templateLabel,
 } from "./labels";
 import {
-  actualMetrics, createRequestId, isBusy, isIsoDate, matchScoreLabel, normalizeContinuousReasons, selectionReason, stamp,
-  suggestedReplayDate,
+  actualMetrics, buildDraftRecipe, createRequestId, isBusy, isIsoDate, matchScoreLabel, normalizeContinuousReasons,
+  selectionReason, stamp, suggestedReplayDate,
   type Binding, type Dashboard, type Job, type MissingStock, type Payload, type Recipe, type Source, type Template,
 } from "./model";
 
@@ -78,6 +78,7 @@ export function ManageView({
   const [previewDate, setPreviewDate] = useState("");
   const [editorBusy, setEditorBusy] = useState(false);
   const [editorError, setEditorError] = useState<string | null>(null);
+  const previewSeqRef = useRef(0);
   const [manualDateRecipe, setManualDateRecipe] = useState<Recipe | null>(null);
   const [manualDate, setManualDate] = useState("");
 
@@ -174,6 +175,14 @@ export function ManageView({
     [templates, templateId],
   );
 
+  // Any draft change invalidates the old preview and ignores a preview response that is still in flight.
+  useEffect(() => {
+    previewSeqRef.current += 1;
+    setPreview(null);
+    setEditorError(null);
+    setEditorBusy(false);
+  }, [editorOpen, templateId, pool, lookback, topN, turnoverWindow, previewDate, recipeName, editingRecipe?.recipeId]);
+
   const resetEditorFrom = (source: Recipe | Template | undefined) => {
     const template = source ?? templates[0];
     setTemplateId(template?.templateId ?? template?.recipeId ?? "");
@@ -229,6 +238,7 @@ export function ManageView({
     setEditorError(null);
     const overrides = overridesForEditor();
     if (!overrides) return;
+    const seq = ++previewSeqRef.current;
     setEditorBusy(true);
     try {
       const result = await api.previewRecipe({
@@ -237,11 +247,12 @@ export function ManageView({
         overrides,
         ...(isIsoDate(previewDate) ? { sessionDate: previewDate } : {}),
       });
+      if (seq !== previewSeqRef.current) return;
       setPreview(result as PreviewState);
     } catch (error) {
-      setEditorError(errorInfo(error).message);
+      if (seq === previewSeqRef.current) setEditorError(errorInfo(error).message);
     } finally {
-      setEditorBusy(false);
+      if (seq === previewSeqRef.current) setEditorBusy(false);
     }
   };
 
@@ -302,7 +313,15 @@ export function ManageView({
   }, [dashboard.recipes, dashboard.bindings, bindingById, recipeById]);
 
   const previewRows = preview?.payload?.targets ?? preview?.payload?.ranking?.slice(0, preview?.payload?.targets?.length ? preview.payload.targets.length : 10) ?? [];
-  const previewRecipe = editingRecipe ?? recipeById.get(chosenTemplate?.templateId ?? "") ?? (chosenTemplate as Recipe | undefined);
+  const previewBase = editingRecipe ?? chosenTemplate as Recipe | undefined;
+  const previewRecipe = buildDraftRecipe(previewBase, {
+    name: recipeName,
+    indexSymbol: pool,
+    lookbackWindow: Number(lookback),
+    topN: Number(topN),
+    turnoverWindow: Number(turnoverWindow),
+    skipBars: previewBase?.factor.skipBars,
+  });
 
   return (
     <div className="rec-scroll">

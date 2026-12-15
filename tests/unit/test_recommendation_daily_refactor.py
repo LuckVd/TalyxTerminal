@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1124,3 +1124,280 @@ def test_resonance_watch_sources_expose_readable_strategy_and_match_score(tmp_pa
         res["rows"][0]["instrumentId"])]["matchScore"]
     assert src["rankedCount"] == 50
     assert isinstance(src["score"], (int, float))
+
+
+def _retry_store(tmp_path, clock, *, recipes=(LOWVOL_DAILY_V1,)):
+    path = tmp_path / "retry-desk.sqlite3"
+    store = DeskStore(path, now=clock); store.open_desk()
+    bindings = {}
+    for recipe in recipes:
+        ensure_watch_binding(store, WORKSPACE, recipe)
+        binding = watch_config(WORKSPACE, recipe).binding_id
+        store.record_revision_validation(WORKSPACE, binding, 1, {"parity": "passed"})
+        store.activate_revision(WORKSPACE, binding, 1, expected_active_revision=None)
+        store.set_activation(WORKSPACE, binding, 1, Activation.ENABLED)
+        bindings[recipe.recipe_id] = binding
+    return path, store, bindings
+
+
+def _retry_sessions(day: date):
+    days = _trading_days(day - timedelta(days=5), 10)
+    days = [d for d in days if d <= day.isoformat()]
+    return _calendar_sessions_for(days)
+
+
+class _ClosedSource:
+    """Source with verified calendar around the pinned day (no Market reads needed for mocked forward)."""
+    workspace = WORKSPACE
+    def __init__(self, sessions):
+        self._sessions = sessions
+    async def _calendar_sessions(self, calendar_id, start_date, end_date):
+        return {"calendarId": calendar_id, "timezone": "Asia/Shanghai", "evidence": "verified",
+                "coveredFrom": "2020-01-01", "coveredUntil": "2027-12-31",
+                "sessions": [s for s in self._sessions if start_date.isoformat() <= s["date"] <= end_date.isoformat()]}
+    async def trading_days_between(self, calendar_id, after_date, before_date):
+        return sorted(str(s["date"]) for s in self._sessions if after_date.isoformat() < s["date"] < before_date.isoformat())
+    async def _read_downloads(self, *, complete=False):
+        return ()
+    async def fetch_gap(self, request):  # pragma: no cover - not due in these scenarios
+        raise AssertionError("unexpected fetch")
+
+
+def _published_outcome(day_iso):
+    return {"status": "published", "published": True, "reused": False, "snapshotId": f"snap-{day_iso}",
+            "tentative": False, "payload": {"outcome": "selected", "sessionDate": day_iso},
+            "revisionNo": 1, "realtime": True, "missingStocks": [], "missingLimit": 5,
+            "completeCount": 500, "nextBackfillAt": None, "revisionKind": None}
+
+
+def _blocked_outcome(day_iso, codes, *, missing=None):
+    return {"status": "blocked", "published": False, "reused": False, "snapshotId": None,
+            "blockingCodes": list(codes), "blockingReasons": [{"code": codes[0], "message": "blocked"}],
+            "missingStocks": missing or [], "missingSymbols": [m.get("symbol") for m in (missing or [])],
+            "sessionDate": day_iso, "payload": None, "realtime": True}
+
+
+def test_persistent_transient_failures_backoff_cap_and_sixth_market_incomplete_stops_auto_retry(tmp_path, monkeypatch):
+    day = date(2026, 12, 14)  # Monday trading day
+    day_iso = day.isoformat()
+    t0 = _sh_dt(day.year, day.month, day.day, 15, 15)
+    clock = FakeClock(int(t0.astimezone(UTC).timestamp() * 1000))
+    path, store, bindings = _retry_store(tmp_path, clock)
+    binding = bindings["lowvol-daily-v1"]
+    monkeypatch.setattr(desk_module, "_now_utc",
+                        lambda: datetime.fromtimestamp(clock.now_ms / 1000, tz=UTC))
+    monkeypatch.setattr(forward_module, "_now_utc",
+                        lambda: datetime.fromtimestamp(clock.now_ms / 1000, tz=UTC))
+    calls: list[float] = []
+    responses = [("blocked", ["input_revision_changed"])] * 5 + [("blocked", ["market_incomplete"])]
+
+    async def fake_forward(*args, **kwargs):
+        calls.append(clock.now_ms)
+        idx = min(len(calls), len(responses)) - 1
+        kind, codes = responses[idx]
+        if kind == "blocked":
+            return _blocked_outcome(day_iso, codes)
+        return _published_outcome(day_iso)
+
+    monkeypatch.setattr(forward_module, "run_forward_watch", fake_forward)
+    source = _ClosedSource(_retry_sessions(day))
+    desk = Desk(None, store)
+    desk.source = lambda ws: source  # type: ignore[assignment]
+
+    async def scenario():
+        async def until(pred, timeout=3.0):
+            deadline = asyncio.get_running_loop().time() + timeout
+            while asyncio.get_running_loop().time() < deadline:
+                if pred():
+                    return True
+                await asyncio.sleep(0.01)
+            return False
+
+        runner = asyncio.create_task(desk.run())
+        try:
+            # First attempt happens immediately after startup; it must not spin while the backoff is pending.
+            assert await until(lambda: len(calls) == 1)
+            assert await until(lambda: (store.get_retry(WORKSPACE, binding, 1, day_iso) or {}).get("attempts") == 1)
+            r1 = store.get_retry(WORKSPACE, binding, 1, day_iso)
+            assert r1["state"] == "backoff"
+            assert r1["nextAtMs"] - r1["lastAttemptAtMs"] == desk_module.RETRY_BASE_SECONDS * 1000
+            await asyncio.sleep(0.15)
+            assert len(calls) == 1, "must not immediately re-enqueue blocked transient failures"
+            # Before the backoff expiry, waking the real run loop still does not start another attempt.
+            clock.now_ms += 30_000
+            desk.wake()
+            await asyncio.sleep(0.12)
+            assert len(calls) == 1
+            # Advance through the exponential backoff (60s, 120s, 240s, 480s, capped 900s) using the real loop.
+            expected_delays = [120, 240, 480, 900]
+            for n, delay_s in enumerate(expected_delays, start=2):
+                r = store.get_retry(WORKSPACE, binding, 1, day_iso)
+                clock.now_ms = int(r["nextAtMs"])
+                desk.wake()
+                assert await until(lambda: len(calls) == n), f"attempt {n} not started"
+                assert await until(lambda: (store.get_retry(WORKSPACE, binding, 1, day_iso) or {}).get("attempts") == n)
+                rn = store.get_retry(WORKSPACE, binding, 1, day_iso)
+                assert rn["nextAtMs"] - rn["lastAttemptAtMs"] == delay_s * 1000
+            # Sixth attempt is market_incomplete -> backfill target takes over; retry row is cleared and no spin.
+            r5 = store.get_retry(WORKSPACE, binding, 1, day_iso)
+            clock.now_ms = int(r5["nextAtMs"])
+            desk.wake()
+            assert await until(lambda: len(calls) == 6)
+            assert await until(lambda: store.get_retry(WORKSPACE, binding, 1, day_iso) is None)
+            assert await until(lambda: (store.get_backfill(WORKSPACE, binding, 1, day_iso) or {}).get("state") == "pending")
+            await asyncio.sleep(0.15)
+            clock.now_ms += 120_000
+            desk.wake()
+            await asyncio.sleep(0.15)
+            assert len(calls) == 6, "pending backfill target must suppress immediate auto retries"
+            # Intervals are real backoff, never millisecond loops.
+            gaps = [calls[i] - calls[i - 1] for i in range(1, len(calls))]
+            assert gaps == [60_000, 120_000, 240_000, 480_000, 900_000]
+        finally:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
+    asyncio.run(scenario())
+    store.close()
+
+
+def test_retry_restart_exception_cancel_unrecoverable_manual_and_other_strategy(tmp_path, monkeypatch):
+    day = date(2026, 12, 14)
+    day_iso = day.isoformat()
+    t0 = _sh_dt(day.year, day.month, day.day, 15, 15)
+    clock = FakeClock(int(t0.astimezone(UTC).timestamp() * 1000))
+    recipe2 = RECIPES["csi300-lowvol-v1"]
+    path, store, bindings = _retry_store(tmp_path, clock, recipes=(LOWVOL_DAILY_V1, recipe2))
+    binding = bindings["lowvol-daily-v1"]
+    monkeypatch.setattr(desk_module, "_now_utc",
+                        lambda: datetime.fromtimestamp(clock.now_ms / 1000, tz=UTC))
+    monkeypatch.setattr(forward_module, "_now_utc",
+                        lambda: datetime.fromtimestamp(clock.now_ms / 1000, tz=UTC))
+    calls: list[tuple[str, int]] = []
+    script: dict[str, list] = {
+        "lowvol-daily-v1": [("blocked", ["input_revision_changed"]), ("blocked", ["input_revision_changed"]),
+                            ("published", None)],
+        recipe2.recipe_id: [("published", None)],
+    }
+
+    async def fake_forward(*args, **kwargs):
+        rid = kwargs.get("recipe_id")
+        calls.append((rid, clock.now_ms))
+        plan = script[rid]
+        action = plan.pop(0) if len(plan) > 1 else plan[0]
+        if action[0] == "raise":
+            raise RuntimeError("boom")
+        if action[0] == "blocked":
+            return _blocked_outcome(day_iso, action[1])
+        return _published_outcome(day_iso)
+
+    monkeypatch.setattr(forward_module, "run_forward_watch", fake_forward)
+    desk = Desk(None, store)
+    desk.source = lambda ws: _ClosedSource(_retry_sessions(day))  # type: ignore[assignment]
+
+    async def until(pred, timeout=3.0):
+        deadline = asyncio.get_running_loop().time() + timeout
+        while asyncio.get_running_loop().time() < deadline:
+            if pred():
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    async def scenario():
+        runner = asyncio.create_task(desk.run())
+        try:
+            # 1) Persistent blocked after restart still respects backoff; another enabled strategy is not blocked.
+            assert await until(lambda: len([c for c in calls if c[0] == "lowvol-daily-v1"]) == 1)
+            assert await until(lambda: store.get_retry(WORKSPACE, binding, 1, day_iso) is not None)
+            # restart the whole Desk/Store on the same database while the backoff is pending
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+            store.close()
+            store2 = DeskStore(path, now=clock); store2.open_desk()
+            # The other strategy still runs and succeeds even though lowvol is in backoff.
+            desk2 = Desk(None, store2)
+            desk2.source = lambda ws: _ClosedSource(_retry_sessions(day))  # type: ignore[assignment]
+            runner = asyncio.create_task(desk2.run())
+            desk_local = desk2
+            store_local = store2
+            assert await until(lambda: any(c[0] == recipe2.recipe_id for c in calls)), "other strategy was blocked"
+            assert len([c for c in calls if c[0] == "lowvol-daily-v1"]) == 1, "retry state lost across restart"
+            # Advance past persisted nextAt -> third lowvol attempt publishes, retry row is cleared.
+            r = store_local.get_retry(WORKSPACE, binding, 1, day_iso)
+            clock.now_ms = int(r["nextAtMs"])
+            desk_local.wake()
+            assert await until(lambda: len([c for c in calls if c[0] == "lowvol-daily-v1"]) == 2)
+            assert await until(lambda: (store_local.get_retry(WORKSPACE, binding, 1, day_iso) or {}).get("attempts") == 2)
+            r = store_local.get_retry(WORKSPACE, binding, 1, day_iso)
+            clock.now_ms = int(r["nextAtMs"])
+            desk_local.wake()
+            assert await until(lambda: len([c for c in calls if c[0] == "lowvol-daily-v1"]) == 3)
+            assert await until(lambda: store_local.get_retry(WORKSPACE, binding, 1, day_iso) is None)
+            assert store_local.already_ran(WORKSPACE, binding, 1, day_iso) is True
+
+            # 2) Unrecoverable block waits for manual/input change.
+            # New day key to exercise an unrecoverable coverage block without missing data.
+            day2 = date(2026, 12, 15); day2_iso = day2.isoformat()
+            # Enqueue manually on day2 so it executes regardless of day2 auto calendar; fake forward returns manual-only.
+            script["lowvol-daily-v1"] = [("blocked", ["coverage_unexplained"])]
+            store_local.enqueue(WORKSPACE, "manual-only-job", binding, 1, "forward", day2_iso,
+                                {"recipeId": "lowvol-daily-v1", "manual": True})
+            desk_local.wake()
+            assert await until(lambda: store_local.job(WORKSPACE, "manual-only-job")["state"] == "blocked")
+            assert await until(lambda: (store_local.get_retry(WORKSPACE, binding, 1, day2_iso) or {}).get("state") == "waiting_manual")
+            count_before = len([c for c in calls if c[0] == "lowvol-daily-v1"])
+            clock.now_ms += 3_600_000
+            desk_local.wake()
+            await asyncio.sleep(0.15)
+            assert len([c for c in calls if c[0] == "lowvol-daily-v1"]) == count_before
+
+            # 3) Exception is a transient failure with backoff (not rapid spin).
+            script["lowvol-daily-v1"] = [("raise", None)]
+            store_local.clear_retry(WORKSPACE, binding, 1, day2_iso)
+            # Use a new day3 via auto schedule path: set clock to day3? Keep day2 and manual enqueue.
+            store_local.enqueue(WORKSPACE, "exception-job", binding, 1, "forward", day2_iso,
+                                {"recipeId": "lowvol-daily-v1", "manual": True})
+            desk_local.wake()
+            assert await until(lambda: store_local.job(WORKSPACE, "exception-job")["state"] == "failed")
+            assert await until(lambda: (store_local.get_retry(WORKSPACE, binding, 1, day2_iso) or {}).get("state") == "backoff")
+            rex = store_local.get_retry(WORKSPACE, binding, 1, day2_iso)
+            assert rex["nextAtMs"] == rex["lastAttemptAtMs"] + desk_module.RETRY_BASE_SECONDS * 1000
+
+            # 4) Cancel does not auto-restart; manual retry afterwards succeeds.
+            started = asyncio.Event()
+            script["lowvol-daily-v1"] = [("published", None)]
+
+            async def cancel_then_success(*args, **kwargs):
+                if kwargs.get("manual") and started.is_set() is False and len(script["lowvol-daily-v1"]) >= 1 and kwargs.get("recipe_id") == "lowvol-daily-v1":
+                    started.set()
+                    await asyncio.sleep(5)
+                return _published_outcome(day_iso)
+
+            # simpler: cancel a queued job before it starts; cancel route behavior via note_cancel
+            store_local.clear_retry(WORKSPACE, binding, 1, day2_iso)
+            queued = store_local.enqueue(WORKSPACE, "cancel-me", binding, 1, "forward", day2_iso,
+                                         {"recipeId": "lowvol-daily-v1", "manual": True})
+            cancelled = store_local.cancel(WORKSPACE, "cancel-me")
+            await desk_local.note_cancel(WORKSPACE, cancelled)
+            rc = store_local.get_retry(WORKSPACE, binding, 1, day2_iso)
+            assert rc["state"] == "cancelled" and rc["nextAtMs"] is None
+            calls_before_cancel = len([c for c in calls if c[0] == "lowvol-daily-v1"])
+            clock.now_ms += 7_200_000
+            desk_local.wake()
+            await asyncio.sleep(0.15)
+            assert len([c for c in calls if c[0] == "lowvol-daily-v1"]) == calls_before_cancel
+            # manual retry clears the retry gate and publishes
+            script["lowvol-daily-v1"] = [("published", None)]
+            store_local.clear_retry(WORKSPACE, binding, 1, day2_iso)
+            store_local.enqueue(WORKSPACE, "manual-recover", binding, 1, "forward", day2_iso,
+                                {"recipeId": "lowvol-daily-v1", "manual": True})
+            desk_local.wake()
+            assert await until(lambda: store_local.job(WORKSPACE, "manual-recover")["state"] == "succeeded")
+            assert store_local.get_retry(WORKSPACE, binding, 1, day2_iso) is None
+        finally:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+            if 'store_local' in locals():
+                store_local.close()
+
+    asyncio.run(scenario())

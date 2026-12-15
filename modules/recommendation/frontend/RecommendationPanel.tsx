@@ -6,7 +6,8 @@ import {
 import { errorInfo, recommendationApi } from "./api";
 import { t } from "./i18n";
 import {
-  bestSnapshot, channelBindingId, channelHistory, createRequestId, isBusy, recipeHasHistoryBinding, runRequest, stamp,
+  channelBindingId, channelHistory, createRequestId, isBusy, recipeHasHistoryBinding, resolveDisplayedSummary,
+  runRequest, stamp,
   type Binding, type Channel, type Dashboard, type Recipe, type Snapshot, type Summary,
 } from "./model";
 import { TodayView } from "./TodayView";
@@ -71,6 +72,8 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
   const lastRefreshAtRef = useRef<number>(0);
   const [actionError, setActionError] = useState<{ code: string; message: string; traceId?: string } | null>(null);
   const [recipeTarget, setRecipeTarget] = useState<{ recipeId: string; sessionDate?: string | null; status?: string; realtime?: boolean } | null>(null);
+  const [targetLoading, setTargetLoading] = useState(false);
+  const [targetError, setTargetError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
 
   const snapshotCache = useRef<Map<string, Snapshot>>(new Map());
@@ -146,15 +149,24 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
   }, [ctx]);
 
   useEffect(() => {
-    if (!dashboard || !recipeId) { setRecipeTarget(null); return; }
+    if (!dashboard || !recipeId) {
+      setRecipeTarget(null); setTargetLoading(false); setTargetError(null); return;
+    }
     let cancelled = false;
+    setTargetLoading(true);
+    setTargetError(null);
     api.recipeTarget(recipeId).then(target => {
-      if (!cancelled) setRecipeTarget(target);
-    }).catch(() => {
-      if (!cancelled) setRecipeTarget(null);
+      if (cancelled) return;
+      setRecipeTarget({ ...target, recipeId });
+      setTargetLoading(false);
+    }).catch(error => {
+      if (cancelled) return;
+      setRecipeTarget(null);
+      setTargetError(errorInfo(error).message);
+      setTargetLoading(false);
     });
     return () => { cancelled = true; };
-  }, [api, dashboard?.now, dashboard?.today, recipeId, dashboard?.history?.length]);
+  }, [api, dashboard?.today, recipeId]);
 
   const loadSnapshotCached = useCallback(async (snapshotId: string): Promise<Snapshot> => {
     const cached = snapshotCache.current.get(snapshotId);
@@ -170,11 +182,7 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
     const activeRecipe = dashboard.recipes.find(r => r.recipeId === recipeId) ?? dashboard.recipes[0];
     const bindingId = channelBindingId(activeRecipe, channel, dashboard.bindings, dashboard.history);
     const rows = channelHistory(dashboard.history, bindingId, channel);
-    if (selectedSnapshotId) {
-      const exact = dashboard.history.find(row => row.snapshotId === selectedSnapshotId);
-      if (exact && exact.channel === channel && (!bindingId || exact.bindingId === bindingId)) return exact;
-    }
-    return bestSnapshot(rows);
+    return resolveDisplayedSummary(dashboard.history, rows, channel, bindingId, selectedSnapshotId);
   }, [dashboard, recipeId, channel, selectedSnapshotId]);
 
   const loadTodaySnapshot = useCallback(async (snapshotId: string) => {
@@ -434,6 +442,8 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
               onLookupInstrument={handleLookupInstrument}
               onOpenManage={() => setTab("manage")}
               targetInfo={recipeTarget && recipeTarget.recipeId === recipeId ? recipeTarget : null}
+              targetLoading={targetLoading}
+              targetError={targetError}
             />
           )}
           {tab === "history" && (

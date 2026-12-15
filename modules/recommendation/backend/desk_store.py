@@ -89,6 +89,13 @@ class DeskStore(Store):
                 ws TEXT NOT NULL, recipe_id TEXT NOT NULL, template_id TEXT, recipe_json TEXT NOT NULL,
                 version TEXT NOT NULL, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
                 PRIMARY KEY(ws, recipe_id))""")
+            tx.execute("""CREATE TABLE IF NOT EXISTS desk_retry (
+                ws TEXT NOT NULL, binding TEXT NOT NULL, revision INTEGER NOT NULL, day TEXT NOT NULL,
+                recipe TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                next_at_ms INTEGER, last_error_code TEXT, last_error TEXT, input_token TEXT,
+                last_attempt_ms INTEGER, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+                PRIMARY KEY(ws, binding, revision, day))""")
+            tx.execute("CREATE INDEX IF NOT EXISTS desk_retry_due ON desk_retry(state, next_at_ms)")
             # No remote submissions: these jobs only read providers and commit locally. The audit
             # receipt is in the exact same transaction as publication, including on reuse.
             for row in tx.execute("SELECT * FROM desk_jobs WHERE state='running'").fetchall():
@@ -180,6 +187,8 @@ class DeskStore(Store):
             history = [{**row, 'bindingName': names.get(row['bindingId'])} for row in self.summaries(ws)]
             backfills = [self._backfill_row(r) for r in db.execute(
                 "SELECT * FROM desk_backfill WHERE ws=? AND state='pending' ORDER BY day DESC, binding", (ws,))]
+            retries = [self._retry_row(r) for r in db.execute(
+                "SELECT * FROM desk_retry WHERE ws=? ORDER BY day DESC, binding", (ws,))]
             unresolved: dict[tuple, dict] = {}
             latest_by_key: dict[tuple, dict] = {}
             for job in sorted(jobs, key=lambda j: (j['createdAtMs'], j['id'])):
@@ -194,6 +203,7 @@ class DeskStore(Store):
                     'notifications': bool(preferences and preferences[0]), 'notices': notices,
                     'templates': template_catalog(),
                     'backfills': backfills,
+                    'retries': retries,
                     'unresolvedIssues': list(unresolved.values()),
                     'unresolvedCount': len(unresolved)}
 
@@ -444,6 +454,56 @@ class DeskStore(Store):
             tx.execute("UPDATE desk_backfill SET state=?, last_error=?, last_error_code=?, next_at_ms=NULL, updated_ms=? "
                        "WHERE ws=? AND binding=? AND revision=? AND day=?",
                        ('expired', reason, reason, self._now(), ws, binding, revision, day))
+
+    # ── persistent automatic retry conditions per strategy revision/day ─────────────────────────────────────────
+
+    def _retry_row(self, row):
+        data = dict(row)
+        return {
+            "workspaceId": data["ws"], "bindingId": data["binding"], "revision": data["revision"],
+            "sessionDate": data["day"], "recipeId": data["recipe"], "state": data["state"],
+            "attempts": data["attempts"], "nextAtMs": data["next_at_ms"],
+            "lastErrorCode": data["last_error_code"], "lastError": data["last_error"],
+            "inputToken": data["input_token"], "lastAttemptAtMs": data["last_attempt_ms"],
+            "createdAtMs": data["created_ms"], "updatedAtMs": data["updated_ms"],
+        }
+
+    def get_retry(self, ws, binding, revision, day):
+        with self._lock:
+            row = self._conn().execute(
+                "SELECT * FROM desk_retry WHERE ws=? AND binding=? AND revision=? AND day=?",
+                (ws, binding, revision, day)).fetchone()
+            return self._retry_row(row) if row is not None else None
+
+    def save_retry(self, ws, binding, revision, day, recipe_id, *, state, attempts=0,
+                   next_at_ms=None, error_code=None, error=None, input_token=None,
+                   last_attempt_ms=None):
+        now = self._now()
+        with self._tx() as tx:
+            found = tx.execute(
+                "SELECT created_ms FROM desk_retry WHERE ws=? AND binding=? AND revision=? AND day=?",
+                (ws, binding, revision, day)).fetchone()
+            if found is None:
+                tx.execute(
+                    "INSERT INTO desk_retry (ws,binding,revision,day,recipe,state,attempts,next_at_ms,"
+                    "last_error_code,last_error,input_token,last_attempt_ms,created_ms,updated_ms)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (ws, binding, revision, day, recipe_id, state, attempts, next_at_ms, error_code, error,
+                     input_token, last_attempt_ms if last_attempt_ms is not None else now, now, now))
+            else:
+                tx.execute(
+                    "UPDATE desk_retry SET recipe=?, state=?, attempts=?, next_at_ms=?, last_error_code=?,"
+                    " last_error=?, input_token=?, last_attempt_ms=?, updated_ms=?"
+                    " WHERE ws=? AND binding=? AND revision=? AND day=?",
+                    (recipe_id, state, attempts, next_at_ms, error_code, error, input_token,
+                     last_attempt_ms if last_attempt_ms is not None else now, now,
+                     ws, binding, revision, day))
+        return self.get_retry(ws, binding, revision, day)
+
+    def clear_retry(self, ws, binding, revision, day):
+        with self._tx() as tx:
+            tx.execute("DELETE FROM desk_retry WHERE ws=? AND binding=? AND revision=? AND day=?",
+                       (ws, binding, revision, day))
 
     # ── workspace custom strategies ───────────────────────────────────────────────────────────────────────────────
 

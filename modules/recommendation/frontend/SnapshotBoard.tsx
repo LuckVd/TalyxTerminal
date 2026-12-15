@@ -23,6 +23,7 @@ interface SnapshotBoardProps {
   onSplitWidth: (width: number) => void;
   narrow: boolean;
   onLookupInstrument?: (instrumentId: string) => void;
+  today?: string;
 }
 
 type WatchViewFilter = "selected" | "entered" | "retained" | "ranking";
@@ -46,7 +47,7 @@ function renderDeltaCell(row: Stock, first: boolean) {
 }
 
 export function SnapshotBoard({
-  snapshot, summary, recipe, channel, splitWidth, onSplitWidth, narrow, onLookupInstrument,
+  snapshot, summary, recipe, channel, splitWidth, onSplitWidth, narrow, onLookupInstrument, today,
 }: SnapshotBoardProps) {
   const payload: Payload = snapshot.payload ?? {};
   const effectiveChannel: Channel = payload.channel ?? summary?.channel ?? channel;
@@ -54,7 +55,10 @@ export function SnapshotBoard({
   const effectiveValidity = payload.validity ?? snapshot.validity ?? summary?.validity ?? "historical";
   const effectiveOutcome = payload.outcome ?? summary?.outcome ?? "";
   const sessionDate = payload.sessionDate ?? summary?.sessionDate ?? "—";
-  const live = isLiveSnapshot({ mode: effectiveMode, validity: effectiveValidity, realtime: payload.realtime, tentative: Boolean(payload.tentative) });
+  const live = isLiveSnapshot({
+    mode: effectiveMode, validity: effectiveValidity, realtime: payload.realtime,
+    tentative: Boolean(payload.tentative), sessionDate,
+  }, today);
 
   const grouped = useMemo(() => lists(payload), [payload]);
   const diff = payload.diff;

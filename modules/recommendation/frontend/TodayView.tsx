@@ -9,7 +9,7 @@ import {
 } from "./labels";
 import {
   bestSnapshot, channelBindingId, channelHistory, isBusy, isLiveSnapshot, latestGap,
-  recipeHasHistoryBinding, sortSummariesNewest, stamp,
+  recipeHasHistoryBinding, resolveDisplayedSummary, sortSummariesNewest, stamp, todayPrimaryAction,
   type Binding, type Channel, type Dashboard, type Job, type Recipe, type Snapshot, type Summary,
 } from "./model";
 import { SnapshotBoard } from "./SnapshotBoard";
@@ -36,6 +36,8 @@ interface TodayViewProps {
   onLookupInstrument: (instrumentId: string) => void;
   onOpenManage: () => void;
   targetInfo?: { recipeId?: string; sessionDate?: string | null; status?: string; realtime?: boolean } | null;
+  targetLoading?: boolean;
+  targetError?: string | null;
 }
 
 function jobProgressText(job: Job): string {
@@ -56,7 +58,7 @@ export function TodayView({
   dashboard, recipeId, onSelectRecipe, channel, onSelectChannel,
   selectedSnapshotId, onSelectSnapshot, snapshot, snapshotLoading, snapshotError, onRetrySnapshot,
   onStartRun, onCancelJob, onToggleBinding, actionBusy, splitWidth, onSplitWidth, narrow,
-  onLookupInstrument, onOpenManage, targetInfo,
+  onLookupInstrument, onOpenManage, targetInfo, targetLoading, targetError,
 }: TodayViewProps) {
   const recipes = dashboard.recipes;
   const activeRecipe = useMemo(
@@ -81,15 +83,10 @@ export function TodayView({
     [dashboard.history, activeBindingId, channel],
   );
   const defaultSummary = useMemo(() => bestSnapshot(channelSummaries), [channelSummaries]);
-  const shownSummary: Summary | undefined = useMemo(() => {
-    if (selectedSnapshotId) {
-      const exact = dashboard.history.find(row => row.snapshotId === selectedSnapshotId);
-      if (exact && exact.channel === channel && (!activeBindingId || exact.bindingId === activeBindingId)) {
-        return exact;
-      }
-    }
-    return defaultSummary;
-  }, [selectedSnapshotId, dashboard.history, channel, activeBindingId, defaultSummary]);
+  const shownSummary: Summary | undefined = useMemo(
+    () => resolveDisplayedSummary(dashboard.history, channelSummaries, channel, activeBindingId, selectedSnapshotId),
+    [dashboard.history, channelSummaries, channel, activeBindingId, selectedSnapshotId],
+  );
 
   const activeBackfill = useMemo(
     () => dashboard.backfills?.find(item => activeRecipe && item.bindingId === activeRecipe.bindingId && item.state === "pending"),
@@ -130,7 +127,7 @@ export function TodayView({
     return { recipe, binding, best, busy, gap };
   }), [recipes, bindingMap, dashboard.history, dashboard.jobs]);
 
-  const live = shownSummary ? isLiveSnapshot(shownSummary) : false;
+  const live = shownSummary ? isLiveSnapshot(shownSummary, dashboard.today) : false;
   const verified = Boolean(watchBinding?.verified);
   const autoEnabled = watchBinding?.activation === "enabled";
   const workState = activeRecipe ? dashboard.workStates?.[activeRecipe.bindingId] : undefined;
@@ -158,25 +155,38 @@ export function TodayView({
     if (session === "closed") return { tone: "muted", text: t("Market closed") };
     if (session === "calendar_unknown") return { tone: "warn", text: t("Trading calendar unavailable") };
     if (shownSummary && live) return { tone: "live", text: t("Generated") };
-    if (shownSummary) return { tone: "replay", text: t("Trial list") };
+    if (shownSummary) {
+      return { tone: "replay", text: shownSummary.mode === "forward" && shownSummary.validity === "current"
+        ? t("Previous period") : t("Trial list") };
+    }
     return { tone: "muted", text: t("Not generated") };
   }, [activeBusyJob, gapJob, verified, autoEnabled, workState, shownSummary, live]);
 
+  const action = todayPrimaryAction({
+    verified,
+    targetInfo,
+    targetLoading,
+    targetError,
+    busy: Boolean(activeBusyJob),
+  });
   const primaryAction = () => {
-    if (!activeRecipe || activeBusyJob) return;
-    if (!verified) {
+    if (!activeRecipe || !action.enabled) return;
+    if (action.kind === "trial") {
       void onStartRun(activeRecipe, "replay", "");
-    } else if (targetIsReady) {
-      void onStartRun(activeRecipe, "forward", "");
+    } else if (action.kind === "generate") {
+      // Submit the exact target day shown on the button so the actual run date and label never diverge.
+      void onStartRun(activeRecipe, "forward", action.sessionDate);
     }
   };
-  const targetDate = targetInfo?.sessionDate || workState?.sessionDate || null;
-  const targetIsReady = !targetInfo || targetInfo.status === undefined || targetInfo.status === "ready";
-  const primaryLabel = !verified
-    ? t("Trial run")
-    : targetIsReady && targetDate
-      ? t("Generate {date} list", { date: targetDate })
-      : (targetInfo?.status === "waiting_market" ? t("Waiting for market close") : t("Market closed"));
+  const primaryLabel =
+    action.kind === "trial" ? t("Trial run")
+      : action.kind === "generate"
+        ? (action.sessionDate ? t("Generate {date} list", { date: action.sessionDate }) : t("Generate today's list"))
+        : action.kind === "loading" ? t("Resolving target trading day…")
+          : action.kind === "waiting" ? t("Waiting for market close")
+            : action.kind === "closed" ? t("Market closed")
+              : action.kind === "unavailable" ? t("Target date unavailable")
+                : t("Running");
   const nextCheck = workState?.nextCheckAt || dashboard.nextCheckAt;
   const lastUpdated = shownSummary ? stamp(shownSummary.publishedAtMs) : (snapshot ? stamp(snapshot.publishedAtMs) : "—");
 
@@ -197,7 +207,7 @@ export function TodayView({
       <div className="rec-roster" role="tablist" aria-label={t("Strategy overview")}>
         {rosterRows.map(({ recipe, binding, best, busy, gap }) => {
           const isCurrent = activeRecipe?.recipeId === recipe.recipeId;
-          const rowLive = best ? isLiveSnapshot(best) : false;
+          const rowLive = best ? isLiveSnapshot(best, dashboard.today) : false;
           const dotTone = gap ? "warn" : busy ? "busy" : best ? (rowLive ? "live" : "replay") : "muted";
           const title = [
             shortStrategyName(recipe),
@@ -259,6 +269,18 @@ export function TodayView({
                   </span>
                 </span>
               )}
+              {verified && targetLoading && (
+                <span className="rec-meta-item">
+                  <span className="rec-meta-label">{t("Run target")}</span>
+                  <span className="rec-meta-value">{t("Resolving…")}</span>
+                </span>
+              )}
+              {verified && targetError && (
+                <span className="rec-meta-item">
+                  <span className="rec-meta-label">{t("Run target")}</span>
+                  <span className="rec-meta-warn">{t("Target date unavailable")}</span>
+                </span>
+              )}
               {verified && targetInfo && (
                 <span className="rec-meta-item">
                   <span className="rec-meta-label">{t("Run target")}</span>
@@ -293,7 +315,7 @@ export function TodayView({
             <TxButton
               variant="primary"
               size="sm"
-              disabled={actionBusy || Boolean(activeBusyJob) || !activeRecipe || (verified && !targetIsReady)}
+              disabled={actionBusy || Boolean(activeBusyJob) || !activeRecipe || !action.enabled}
               loading={actionBusy && Boolean(activeBusyJob)}
               onClick={primaryAction}
             >
@@ -369,7 +391,15 @@ export function TodayView({
             ) : (
               channelSummaries.map(row => (
                 <option key={row.snapshotId} value={row.snapshotId}>
-                  {`${row.sessionDate} · ${row.tentative ? t("Tentative") : modeLabel(row.mode, row.validity)}${row.revisionKind === "data_revision" ? ` · ${t("Data revision")}` : ""}`}
+                  {`${row.sessionDate} · ${row.tentative
+                    ? t("Tentative")
+                    : row.revisionKind === "data_revision" || row.realtime === false
+                      ? t("Historical revision")
+                      : isLiveSnapshot(row, dashboard.today)
+                        ? t("Live today")
+                        : row.mode === "forward" && row.validity === "current"
+                          ? t("Previous period")
+                          : modeLabel(row.mode, row.validity)}`}
                 </option>
               ))
             )}
@@ -390,7 +420,11 @@ export function TodayView({
         {shownSummary && (
           <span className="rec-badge" data-tone={shownSummary.tentative ? "warn" : live ? "live" : "replay"}>
             <TxIcon name={live ? "check-circle" : "history"} />
-            {shownSummary.tentative ? t("Tentative") : live ? (shownSummary.revisionKind === "data_revision" ? t("Data revision") : t("Live today")) : t("Historical replay")}
+            {shownSummary.tentative
+              ? t("Tentative")
+              : shownSummary.revisionKind === "data_revision" || shownSummary.realtime === false
+                ? t("Historical revision")
+                : live ? t("Live today") : t("Historical replay")}
             {shownSummary.validity === "expired" ? ` · ${t("Expired")}` : ""}
           </span>
         )}
@@ -503,7 +537,7 @@ export function TodayView({
                 ? `${t("Run a historical replay on a trading date to verify inputs and generate the first daily ranking.")} ${t("Suggested date: {date}. After verification, enable automatic post-close updates.", { date: dashboard.suggestedReplayDate || dashboard.today })}`
                 : t("Click the main button to generate the most recent closed trading day's list. After close it updates automatically.")}
               action={
-                <TxButton variant="primary" size="sm" disabled={actionBusy || !activeRecipe} onClick={primaryAction}>
+                <TxButton variant="primary" size="sm" disabled={actionBusy || !activeRecipe || !action.enabled} onClick={primaryAction}>
                   <TxIcon name="play" />
                   {!verified ? t("Run historical replay") : primaryLabel}
                 </TxButton>
@@ -551,6 +585,7 @@ export function TodayView({
           onSplitWidth={onSplitWidth}
           narrow={narrow}
           onLookupInstrument={onLookupInstrument}
+          today={dashboard.today}
         />
       ) : (
         <div className="rec-center">

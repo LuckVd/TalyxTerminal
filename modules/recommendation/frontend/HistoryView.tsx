@@ -292,6 +292,7 @@ export function HistoryView({
                 onSplitWidth={onSplitWidth}
                 narrow={narrow}
                 onLookupInstrument={jumpToInstrument}
+                today={dashboard.today}
               />
             ) : null}
           </div>
@@ -377,7 +378,7 @@ export function HistoryView({
                     </thead>
                     <tbody>
                       {filteredHistory.map(row => {
-                        const rowLive = isLiveSnapshot(row);
+                        const rowLive = isLiveSnapshot(row, dashboard.today);
                         const matchedRecipe = recipeByBinding.get(row.bindingId);
                         return (
                           <tr
@@ -389,7 +390,15 @@ export function HistoryView({
                             <TxTd>{channelLabel(row.channel)}</TxTd>
                             <TxTd>
                               <span className="rec-badge" data-tone={rowLive ? "live" : "replay"}>
-                                {modeLabel(row.mode, row.validity)}
+                                {row.tentative
+                                  ? t("Tentative")
+                                  : row.revisionKind === "data_revision" || row.realtime === false
+                                    ? t("Historical revision")
+                                    : rowLive
+                                      ? t("Live today")
+                                      : row.mode === "forward" && row.validity === "current"
+                                        ? t("Previous period")
+                                        : modeLabel(row.mode, row.validity)}
                               </span>
                             </TxTd>
                             <TxTd>{outcomeLabel(row.outcome)}</TxTd>

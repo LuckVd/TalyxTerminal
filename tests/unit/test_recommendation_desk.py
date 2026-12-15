@@ -148,7 +148,8 @@ def test_already_ran_watermark_only_for_success_or_inflight(tmp_path):
 
 @pytest.mark.parametrize("terminal_state,terminal_stage", [("blocked", "readiness"), ("failed", "error")])
 def test_scheduler_retries_after_blocked_or_failed_but_dedupes_inflight_forward(tmp_path, monkeypatch, terminal_state, terminal_stage):
-    """A blocked/failed/cancelled forward attempt does not consume the day; an in-flight job still dedupes."""
+    """Cancelled jobs never auto-restart immediately; blocked/failed jobs persist a retry condition, so an immediate
+    second schedule tick cannot spin while an in-flight job still dedupes."""
     import asyncio
 
     from modules.recommendation.backend import desk as desk_module
@@ -179,29 +180,26 @@ def test_scheduler_retries_after_blocked_or_failed_but_dedupes_inflight_forward(
     desk = Desk(None, store)
     desk.source = lambda _ws: source  # type: ignore[assignment]
 
-    # Tick 1: enqueue first forward job, cancel it -> Tick 2 may re-enqueue
+    # Tick 1: enqueue first forward job, cancel it -> immediate schedule tick must NOT auto-restart it.
     asyncio.run(desk.schedule())
     first = store.claim()
     assert first is not None
     store.cancel(WS, first[1]["id"])
     assert store.already_ran(WS, binding, 1, "2026-12-14") is False
-
     asyncio.run(desk.schedule())
+    assert store.claim() is None
+
+    # A manual retry is still allowed; after it ends blocked/failed a retry condition is persisted.
+    store.clear_retry(WS, binding, 1, "2026-12-14")
+    store.enqueue(WS, "manual-2", binding, 1, "forward", "2026-12-14", {"recipeId": LOWVOL_DAILY_V1.recipe_id})
     second = store.claim()
-    assert second is not None and second[1]["id"] != first[1]["id"]
+    assert second is not None
     store.finish(WS, second[1]["id"], terminal_state, terminal_stage, {"blockingCodes": ["coverage_unexplained"]})
-
-    # A blocked/failed attempt never consumes the success opportunity: the next tick may enqueue a fresh job,
-    # while an in-flight job is deduplicated and never enqueued twice.
     asyncio.run(desk.schedule())
-    third = store.claim()
-    assert third is not None and third[1]["id"] not in {first[1]["id"], second[1]["id"]}
-    asyncio.run(desk.schedule())  # in-flight job blocks duplicates
-    non_cancelled = [
-        j for j in store.dashboard(WS)["jobs"]
-        if j["mode"] == "forward" and j["sessionDate"] == "2026-12-14" and j["state"] != "cancelled"
-    ]
-    assert len(non_cancelled) == 2 and {j["state"] for j in non_cancelled} == {terminal_state, "running"}
+    # No immediate spin: the next attempt is gated by a persisted condition and no new job is queued yet.
+    assert store.claim() is None
+    retry = store.get_retry(WS, binding, 1, "2026-12-14")
+    assert retry is not None and retry["state"] in {"backoff", "waiting_manual"}
 
 
 def test_summary_passes_through_blocking_reason_message():

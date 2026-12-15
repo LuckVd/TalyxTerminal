@@ -2399,14 +2399,14 @@ def compute_match_scores(ranking: list[dict[str, Any]] | tuple[dict[str, Any], .
 def selection_reason_text(recipe: DailyWatchRecipe, rank: int, top_n: int | None = None) -> str:
     limit = top_n if top_n is not None else recipe.top_n
     if recipe.factor_kind == "rolling_return_std":
-        return f"波动率较低，进入前 {limit}（第 {rank} 名）"
+        return f"行业与市值调整后波动相对较低，进入前 {limit}（第 {rank} 名）"
     if recipe.factor_kind == "mean_turnover":
-        return f"换手率较低，进入前 {limit}（第 {rank} 名）"
+        return f"行业与市值调整后换手相对较低，进入前 {limit}（第 {rank} 名）"
     if recipe.factor_kind == "momentum_skip":
-        return f"12–1 动量居前，进入前 {limit}（第 {rank} 名）"
+        return f"行业与市值调整后 12–1 动量相对居前，进入前 {limit}（第 {rank} 名）"
     if recipe.factor_kind == "lowvol_lowturn_composite":
-        return f"低波与低换手综合居前，进入前 {limit}（第 {rank} 名）"
-    return f"排名进入前 {limit}（第 {rank} 名）"
+        return f"行业与市值调整后低波与低换手综合居前，进入前 {limit}（第 {rank} 名）"
+    return f"进入前 {limit}（第 {rank} 名）"
 
 
 def compare_same_day_revisions(previous: dict[str, Any] | None, current: dict[str, Any]) -> dict[str, Any] | None:
