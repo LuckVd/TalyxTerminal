@@ -130,6 +130,16 @@ class DeskStore(Store):
             return {'recipes': recipes, 'bindings': bindings, 'history': history, 'jobs': jobs,
                     'notifications': bool(preferences and preferences[0]), 'notices': notices}
 
+    def latest_watch_session_date(self, ws):
+        """Newest published watch snapshot date in this workspace, read-only and indexed; never scans payloads."""
+        with self._lock:
+            row = self._conn().execute(
+                "SELECT MAX(d.session_date) AS day FROM day_slots d JOIN snapshots s"
+                " ON s.workspace_id=d.workspace_id AND s.slot_id=d.slot_id"
+                " WHERE d.workspace_id=? AND d.channel=? AND d.session_date IS NOT NULL",
+                (ws, Channel.WATCH.value)).fetchone()
+            return row["day"] if row and row["day"] else None
+
     def preferences(self, ws, enabled):
         with self._tx() as tx:
             tx.execute('INSERT OR REPLACE INTO desk_preferences VALUES (?,?)', (ws, int(enabled)))

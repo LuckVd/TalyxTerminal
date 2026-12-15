@@ -101,6 +101,7 @@ export type ContinuousReason = {
 
 export type Dashboard = {
   today: string;
+  suggestedReplayDate?: string;
   now: string;
   recipes: Recipe[];
   bindings: Binding[];
@@ -280,22 +281,46 @@ export function bestSnapshot(history: Summary[], mode?: Mode): Summary | undefin
     ?? valid.find(row => row.mode !== "forward" && row.validity === "historical");
 }
 
-export function channelBindingId(
-  recipe: Recipe | undefined,
-  channel: Channel,
-  bindings: Binding[],
-  history: Summary[],
-): string | null {
-  if (!recipe) return bindings[0]?.bindingId ?? null;
-  if (channel === "watch") return recipe.bindingId;
+export function historyBindingFor(recipe: Recipe | undefined, bindings: Binding[]): string | null {
+  if (!recipe) return null;
   if (recipe.historyBindingId) return recipe.historyBindingId;
   const baseline = recipe.derivedFrom.baselineRunId;
   if (baseline) {
     const matched = bindings.find(b => b.baselineRunId === baseline && b.bindingId !== recipe.bindingId);
     if (matched) return matched.bindingId;
   }
-  const byHistory = sortSummariesNewest(history).find(row => row.channel === channel);
-  return byHistory?.bindingId ?? null;
+  return null;
+}
+
+export function recipeHasHistoryBinding(recipe: Recipe | undefined, bindings: Binding[]): boolean {
+  return historyBindingFor(recipe, bindings) !== null;
+}
+
+export function suggestedReplayDate(dashboard: Pick<Dashboard, "today" | "suggestedReplayDate">): string {
+  return dashboard.suggestedReplayDate || dashboard.today;
+}
+
+export function channelBindingId(
+  recipe: Recipe | undefined,
+  channel: Channel,
+  bindings: Binding[],
+  _history: Summary[],
+): string | null {
+  if (!recipe) return channel === "watch" ? bindings[0]?.bindingId ?? null : null;
+  if (channel === "watch") return recipe.bindingId;
+  // Never borrow another strategy's imported history: a recipe without its own imported backtest has no
+  // decision or simulation channel to show.
+  return historyBindingFor(recipe, bindings);
+}
+
+export function resonanceDefaults(history: Summary[], today: string): { mode: "forward" | "replay"; date: string } {
+  const sorted = sortSummariesNewest(history);
+  // Forward resonance only accepts current live watch snapshots; expired or non-watch forwards would query empty.
+  const liveWatch = sorted.find(row => row.channel === "watch" && row.mode === "forward" && row.validity === "current");
+  if (liveWatch) return { mode: "forward", date: liveWatch.sessionDate };
+  const replayWatch = sorted.find(row => row.channel === "watch" && row.mode === "replay");
+  const anyWatch = sorted.find(row => row.channel === "watch");
+  return { mode: "replay", date: replayWatch?.sessionDate ?? anyWatch?.sessionDate ?? today };
 }
 
 export function channelHistory(history: Summary[], bindingId: string | null, channel: Channel): Summary[] {

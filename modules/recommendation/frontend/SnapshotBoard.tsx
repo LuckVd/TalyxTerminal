@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
-  TxAlert, TxButton, TxDetails, TxDisclosure, TxEmpty, TxIcon, TxIconButton, TxInspector, TxSearch,
+  TxButton, TxDetails, TxDisclosure, TxEmpty, TxIcon, TxIconButton, TxInspector, TxSearch,
   TxSection, TxSegmented, TxSplit, TxTable, TxTd, TxTh,
 } from "@talyx/sdk";
 import { t } from "./i18n";
@@ -286,30 +286,31 @@ export function SnapshotBoard({
           </span>
         </>
       )}
+      {(!live || effectiveChannel !== "watch") && (
+        <span className="rec-meta-item">
+          <span
+            className="rec-badge"
+            data-tone={effectiveChannel === "watch" ? "replay" : undefined}
+            title={
+              effectiveChannel === "watch"
+                ? t("This list is a historical replay for {date} and does not represent today's live publication.", { date: sessionDate })
+                : effectiveChannel === "decision"
+                  ? t("Shows the original strategy's recorded rebalance targets and weights. Independent daily watch lists never fabricate weights.")
+                  : t("Shows backtest order and fill records from the verified ledger. No real trading account or live order exists.")
+            }
+          >
+            <TxIcon name={effectiveChannel === "watch" ? "history" : "info"} />
+            {effectiveChannel === "watch"
+              ? t("Historical replay snapshot ({mode})", { mode: modeLabel(effectiveMode, effectiveValidity) })
+              : effectiveChannel === "decision"
+                ? t("Original strategy decision channel (separate from daily watch)")
+                : t("Simulated execution ledger (separate from daily watch and strategy decision)")}
+          </span>
+        </span>
+      )}
       <span className="rec-meta-note">{t("Research only; no live broker or order routing")}</span>
     </div>
   );
-
-  const separationNotice = !live || effectiveChannel !== "watch" ? (
-    <div className="rec-banner">
-      <TxAlert
-        tone={effectiveChannel === "watch" && !live ? "watch" : "info"}
-        title={
-          effectiveChannel === "watch"
-            ? t("Historical replay snapshot ({mode})", { mode: modeLabel(effectiveMode, effectiveValidity) })
-            : effectiveChannel === "decision"
-              ? t("Original strategy decision channel (separate from daily watch)")
-              : t("Simulated execution ledger (separate from daily watch and strategy decision)")
-        }
-      >
-        {effectiveChannel === "watch"
-          ? t("This list is a historical replay for {date} and does not represent today's live publication.", { date: sessionDate })
-          : effectiveChannel === "decision"
-            ? t("Shows the original strategy's recorded rebalance targets and weights. Independent daily watch lists never fabricate weights.")
-            : t("Shows backtest order and fill records from the verified ledger. No real trading account or live order exists.")}
-      </TxAlert>
-    </div>
-  ) : null;
 
   const watchMain = (
     <div className="rec-main-pane">
@@ -1052,7 +1053,6 @@ export function SnapshotBoard({
   return (
     <div className="rec-split-host">
       {metaStrip}
-      {separationNotice}
       {narrow ? (
         <div className="rec-stacked">
           <div>{mainPane}</div>

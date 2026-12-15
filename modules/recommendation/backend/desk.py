@@ -203,7 +203,11 @@ class Desk:
 
 def dashboard(desk: Desk, ws: str) -> dict:
     data = desk.store.dashboard(ws)
-    data["today"] = _local_date("Asia/Shanghai").isoformat()
+    today = _local_date("Asia/Shanghai").isoformat()
+    data["today"] = today
+    # Lightweight read-only default for replay forms: newest published watch snapshot date, else today.
+    # Never triggers market.fetch, provider calls or a full-universe scan.
+    data["suggestedReplayDate"] = desk.store.latest_watch_session_date(ws) or today
     data["now"] = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
     data["continuous"] = continuous_preflight()
     return data

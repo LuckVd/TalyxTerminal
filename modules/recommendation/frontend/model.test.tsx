@@ -6,7 +6,8 @@ import { at, isPermissionError, RecommendationApiError, route } from "./api";
 import {
   bestSnapshot, channelBindingId, classifyRankChange, fixed, formatMarketCap, formatRankDeltaNumber,
   isIsoDate, isLiveSnapshot, latestGap, lists, normalizeContinuousReasons, normalizeInstrumentHistory,
-  normalizeResonance, percent, runRequest, searchRank, shiftDate,
+  normalizeResonance, percent, recipeHasHistoryBinding, resonanceDefaults, runRequest, searchRank, shiftDate,
+  suggestedReplayDate,
   type Binding, type Dashboard, type Job, type Payload, type Recipe, type Snapshot, type Summary,
 } from "./model";
 import { ManageView } from "./ManageView";
@@ -169,6 +170,52 @@ describe("recommendation pure model logic", () => {
     });
     expect(channelBindingId(sampleRecipe, "watch", [binding], [])).toBe("bind-watch-1");
     expect(channelBindingId(sampleRecipe, "decision", [binding], [])).toBe("bind-history-1");
+  });
+
+  it("channelBindingId never borrows another strategy's history channel", () => {
+    const recipeWithoutHistory: Recipe = {
+      ...sampleRecipe,
+      recipeId: "csi300-lowvol-v1",
+      historyBindingId: null,
+      derivedFrom: { baselineRunId: "run-csi300-baseline" },
+    };
+    const watchBinding: Binding = {
+      bindingId: "bind-watch-1", activation: "disabled", currentRevision: 1, activeRevision: null, verified: false,
+      recipeId: "lowvol-daily-v1", baselineRunId: "run-baseline-8",
+    };
+    const otherHistory = sampleSummary({
+      snapshotId: "snap-dec-8", bindingId: "bind-history-1", channel: "decision", mode: "replay", validity: "historical",
+    });
+    expect(channelBindingId(recipeWithoutHistory, "decision", [watchBinding], [otherHistory])).toBeNull();
+    expect(channelBindingId(recipeWithoutHistory, "simulation", [watchBinding], [otherHistory])).toBeNull();
+    expect(recipeHasHistoryBinding(recipeWithoutHistory, [watchBinding])).toBe(false);
+    expect(channelBindingId(recipeWithoutHistory, "watch", [watchBinding], [otherHistory])).toBe("bind-watch-1");
+
+    // A matching baselineRunId binding is still a valid strategy-owned history channel.
+    const ownHistory: Binding = {
+      ...watchBinding, bindingId: "bind-csi300-history", recipeId: null, baselineRunId: "run-csi300-baseline",
+    };
+    expect(channelBindingId(recipeWithoutHistory, "decision", [watchBinding, ownHistory], [otherHistory]))
+      .toBe("bind-csi300-history");
+    expect(recipeHasHistoryBinding(recipeWithoutHistory, [watchBinding, ownHistory])).toBe(true);
+    expect(recipeHasHistoryBinding(sampleRecipe, [watchBinding])).toBe(true);
+  });
+
+  it("resonanceDefaults picks forward when present, otherwise replay, on the latest watch date; suggestedReplayDate falls back to today", () => {
+    const replayWatch = sampleSummary({ snapshotId: "s-r", sessionDate: "2026-12-10", channel: "watch", mode: "replay", validity: "historical" });
+    const expiredForward = sampleSummary({ snapshotId: "s-o", sessionDate: "2026-12-09", channel: "watch", mode: "forward", validity: "expired" });
+    const liveForward = sampleSummary({ snapshotId: "s-live", sessionDate: "2026-12-08", channel: "watch", mode: "forward", validity: "current" });
+    const watchForward = sampleSummary({ snapshotId: "s-d", sessionDate: "2026-12-12", channel: "decision", mode: "forward", validity: "current" });
+    // Expired or non-watch forward snapshots fall back to replay instead of querying an empty forward resonance.
+    expect(resonanceDefaults([replayWatch, expiredForward], "2026-12-14")).toEqual({ mode: "replay", date: "2026-12-10" });
+    expect(resonanceDefaults([watchForward, replayWatch], "2026-12-14")).toEqual({ mode: "replay", date: "2026-12-10" });
+    // A current live watch snapshot is preferred in forward mode and keeps its own date even if replay is newer.
+    expect(resonanceDefaults([replayWatch, liveForward], "2026-12-14")).toEqual({ mode: "forward", date: "2026-12-08" });
+    expect(resonanceDefaults([replayWatch], "2026-12-14")).toEqual({ mode: "replay", date: "2026-12-10" });
+    expect(resonanceDefaults([expiredForward], "2026-12-14")).toEqual({ mode: "replay", date: "2026-12-09" });
+    expect(resonanceDefaults([], "2026-12-14")).toEqual({ mode: "replay", date: "2026-12-14" });
+    expect(suggestedReplayDate({ today: "2026-12-14" })).toBe("2026-12-14");
+    expect(suggestedReplayDate({ today: "2026-12-14", suggestedReplayDate: "2026-12-10" })).toBe("2026-12-10");
   });
 
   it("normalizes continuous reasons, resonance and instrument history loosely", () => {
@@ -483,5 +530,57 @@ describe("recommendation UI markup smoke tests", () => {
     expect(html).toContain("coverage_unexplained");
     expect(html).toContain("时点有效成分数（0）与配方预期成分数（500）不一致");
     expect(html).not.toContain("Blocked by data gate");
+    // Jobs queue now names the strategy and offers an actionable next step for data-gate blocks.
+    expect(html).toContain("CSI 500 · Low vol");
+    expect(html).toContain("go to the Market module");
+    expect(html).toContain("Advanced / system diagnostics");
+  });
+
+  it("TodayView hides empty decision/simulation channels for a strategy without imported history and shows compact strategy guidance", () => {
+    const recipeNoHistory: Recipe = { ...sampleRecipe, recipeId: "csi300-lowvol-v1", historyBindingId: null, derivedFrom: {} };
+    const dashboard: Dashboard = {
+      today: "2026-12-14",
+      suggestedReplayDate: "2026-12-10",
+      now: "2026-12-14T16:00:00+08:00",
+      recipes: [recipeNoHistory],
+      bindings: [{
+        bindingId: "bind-watch-1", activation: "disabled", currentRevision: 1, activeRevision: null, verified: false,
+        recipeId: "csi300-lowvol-v1", baselineRunId: "run-baseline-300",
+      }],
+      history: [sampleSummary({
+        snapshotId: "snap-8", bindingId: "bind-history-8", channel: "decision", mode: "replay", validity: "historical",
+      })],
+      jobs: [],
+      continuous: { status: "blocked", blockingCodes: [], reasons: [] },
+      notifications: false,
+    };
+    const html = renderToStaticMarkup(createElement(TodayView, {
+      dashboard,
+      recipeId: recipeNoHistory.recipeId,
+      onSelectRecipe: () => {},
+      channel: "watch",
+      onSelectChannel: () => {},
+      selectedSnapshotId: null,
+      onSelectSnapshot: () => {},
+      snapshot: null,
+      snapshotLoading: false,
+      snapshotError: null,
+      onRetrySnapshot: () => {},
+      onStartRun: async () => {},
+      onCancelJob: async () => {},
+      onToggleBinding: async () => {},
+      actionBusy: false,
+      splitWidth: 360,
+      onSplitWidth: () => {},
+      narrow: false,
+      onLookupInstrument: () => {},
+      onOpenManage: () => {},
+    }));
+    expect(html).toContain("CSI 300 · Low vol");
+    expect(html).not.toContain("Strategy decision");
+    expect(html).not.toContain("Simulated execution");
+    expect(html).not.toContain("#8 CSI 500 Low Volatility Daily Watch");
+    expect(html).toContain("Run a historical replay on 2026-12-10 to verify this strategy");
+    expect(html).toContain("Suggested date: 2026-12-10");
   });
 });

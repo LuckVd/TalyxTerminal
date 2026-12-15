@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  TxAlert, TxButton, TxDialog, TxEmpty, TxField, TxIcon, TxInput, TxPopover, TxRow, TxSettingsGroup,
-  TxSettingsNote, TxSettingsPage, TxSkeleton, TxStatus, TxSwitch, TxTable, TxTd, TxTh, type ModuleContext,
+  TxAlert, TxButton, TxDialog, TxDisclosure, TxEmpty, TxField, TxIcon, TxInput, TxPopover, TxRow,
+  TxSettingsGroup, TxSettingsNote, TxSettingsPage, TxSkeleton, TxStatus, TxSwitch, TxTable, TxTd, TxTh,
+  type ModuleContext,
 } from "@talyx/sdk";
 import { errorInfo, recommendationApi } from "./api";
 import { t } from "./i18n";
 import {
-  activationLabel, blockingCodeLabel, channelLabel, jobStageLabel, jobStateLabel, modeLabel, noticeKindLabel,
+  activationLabel, blockingCodeLabel, blockingNextStep, channelLabel, jobStageLabel, jobStateLabel, modeLabel,
+  noticeKindLabel, shortStrategyName,
 } from "./labels";
 import {
-  createRequestId, isBusy, isIsoDate, normalizeContinuousReasons, stamp,
+  createRequestId, isBusy, isIsoDate, normalizeContinuousReasons, stamp, suggestedReplayDate,
   type Binding, type Dashboard, type Job, type Recipe, type Source,
 } from "./model";
 
@@ -51,7 +53,8 @@ export function ManageView({
   const [sourceActionError, setSourceActionError] = useState<string | null>(null);
   const [notifyBusy, setNotifyBusy] = useState(false);
   const [replayTarget, setReplayTarget] = useState<string | null>(null);
-  const [replayDate, setReplayDate] = useState(dashboard.today);
+  const replayDateDefault = suggestedReplayDate(dashboard);
+  const [replayDate, setReplayDate] = useState(replayDateDefault);
 
   const loadSources = useCallback(async () => {
     setSourcesLoading(true);
@@ -127,6 +130,17 @@ export function ManageView({
     [dashboard.continuous?.reasons],
   );
 
+  const bindingLabel = useCallback((bindingId: string): string => {
+    const recipe = dashboard.recipes.find(r => r.bindingId === bindingId);
+    if (recipe) return shortStrategyName(recipe);
+    const binding = bindingById.get(bindingId);
+    if (binding?.recipeId) {
+      const matched = recipeById.get(binding.recipeId);
+      if (matched) return shortStrategyName(matched);
+    }
+    return binding?.name || t("Imported history binding");
+  }, [dashboard.recipes, bindingById, recipeById]);
+
   // Merge registered recipes (even if binding not yet registered) + any extra imported bindings
   const bindingRows = useMemo(() => {
     const seen = new Set<string>();
@@ -144,7 +158,7 @@ export function ManageView({
       if (seen.has(binding.bindingId)) continue;
       rows.push({
         id: binding.bindingId,
-        title: binding.recipeId ?? binding.name ?? t("Imported history binding ({id})", { id: binding.bindingId.slice(0, 10) }),
+        title: binding.name ?? binding.recipeId ?? t("Imported history binding"),
         recipe: binding.recipeId ? recipeById.get(binding.recipeId) : undefined,
         binding,
       });
@@ -168,19 +182,19 @@ export function ManageView({
             ) : (
               bindingRows.map(({ id, title, recipe, binding }) => {
                 const busy = dashboard.jobs.some(job => job.bindingId === id && isBusy(job));
+                const displayTitle = recipe ? shortStrategyName(recipe) : title;
+                const guidance = !binding
+                  ? t("Not registered yet — run a historical replay to register and verify")
+                  : !binding.verified
+                    ? t("Run a historical replay on {date} to verify this strategy, then enable automatic post-close updates.", { date: replayDateDefault })
+                    : binding.activation === "enabled"
+                      ? t("Automatic post-close updates are enabled.")
+                      : t("Verified. Enable automatic post-close updates when ready.");
                 return (
                   <div className="rec-binding-row" key={id}>
                     <div className="rec-binding-copy">
-                      <div className="rec-binding-name">{title}</div>
-                      <div className="rec-binding-detail">
-                        {binding
-                          ? t("Revision r{current} · Active {active} · Baseline {run}", {
-                            current: binding.currentRevision,
-                            active: binding.activeRevision != null ? `r${binding.activeRevision}` : "—",
-                            run: binding.baselineRunId.slice(0, 14),
-                          })
-                          : t("Not registered yet — run a historical replay to register and verify")}
-                      </div>
+                      <div className="rec-binding-name">{displayTitle}</div>
+                      <div className="rec-binding-detail">{guidance}</div>
                     </div>
                     <div className="rec-action-row">
                       <span
@@ -219,7 +233,7 @@ export function ManageView({
                           open={replayTarget === recipe.recipeId}
                           onOpenChange={open => {
                             setReplayTarget(open ? recipe.recipeId : null);
-                            if (open) setReplayDate(dashboard.today);
+                            if (open) setReplayDate(replayDateDefault);
                           }}
                           align="end"
                           label={t("Verify replay")}
@@ -229,7 +243,7 @@ export function ManageView({
                               variant="quiet"
                               disabled={actionBusy || busy}
                               onClick={() => {
-                                setReplayDate(dashboard.today);
+                                setReplayDate(replayDateDefault);
                                 setReplayTarget(recipe.recipeId);
                               }}
                             >
@@ -240,6 +254,7 @@ export function ManageView({
                           <div className="rec-run-pop">
                             <TxField
                               label={t("Session date")}
+                              hint={t("Default is the latest trading day with available data ({date}); you can enter another trading day.", { date: replayDateDefault })}
                               error={isIsoDate(replayDate) ? undefined : t("Enter a valid YYYY-MM-DD date.")}
                             >
                               <TxInput
@@ -375,6 +390,7 @@ export function ManageView({
                 <TxTable density="compact">
                   <thead>
                     <tr>
+                      <TxTh>{t("Strategy")}</TxTh>
                       <TxTh>{t("Mode")}</TxTh>
                       <TxTh>{t("Session")}</TxTh>
                       <TxTh>{t("State")}</TxTh>
@@ -388,8 +404,12 @@ export function ManageView({
                     {dashboard.jobs.map(job => {
                       const codes = job.result?.blockingCodes ?? [];
                       const missing = job.result?.missingSymbols ?? [];
+                      const nextStep = job.state === "blocked"
+                        ? blockingNextStep(codes, job.sessionDate, replayDateDefault)
+                        : null;
                       return (
                         <tr key={job.id}>
+                          <TxTd>{bindingLabel(job.bindingId)}</TxTd>
                           <TxTd>{modeLabel(job.mode)}</TxTd>
                           <TxTd className="tx-num">{job.sessionDate || "—"}</TxTd>
                           <TxTd>
@@ -418,6 +438,7 @@ export function ManageView({
                                 ) : (!codes.length && !missing.length && (
                                   <span className="rec-sub">{t("Blocked by data gate")}</span>
                                 ))}
+                                {nextStep && <span className="rec-sub">{nextStep}</span>}
                               </div>
                             )}
                             {job.state === "failed" && (
@@ -510,53 +531,76 @@ export function ManageView({
             ))}
           </TxSettingsGroup>
 
-          {/* 5. Continuous Original-Strategy Preflight */}
+          {/* 5. Advanced / System diagnostics: engineering details collapsed for ordinary users */}
           <TxSettingsGroup
-            title={t("Original strategy continuous execution")}
-            detail={t("Independent daily watch runs are active; automatic forward execution of the original monthly strategy remains gated until native Quant capabilities pass verification.")}
-            action={
-              <span className="rec-badge" data-tone={dashboard.continuous?.status === "blocked" ? "warn" : "select"}>
-                {dashboard.continuous?.status === "blocked" ? t("Blocked") : (dashboard.continuous?.status ?? "—")}
-              </span>
-            }
+            title={t("Advanced / system diagnostics")}
+            detail={t("Engineering diagnostics for support and audits. Normal daily use does not require these details.")}
           >
-            {(dashboard.continuous?.blockingCodes?.length ?? 0) > 0 && (
-              <div className="rec-reason-item">
-                <div className="rec-chips">
-                  {dashboard.continuous.blockingCodes.map(code => (
-                    <span key={code} className="rec-chip" data-tone="warn">
-                      {blockingCodeLabel(code)} ({code})
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-            {continuousReasons.length === 0 ? (
-              <TxEmpty
-                title={t("No continuous blockers reported")}
-                text={t("All preflight requirements are clear.")}
-              />
-            ) : (
-              continuousReasons.map((reason, idx) => (
-                <div key={`${reason.code}-${idx}`} className="rec-reason-item">
-                  <div className="rec-reason-head">
-                    <span className="rec-badge" data-tone="warn">{reason.code}</span>
-                    {reason.requirement && <span className="rec-code">{reason.requirement}</span>}
+            <TxDisclosure label={t("Strategy revision details")} defaultOpen={false}>
+              {bindingRows.map(({ id, title, binding }) => (
+                <div className="rec-binding-row" key={`diag-${id}`}>
+                  <div className="rec-binding-copy">
+                    <div className="rec-binding-name">{title}</div>
+                    <div className="rec-binding-detail">
+                      {binding
+                        ? t("Revision r{current} · Active {active} · Baseline {run}", {
+                          current: binding.currentRevision,
+                          active: binding.activeRevision != null ? `r${binding.activeRevision}` : "—",
+                          run: binding.baselineRunId.slice(0, 14),
+                        })
+                        : t("Not registered yet — run a historical replay to register and verify")}
+                    </div>
                   </div>
-                  <div className="rec-reason-msg">{reason.message}</div>
-                  {reason.nextStep && (
-                    <div className="rec-reason-next">
-                      {t("Next step: {step}", { step: reason.nextStep })}
-                    </div>
-                  )}
-                  {reason.evidence && (
-                    <div className="rec-reason-ev">
-                      {t("Evidence: {evidence}", { evidence: reason.evidence })}
-                    </div>
-                  )}
                 </div>
-              ))
-            )}
+              ))}
+            </TxDisclosure>
+            <TxDisclosure label={t("Original strategy continuous execution")} defaultOpen={false}>
+              <div className="rec-reason-item">
+                <div className="rec-action-row">
+                  <span className="rec-sub">
+                    {t("Independent daily watch runs are active; automatic forward execution of the original monthly strategy remains gated until native Quant capabilities pass verification.")}
+                  </span>
+                  <span className="rec-badge" data-tone={dashboard.continuous?.status === "blocked" ? "warn" : "select"}>
+                    {dashboard.continuous?.status === "blocked" ? t("Blocked") : (dashboard.continuous?.status ?? "—")}
+                  </span>
+                </div>
+                {(dashboard.continuous?.blockingCodes?.length ?? 0) > 0 && (
+                  <div className="rec-chips">
+                    {dashboard.continuous.blockingCodes.map(code => (
+                      <span key={code} className="rec-chip" data-tone="warn">
+                        {blockingCodeLabel(code)} ({code})
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+              {continuousReasons.length === 0 ? (
+                <TxEmpty
+                  title={t("No continuous blockers reported")}
+                  text={t("All preflight requirements are clear.")}
+                />
+              ) : (
+                continuousReasons.map((reason, idx) => (
+                  <div key={`${reason.code}-${idx}`} className="rec-reason-item">
+                    <div className="rec-reason-head">
+                      <span className="rec-badge" data-tone="warn">{reason.code}</span>
+                      {reason.requirement && <span className="rec-code">{reason.requirement}</span>}
+                    </div>
+                    <div className="rec-reason-msg">{reason.message}</div>
+                    {reason.nextStep && (
+                      <div className="rec-reason-next">
+                        {t("Next step: {step}", { step: reason.nextStep })}
+                      </div>
+                    )}
+                    {reason.evidence && (
+                      <div className="rec-reason-ev">
+                        {t("Evidence: {evidence}", { evidence: reason.evidence })}
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+            </TxDisclosure>
           </TxSettingsGroup>
         </TxSettingsPage>
       </div>

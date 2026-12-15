@@ -6,7 +6,7 @@ import {
 import { errorInfo, recommendationApi } from "./api";
 import { t } from "./i18n";
 import {
-  bestSnapshot, channelBindingId, channelHistory, createRequestId, isBusy, runRequest,
+  bestSnapshot, channelBindingId, channelHistory, createRequestId, isBusy, recipeHasHistoryBinding, runRequest,
   type Binding, type Channel, type Dashboard, type Recipe, type Snapshot, type Summary,
 } from "./model";
 import { TodayView } from "./TodayView";
@@ -175,9 +175,19 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
     void loadTodaySnapshot(resolvedTodaySummary.snapshotId);
   }, [resolvedTodaySummary?.snapshotId, loadTodaySnapshot]);
 
+  useEffect(() => {
+    if (!dashboard || channel === "watch") return;
+    const active = dashboard.recipes.find(r => r.recipeId === recipeId) ?? dashboard.recipes[0];
+    if (!recipeHasHistoryBinding(active, dashboard.bindings)) setChannel("watch");
+  }, [dashboard, recipeId, channel]);
+
   const handleSelectRecipe = (nextRecipeId: string) => {
     setRecipeId(nextRecipeId);
     setSelectedSnapshotId(null);
+    const nextRecipe = dashboard?.recipes.find(r => r.recipeId === nextRecipeId);
+    if (channel !== "watch" && dashboard && !recipeHasHistoryBinding(nextRecipe, dashboard.bindings)) {
+      setChannel("watch");
+    }
   };
 
   const handleSelectChannel = (nextChannel: Channel) => {

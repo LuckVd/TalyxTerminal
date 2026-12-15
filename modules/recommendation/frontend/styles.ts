@@ -69,30 +69,44 @@ export const recommendationStyles = `
   max-width: 960px;
 }
 
-/* Strategy roster strip: one compact row per strategy */
+/* Compact strategy switcher: short names, a status dot and latest snapshot date in one line */
 .rec-roster {
   flex: none;
   border-bottom: var(--tx-hairline) solid var(--tx-line);
   background: var(--tx-panel);
   display: flex;
-  flex-direction: column;
-}
-.rec-roster-row {
-  display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--tx-space-2) var(--tx-space-3);
-  padding: var(--tx-space-1-half) var(--tx-space-3);
-  border-bottom: var(--tx-hairline) solid var(--tx-line);
+  gap: var(--tx-space-1);
+  padding: var(--tx-space-1) var(--tx-space-3);
+}
+.rec-roster-row {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--tx-space-1-half);
+  padding: 2px var(--tx-space-2);
+  border: var(--tx-hairline) solid transparent;
+  border-radius: var(--tx-radius-pill);
   min-width: 0;
   cursor: pointer;
   transition: background var(--tx-row-time) var(--tx-ease);
 }
-.rec-roster-row:last-child { border-bottom: 0; }
 .rec-roster-row:hover { background: var(--tx-hover); }
 .rec-roster-row[data-active="true"] {
   background: var(--rec-select-wash);
+  border-color: var(--rec-select-line);
 }
+.rec-roster-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: var(--tx-radius-pill);
+  background: var(--tx-text-3);
+}
+.rec-roster-dot[data-tone="live"] { background: var(--rec-select); }
+.rec-roster-dot[data-tone="replay"] { background: var(--tx-watch); }
+.rec-roster-dot[data-tone="warn"] { background: var(--tx-watch); }
+.rec-roster-dot[data-tone="busy"] { background: var(--tx-text-2); }
 .rec-roster-name {
   font-weight: var(--tx-weight-strong);
   color: var(--tx-text);
@@ -105,19 +119,13 @@ export const recommendationStyles = `
 .rec-roster-row[data-active="true"] .rec-roster-name {
   color: var(--rec-select);
 }
-.rec-roster-meta {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--tx-space-2);
+.rec-roster-date {
+  color: var(--tx-text-3);
   font-size: var(--tx-size-xs);
-  color: var(--tx-text-2);
+  white-space: nowrap;
 }
-.rec-roster-actions {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--tx-space-1-half);
+.rec-roster-row[data-active="true"] .rec-roster-date {
+  color: var(--tx-text-2);
 }
 
 /* Control bar */
@@ -138,7 +146,6 @@ export const recommendationStyles = `
   gap: var(--tx-space-1-half);
   min-width: 0;
 }
-.rec-select-recipe { width: min(260px, 100%); min-width: 150px; }
 .rec-select-date { width: min(195px, 100%); min-width: 140px; }
 .rec-select-compact { width: auto; min-width: 112px; }
 .rec-date-input { width: 136px; }
@@ -543,7 +550,6 @@ export const recommendationStyles = `
     margin-left: 0;
     flex-basis: 100%;
   }
-  .rec-select-recipe,
   .rec-select-date {
     width: 100%;
   }

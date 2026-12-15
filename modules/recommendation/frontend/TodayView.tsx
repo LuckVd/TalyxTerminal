@@ -5,10 +5,12 @@ import {
 } from "@talyx/sdk";
 import { t } from "./i18n";
 import {
-  activationLabel, blockingCodeLabel, channelLabel, jobStageLabel, modeLabel, outcomeLabel,
+  activationLabel, blockingCodeLabel, blockingNextStep, channelLabel, jobStageLabel, modeLabel, outcomeLabel,
+  shortStrategyName,
 } from "./labels";
 import {
   bestSnapshot, channelBindingId, channelHistory, isBusy, isIsoDate, isLiveSnapshot, latestGap,
+  recipeHasHistoryBinding, suggestedReplayDate,
   type Binding, type Channel, type Dashboard, type Job, type Recipe, type Snapshot, type Summary,
 } from "./model";
 import { SnapshotBoard } from "./SnapshotBoard";
@@ -52,6 +54,11 @@ export function TodayView({
     [dashboard.bindings],
   );
   const watchBinding = activeRecipe ? bindingMap.get(activeRecipe.bindingId) : undefined;
+  const hasHistoryBinding = useMemo(
+    () => recipeHasHistoryBinding(activeRecipe, dashboard.bindings),
+    [activeRecipe, dashboard.bindings],
+  );
+  const replayDateDefault = suggestedReplayDate(dashboard);
   const activeBindingId = useMemo(
     () => channelBindingId(activeRecipe, channel, dashboard.bindings, dashboard.history),
     [activeRecipe, channel, dashboard.bindings, dashboard.history],
@@ -91,18 +98,22 @@ export function TodayView({
 
   const [runOpen, setRunOpen] = useState(false);
   const [runMode, setRunMode] = useState<"replay" | "forward">("replay");
-  const [runDate, setRunDate] = useState(dashboard.today);
+  const [runDate, setRunDate] = useState(replayDateDefault);
 
   useEffect(() => {
-    if (!runDate) setRunDate(dashboard.today);
-  }, [dashboard.today, runDate]);
+    if (!runDate) setRunDate(replayDateDefault);
+  }, [replayDateDefault, runDate]);
+
+  useEffect(() => {
+    if (channel !== "watch" && !hasHistoryBinding) onSelectChannel("watch");
+  }, [channel, hasHistoryBinding, onSelectChannel]);
 
   const canForward = Boolean(watchBinding && watchBinding.verified && watchBinding.activation === "enabled");
 
   const openRunPopover = (preferredMode?: "replay" | "forward") => {
     const mode = preferredMode ?? (canForward ? "forward" : "replay");
     setRunMode(mode);
-    setRunDate(shownSummary?.sessionDate ?? dashboard.today);
+    setRunDate(replayDateDefault);
     setRunOpen(true);
   };
 
@@ -143,52 +154,45 @@ export function TodayView({
 
   return (
     <div className="rec-body">
-      {/* One row per strategy recipe: live vs historical replay distinction at a glance */}
-      <div className="rec-roster" role="region" aria-label={t("Strategy overview")}>
+      {/* Compact strategy switcher: short names, a status dot and the latest snapshot date at a glance */}
+      <div className="rec-roster" role="tablist" aria-label={t("Strategy overview")}>
         {rosterRows.map(({ recipe, binding, best, busy, gap }) => {
           const isCurrent = activeRecipe?.recipeId === recipe.recipeId;
           const rowLive = best ? isLiveSnapshot(best) : false;
+          const dotTone = gap ? "warn" : busy ? "busy" : best ? (rowLive ? "live" : "replay") : "muted";
+          const statusText = best
+            ? `${rowLive ? t("Live today") : t("Historical replay")} ${best.sessionDate}`
+            : t("No snapshot yet");
+          const title = [
+            shortStrategyName(recipe),
+            statusText,
+            activationLabel(binding?.activation),
+            binding?.verified ? t("Verified") : t("Unverified"),
+            gap ? t("Blocked {date}", { date: gap.sessionDate }) : null,
+            busy ? jobStageLabel(busy.stage) : null,
+          ].filter(Boolean).join(" · ");
           return (
             <div
               key={recipe.recipeId}
+              role="tab"
+              tabIndex={0}
+              aria-selected={isCurrent}
+              title={title}
               className="rec-roster-row"
               data-active={isCurrent ? "true" : undefined}
               onClick={() => {
                 if (!isCurrent) onSelectRecipe(recipe.recipeId);
               }}
+              onKeyDown={event => {
+                if ((event.key === "Enter" || event.key === " ") && !isCurrent) {
+                  event.preventDefault();
+                  onSelectRecipe(recipe.recipeId);
+                }
+              }}
             >
-              <span className="rec-roster-name">{recipe.displayName || recipe.strategyName}</span>
-              <span className="rec-roster-meta">
-                {best ? (
-                  <>
-                    <span className="rec-badge" data-tone={rowLive ? "live" : "replay"}>
-                      {rowLive ? t("Live today") : t("Historical replay")}
-                    </span>
-                    <span className="tx-num">{best.sessionDate}</span>
-                    <span className="tx-num">
-                      {t("{selected} / {ranked}", {
-                        selected: best.targetCounts ?? 0,
-                        ranked: best.rankingCount ?? 0,
-                      })}
-                    </span>
-                  </>
-                ) : (
-                  <span className="rec-badge" data-tone="muted">{t("No snapshot yet")}</span>
-                )}
-                {gap && (
-                  <span className="rec-badge" data-tone="warn">
-                    <TxIcon name="alert" />
-                    {t("Blocked {date}", { date: gap.sessionDate })}
-                  </span>
-                )}
-                <span className="rec-badge" data-tone={binding?.activation === "enabled" ? "select" : "muted"}>
-                  {activationLabel(binding?.activation)}
-                </span>
-                {binding?.verified && (
-                  <span className="rec-badge">{t("Verified")}</span>
-                )}
-                {busy && <TxStatus tone="busy" label={jobStageLabel(busy.stage)} />}
-              </span>
+              <span className="rec-roster-dot" data-tone={dotTone} aria-hidden="true" />
+              <span className="rec-roster-name">{shortStrategyName(recipe)}</span>
+              <span className="rec-roster-date tx-num">{best?.sessionDate ?? "—"}</span>
             </div>
           );
         })}
@@ -196,21 +200,6 @@ export function TodayView({
 
       {/* Primary operating controls */}
       <div className="rec-controls" role="toolbar" aria-label={t("Daily picks controls")}>
-        <div className="rec-control-group">
-          <TxSelect
-            className="rec-select-recipe"
-            aria-label={t("Strategy")}
-            value={activeRecipe?.recipeId ?? ""}
-            onChange={event => onSelectRecipe(event.target.value)}
-          >
-            {recipes.map(recipe => (
-              <option key={recipe.recipeId} value={recipe.recipeId}>
-                {recipe.displayName || recipe.strategyName}
-              </option>
-            ))}
-          </TxSelect>
-        </div>
-
         <div className="rec-control-group">
           <TxIconButton
             size="sm"
@@ -261,17 +250,19 @@ export function TodayView({
           </span>
         )}
 
-        <TxSegmented<Channel>
-          size="sm"
-          label={t("Snapshot channel")}
-          value={channel}
-          onChange={onSelectChannel}
-          options={[
-            { value: "watch", label: channelLabel("watch") },
-            { value: "decision", label: channelLabel("decision") },
-            { value: "simulation", label: channelLabel("simulation") },
-          ]}
-        />
+        {hasHistoryBinding ? (
+          <TxSegmented<Channel>
+            size="sm"
+            label={t("Snapshot channel")}
+            value={channel}
+            onChange={onSelectChannel}
+            options={[
+              { value: "watch", label: channelLabel("watch") },
+              { value: "decision", label: channelLabel("decision") },
+              { value: "simulation", label: channelLabel("simulation") },
+            ]}
+          />
+        ) : null}
 
         <span className="tx-spacer" />
 
@@ -297,6 +288,12 @@ export function TodayView({
                 {t("Enable auto")}
               </TxButton>
             )
+          ) : null}
+
+          {watchBinding && !watchBinding.verified ? (
+            <span className="rec-empty-inline">
+              {t("Run a historical replay on {date} to verify this strategy, then enable automatic post-close updates.", { date: replayDateDefault })}
+            </span>
           ) : null}
 
           {activeBusyJob ? (
@@ -338,7 +335,7 @@ export function TodayView({
                 {runMode === "replay" ? (
                   <TxField
                     label={t("Session date")}
-                    hint={t("Replay verifies this recipe on a historical trading date without modifying live schedules.")}
+                    hint={t("Default is the latest trading day with available data ({date}); you can enter another trading day. Replay does not modify live schedules.", { date: replayDateDefault })}
                     error={isIsoDate(runDate) ? undefined : t("Enter a valid YYYY-MM-DD date.")}
                   >
                     <TxInput
@@ -421,6 +418,14 @@ export function TodayView({
                 {t("Showing prior valid snapshot ({date}) read-only below.", { date: shownSummary.sessionDate })}
               </>
             )}
+            {(() => {
+              const nextStep = blockingNextStep(
+                gapJob.result?.blockingCodes ?? [],
+                gapJob.sessionDate,
+                replayDateDefault,
+              );
+              return nextStep ? <>{` · ${nextStep}`}</> : null;
+            })()}
           </TxAlert>
         </div>
       )}
@@ -431,7 +436,7 @@ export function TodayView({
           {channel === "watch" ? (
             <TxEmpty
               title={t("No watch list snapshots yet")}
-              text={t("Run a historical replay on a trading date to verify inputs and generate the first daily ranking.")}
+              text={`${t("Run a historical replay on a trading date to verify inputs and generate the first daily ranking.")} ${t("Suggested date: {date}. After verification, enable automatic post-close updates.", { date: replayDateDefault })}`}
               action={
                 <TxButton variant="primary" size="sm" disabled={actionBusy || !activeRecipe} onClick={() => openRunPopover("replay")}>
                   <TxIcon name="play" />

@@ -1,6 +1,18 @@
 import { t } from "./i18n";
 import type { Channel, Mode, Recipe } from "./model";
 
+export function shortStrategyName(recipe?: Recipe | null): string {
+  if (!recipe) return t("Strategy");
+  switch (recipe.recipeId) {
+    case "lowvol-daily-v1": return t("CSI 500 · Low vol");
+    case "csi500-lowvol-lowturn-v1": return t("CSI 500 · Low vol low turnover");
+    case "csi300-lowvol-v1": return t("CSI 300 · Low vol");
+    case "csi300-low-turnover-v1": return t("CSI 300 · Low turnover");
+    case "csi300-momentum-12-1-v1": return t("CSI 300 · Momentum 12-1");
+    default: return recipe.strategyName || recipe.displayName || recipe.recipeId;
+  }
+}
+
 export function channelLabel(channel: Channel | string): string {
   switch (channel) {
     case "watch": return t("Watch list");
@@ -132,6 +144,15 @@ export function blockingCodeLabel(code: string): string {
     case "interrupted": return t("Job interrupted before completion");
     default: return code;
   }
+}
+
+export function blockingNextStep(codes: string[], jobDate: string, suggestedDate: string): string | null {
+  const found = new Set(codes);
+  if (!found.has("coverage_unexplained") && !found.has("market_incomplete")) return null;
+  return t("Next: go to the Market module to fill index daily bars and corporate actions for {date}, or run a historical replay on the latest available trading day ({suggested}).", {
+    date: jobDate || suggestedDate,
+    suggested: suggestedDate,
+  });
 }
 
 export function noticeKindLabel(kind: string): string {

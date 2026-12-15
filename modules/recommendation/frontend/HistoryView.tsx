@@ -5,10 +5,10 @@ import {
 } from "@talyx/sdk";
 import { errorInfo, recommendationApi } from "./api";
 import { t } from "./i18n";
-import { channelLabel, instrumentDayStatusLabel, modeLabel, outcomeLabel } from "./labels";
+import { channelLabel, instrumentDayStatusLabel, modeLabel, outcomeLabel, shortStrategyName } from "./labels";
 import {
-  fixed, isIsoDate, isLiveSnapshot, normalizeInstrumentHistory, normalizeResonance, percent, shiftDate,
-  sortSummariesNewest, stamp,
+  fixed, isIsoDate, isLiveSnapshot, normalizeInstrumentHistory, normalizeResonance, percent, resonanceDefaults,
+  shiftDate, sortSummariesNewest, stamp,
   type Channel, type Dashboard, type Mode, type Recipe, type Snapshot, type Summary,
 } from "./model";
 import { SnapshotBoard } from "./SnapshotBoard";
@@ -36,9 +36,8 @@ export function HistoryView({
 }: HistoryViewProps) {
   const api = useMemo(() => recommendationApi(ctx), [ctx]);
 
-  // Snapshot history filters
-  const [recipeFilter, setRecipeFilter] = useState("all");
-  const [bindingFilter, setBindingFilter] = useState("all");
+  // Snapshot history filters: one readable Strategy selector covers recipes and their imported history bindings.
+  const [strategyFilter, setStrategyFilter] = useState("all");
   const [channelFilter, setChannelFilter] = useState<"all" | Channel>("all");
   const [modeFilter, setModeFilter] = useState<"all" | Mode>("all");
   const [inspectedSummary, setInspectedSummary] = useState<Summary | null>(null);
@@ -46,14 +45,14 @@ export function HistoryView({
   const [inspectLoading, setInspectLoading] = useState(false);
   const [inspectError, setInspectError] = useState<{ code: string; message: string; traceId?: string; permission: boolean } | null>(null);
 
-  // Resonance query state
-  const latestWatchDate = useMemo(
-    () => sortSummariesNewest(dashboard.history).find(row => row.channel === "watch")?.sessionDate ?? dashboard.today,
+  // Resonance query state: smart defaults from the workspace history (forward when present, else replay).
+  const initialResonance = useMemo(
+    () => resonanceDefaults(dashboard.history, dashboard.today),
     [dashboard.history, dashboard.today],
   );
-  const [resDate, setResDate] = useState(latestWatchDate);
+  const [resDate, setResDate] = useState(initialResonance.date);
   const [resChannel, setResChannel] = useState<"watch" | "decision">("watch");
-  const [resMode, setResMode] = useState<Mode>("forward");
+  const [resMode, setResMode] = useState<Mode>(initialResonance.mode);
   const [resData, setResData] = useState<unknown>(null);
   const [resLoading, setResLoading] = useState(false);
   const [resError, setResError] = useState<{ code: string; message: string; traceId?: string; permission: boolean } | null>(null);
@@ -79,16 +78,43 @@ export function HistoryView({
     return map;
   }, [dashboard.recipes]);
 
+  const recipeById = useMemo(
+    () => new Map(dashboard.recipes.map(recipe => [recipe.recipeId, recipe])),
+    [dashboard.recipes],
+  );
+
+  const strategyOptions = useMemo(() => {
+    const covered = new Set<string>();
+    const options: { value: string; label: string }[] = [];
+    for (const recipe of dashboard.recipes) {
+      covered.add(recipe.bindingId);
+      if (recipe.historyBindingId) covered.add(recipe.historyBindingId);
+      options.push({ value: `recipe:${recipe.recipeId}`, label: shortStrategyName(recipe) });
+    }
+    let imported = 0;
+    for (const binding of dashboard.bindings) {
+      if (covered.has(binding.bindingId)) continue;
+      imported += 1;
+      const matched = binding.recipeId ? recipeById.get(binding.recipeId) : undefined;
+      const label = binding.name || (matched ? shortStrategyName(matched) : t("Imported history binding {n}", { n: imported }));
+      options.push({ value: `binding:${binding.bindingId}`, label });
+    }
+    return options;
+  }, [dashboard.recipes, dashboard.bindings, recipeById]);
+
   const filteredHistory = useMemo(() => {
-    const chosenRecipe = recipeFilter === "all" ? null : dashboard.recipes.find(r => r.recipeId === recipeFilter) ?? null;
+    const chosenRecipe = strategyFilter.startsWith("recipe:")
+      ? dashboard.recipes.find(r => r.recipeId === strategyFilter.slice("recipe:".length)) ?? null
+      : null;
+    const chosenBinding = strategyFilter.startsWith("binding:") ? strategyFilter.slice("binding:".length) : null;
     return sortSummariesNewest(dashboard.history).filter(row => {
       if (chosenRecipe && row.bindingId !== chosenRecipe.bindingId && row.bindingId !== chosenRecipe.historyBindingId) return false;
-      if (bindingFilter !== "all" && row.bindingId !== bindingFilter) return false;
+      if (chosenBinding && row.bindingId !== chosenBinding) return false;
       if (channelFilter !== "all" && row.channel !== channelFilter) return false;
       if (modeFilter !== "all" && row.mode !== modeFilter) return false;
       return true;
     });
-  }, [dashboard.history, dashboard.recipes, recipeFilter, bindingFilter, channelFilter, modeFilter]);
+  }, [dashboard.history, dashboard.recipes, strategyFilter, channelFilter, modeFilter]);
 
   const openSnapshot = useCallback(async (row: Summary) => {
     setInspectedSummary(row);
@@ -147,6 +173,14 @@ export function HistoryView({
       void queryInstrument(lookupInstrumentId);
     }
   }, [lookupSeq]);
+
+  // Auto-run one resonance query when switching to this sub-view (smart defaults are already populated).
+  useEffect(() => {
+    if (subView === "resonance") {
+      void queryResonance();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subView]);
 
   const jumpToInstrument = (instrumentId: string) => {
     onLookupInstrumentId(instrumentId);
@@ -229,31 +263,16 @@ export function HistoryView({
         ) : (
           <div className="rec-body">
             <div className="rec-filter-bar">
-              <TxField label={t("Recipe")}>
+              <TxField label={t("Strategy")}>
                 <TxSelect
                   className="rec-select-compact"
-                  aria-label={t("Filter by recipe")}
-                  value={recipeFilter}
-                  onChange={e => setRecipeFilter(e.target.value)}
+                  aria-label={t("Filter by strategy")}
+                  value={strategyFilter}
+                  onChange={e => setStrategyFilter(e.target.value)}
                 >
-                  <option value="all">{t("All recipes")}</option>
-                  {dashboard.recipes.map(r => (
-                    <option key={r.recipeId} value={r.recipeId}>{r.displayName || r.recipeId}</option>
-                  ))}
-                </TxSelect>
-              </TxField>
-              <TxField label={t("Binding")}>
-                <TxSelect
-                  className="rec-select-compact"
-                  aria-label={t("Filter by binding")}
-                  value={bindingFilter}
-                  onChange={e => setBindingFilter(e.target.value)}
-                >
-                  <option value="all">{t("All bindings")}</option>
-                  {dashboard.bindings.map(b => (
-                    <option key={b.bindingId} value={b.bindingId}>
-                      {b.recipeId ? `${b.recipeId} (${b.bindingId.slice(0, 8)})` : (b.name ?? b.bindingId.slice(0, 12))}
-                    </option>
+                  <option value="all">{t("All strategies")}</option>
+                  {strategyOptions.map(option => (
+                    <option key={option.value} value={option.value}>{option.label}</option>
                   ))}
                 </TxSelect>
               </TxField>
@@ -283,11 +302,11 @@ export function HistoryView({
                   <option value="backfill">{t("Backfill")}</option>
                 </TxSelect>
               </TxField>
-              {(recipeFilter !== "all" || bindingFilter !== "all" || channelFilter !== "all" || modeFilter !== "all") && (
+              {(strategyFilter !== "all" || channelFilter !== "all" || modeFilter !== "all") && (
                 <TxButton
                   size="sm"
                   variant="quiet"
-                  onClick={() => { setRecipeFilter("all"); setBindingFilter("all"); setChannelFilter("all"); setModeFilter("all"); }}
+                  onClick={() => { setStrategyFilter("all"); setChannelFilter("all"); setModeFilter("all"); }}
                 >
                   {t("Reset filters")}
                 </TxButton>
@@ -548,11 +567,11 @@ export function HistoryView({
       {subView === "instrument" && (
         <div className="rec-body">
           <div className="rec-filter-bar">
-            <TxField label={t("Instrument ID")}>
+            <TxField label={t("Stock code or name")}>
               <TxInput
                 className="rec-query-input"
                 value={lookupInstrumentId}
-                placeholder={t("e.g. instrumentId or symbol")}
+                placeholder={t("e.g. 002032, 002032.SZ or 苏泊尔")}
                 onChange={e => onLookupInstrumentId(e.target.value)}
               />
             </TxField>
@@ -610,7 +629,7 @@ export function HistoryView({
               {!instFetched && !instLoading && !instError && (
                 <TxEmpty
                   title={t("Stock history lookup")}
-                  text={t("Enter an instrument ID or pick a stock from the Today view to see when it entered or left the list.")}
+                  text={t("Enter a stock code (002032 or 002032.SZ), a stock name, or pick a stock from the Today view to see when it entered or left the list.")}
                 />
               )}
               {instLoading && (

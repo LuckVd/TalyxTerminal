@@ -109,6 +109,62 @@ def _targets(payload):
                "name": target.get("name") or label.get("name")}
 
 
+def _match_priority(query: str, target: dict) -> int | None:
+    """Resolve a person's lookup text against one recorded target, most specific match first.
+
+    0: exact internal instrumentId; 1: full symbol (case-insensitive); 2: 6-digit code prefix of the symbol;
+    3: exact name (case-insensitive); 4: name substring (case-insensitive).
+    """
+    q = str(query or "").strip()
+    if not q:
+        return None
+    ql = q.casefold()
+    iid = str(target.get("instrumentId") or "").strip()
+    symbol = str(target.get("symbol") or "").strip()
+    name = str(target.get("name") or "").strip()
+    if iid == q:
+        return 0
+    if symbol and symbol.casefold() == ql:
+        return 1
+    if len(q) == 6 and q.isdigit() and symbol and symbol.casefold().startswith(ql):
+        return 2
+    if name and name.casefold() == ql:
+        return 3
+    if name and ql in name.casefold():
+        return 4
+    return None
+
+
+def _resolve_instrument(store, workspace, dated, query: str) -> str | None:
+    """Find the recorded instrument a code or name lookup refers to, strictly within the sampled snapshots."""
+    q = str(query or "").strip()
+    if not q:
+        return None
+    candidates: dict[str, tuple[int, str, str]] = {}
+    for samples in dated.values():
+        for source in samples.values():
+            snapshot_id = source[1].get("snapshotId")
+            if not snapshot_id:
+                continue
+            payload = store.get_snapshot(workspace, snapshot_id)["payload"]
+            if _absent_reason(payload):
+                continue
+            for target in _targets(payload):
+                iid = target.get("instrumentId")
+                if not iid:
+                    continue
+                priority = _match_priority(q, target)
+                if priority is None:
+                    continue
+                rank = (priority, str(target.get("symbol") or ""), iid)
+                current = candidates.get(iid)
+                if current is None or rank < current:
+                    candidates[iid] = rank
+    if not candidates:
+        return None
+    return min(candidates, key=lambda iid: candidates[iid])
+
+
 def _tally(store, workspace, day, roster, samples, instrument_id=None):
     valid, absent, rows = [], [], {}
     for family in sorted(roster):
@@ -159,9 +215,12 @@ def instrument_history(store: Store, workspace_id: str, *, instrument_id: str, d
     if not isinstance(instrument_id, str) or not instrument_id.strip() or not 0 <= (end - start).days < 366:
         raise DomainError(code="invalid_input", message="Expected an instrument ID and 1–366 calendar dates")
     roster, dated = _samples(store, workspace_id, start, end, market, channel, mode)
+    # A lookup may be an internal instrumentId, a full symbol (002032.SZ), a 6-digit code (002032), or a name.
+    # Resolve it to the recorded instrumentId once, then tally that instrument across the requested calendar days.
+    resolved = _resolve_instrument(store, workspace_id, dated, instrument_id) or instrument_id.strip()
     days = []
     for offset in range((end - start).days + 1):
         day = (start + timedelta(days=offset)).isoformat()
-        days.append(_tally(store, workspace_id, day, roster, dated[day], instrument_id))
-    return {"market": market, "channel": channel, "mode": mode, "instrumentId": instrument_id,
+        days.append(_tally(store, workspace_id, day, roster, dated[day], resolved))
+    return {"market": market, "channel": channel, "mode": mode, "instrumentId": resolved,
             "dateFrom": start.isoformat(), "dateTo": end.isoformat(), "days": days}
