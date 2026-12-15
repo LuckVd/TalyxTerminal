@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   TxAlert, TxButton, TxDetails, TxEmpty, TxIcon, TxIconButton, TxSkeleton, TxStatus, TxTabs,
   type ModuleContext,
@@ -6,8 +6,8 @@ import {
 import { errorInfo, recommendationApi } from "./api";
 import { t } from "./i18n";
 import {
-  channelBindingId, channelHistory, createRequestId, isBusy, recipeHasHistoryBinding, resolveDisplayedSummary,
-  runRequest, stamp,
+  channelBindingId, channelHistory, createRequestId, initialRecipeTargetState, isBusy, recipeHasHistoryBinding,
+  recipeTargetReducer, resolveDisplayedSummary, runRequest, stamp,
   type Binding, type Channel, type Dashboard, type Recipe, type Snapshot, type Summary,
 } from "./model";
 import { TodayView } from "./TodayView";
@@ -71,9 +71,9 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
   const lastOkAtRef = useRef<number>(0);
   const lastRefreshAtRef = useRef<number>(0);
   const [actionError, setActionError] = useState<{ code: string; message: string; traceId?: string } | null>(null);
-  const [recipeTarget, setRecipeTarget] = useState<{ recipeId: string; sessionDate?: string | null; status?: string; realtime?: boolean } | null>(null);
-  const [targetLoading, setTargetLoading] = useState(false);
-  const [targetError, setTargetError] = useState<string | null>(null);
+  const [targetState, dispatchTarget] = useReducer(recipeTargetReducer, initialRecipeTargetState);
+  const targetSeqRef = useRef(0);
+  const [targetRefreshTick, setTargetRefreshTick] = useState(0);
   const [actionBusy, setActionBusy] = useState(false);
 
   const snapshotCache = useRef<Map<string, Snapshot>>(new Map());
@@ -110,6 +110,8 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
       const next = await api.dashboard();
       dashboardLoadedRef.current = true;
       setDashboard(next);
+      // Every successful dashboard refresh (poll, visibility resume, manual refresh) also refreshes the run target.
+      setTargetRefreshTick(tick => tick + 1);
       setLoadError(null);
       setRefreshError(null);
       lastOkAtRef.current = Date.now();
@@ -150,23 +152,22 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
 
   useEffect(() => {
     if (!dashboard || !recipeId) {
-      setRecipeTarget(null); setTargetLoading(false); setTargetError(null); return;
+      targetSeqRef.current += 1;
+      dispatchTarget({ type: "reset" });
+      return;
     }
+    const seq = ++targetSeqRef.current;
+    dispatchTarget({ type: "start", seq, recipeId });
     let cancelled = false;
-    setTargetLoading(true);
-    setTargetError(null);
     api.recipeTarget(recipeId).then(target => {
       if (cancelled) return;
-      setRecipeTarget({ ...target, recipeId });
-      setTargetLoading(false);
+      dispatchTarget({ type: "success", seq, recipeId, target });
     }).catch(error => {
       if (cancelled) return;
-      setRecipeTarget(null);
-      setTargetError(errorInfo(error).message);
-      setTargetLoading(false);
+      dispatchTarget({ type: "failure", seq, recipeId, message: errorInfo(error).message });
     });
     return () => { cancelled = true; };
-  }, [api, dashboard?.today, recipeId]);
+  }, [api, dashboard?.today, recipeId, targetRefreshTick]);
 
   const loadSnapshotCached = useCallback(async (snapshotId: string): Promise<Snapshot> => {
     const cached = snapshotCache.current.get(snapshotId);
@@ -441,9 +442,9 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
               narrow={narrow}
               onLookupInstrument={handleLookupInstrument}
               onOpenManage={() => setTab("manage")}
-              targetInfo={recipeTarget && recipeTarget.recipeId === recipeId ? recipeTarget : null}
-              targetLoading={targetLoading}
-              targetError={targetError}
+              targetInfo={targetState.recipeId === recipeId ? targetState.target : null}
+              targetLoading={targetState.loading || (Boolean(recipeId) && targetState.recipeId !== recipeId)}
+              targetError={targetState.recipeId === recipeId ? targetState.error : null}
             />
           )}
           {tab === "history" && (

@@ -172,8 +172,8 @@ describe("tentative list surface", () => {
 });
 
 import {
-  bestSnapshot, buildDraftRecipe, isLiveSnapshot, previewDraftSignature, resolveDisplayedSummary,
-  todayPrimaryAction, type Dashboard, type Summary,
+  bestSnapshot, buildDraftRecipe, initialRecipeTargetState, isLiveSnapshot, previewDraftSignature,
+  recipeTargetReducer, resolveDisplayedSummary, todayPrimaryAction, type Dashboard, type Summary,
 } from "./model";
 import { strategyRationaleText } from "./labels";
 import { TodayView } from "./TodayView";
@@ -252,6 +252,10 @@ describe("today primary action target state", () => {
       .toMatchObject({ kind: "closed", enabled: false });
     expect(todayPrimaryAction({ verified: true, targetInfo: { status: "waiting_market", sessionDate: "2026-12-15" } }))
       .toMatchObject({ kind: "waiting", enabled: false });
+    expect(todayPrimaryAction({ verified: true, targetInfo: { status: "calendar_unknown", sessionDate: null } }))
+      .toMatchObject({ kind: "unavailable", enabled: false });
+    expect(todayPrimaryAction({ verified: true, targetInfo: { status: "some_new_status", sessionDate: null } }))
+      .toMatchObject({ kind: "unavailable", enabled: false });
     expect(todayPrimaryAction({ verified: false, targetInfo: null }))
       .toMatchObject({ kind: "trial", enabled: true, mode: "replay" });
 
@@ -264,6 +268,47 @@ describe("today primary action target state", () => {
     const errorHtml = renderToday({ targetInfo: null, targetLoading: false, targetError: "network down" });
     expect(errorHtml).toContain("Target date unavailable");
     expect(errorHtml).not.toContain(">Market closed<");
+    const unknownHtml = renderToday({ targetInfo: { recipeId: "lowvol-daily-v1", status: "calendar_unknown", sessionDate: null } });
+    expect(unknownHtml).toContain("Target date unavailable");
+    expect(unknownHtml).not.toContain(">Market closed<");
+  });
+
+  it("refreshes the target within one strategy, ignores late responses and recovers after a failure", () => {
+    let state = recipeTargetReducer(initialRecipeTargetState, { type: "start", seq: 1, recipeId: "r1" });
+    expect(state).toMatchObject({ recipeId: "r1", target: null, loading: true, error: null });
+    state = recipeTargetReducer(state, { type: "failure", seq: 1, recipeId: "r1", message: "network down" });
+    expect(state).toMatchObject({ target: null, loading: false, error: "network down" });
+    // The next refresh retries and recovers; the earlier failure no longer sticks.
+    state = recipeTargetReducer(state, { type: "start", seq: 2, recipeId: "r1" });
+    expect(state).toMatchObject({ target: null, loading: true, error: null });
+    state = recipeTargetReducer(state, {
+      type: "success", seq: 2, recipeId: "r1",
+      target: { sessionDate: "2026-12-14", status: "ready", realtime: false },
+    });
+    expect(state).toMatchObject({ target: { recipeId: "r1", sessionDate: "2026-12-14" }, loading: false, error: null });
+    // Same recipe after the close: background refresh keeps the old date until the fresh target arrives.
+    state = recipeTargetReducer(state, { type: "start", seq: 3, recipeId: "r1" });
+    expect(state).toMatchObject({ target: { sessionDate: "2026-12-14" }, loading: false });
+    state = recipeTargetReducer(state, {
+      type: "success", seq: 3, recipeId: "r1",
+      target: { sessionDate: "2026-12-15", status: "ready", realtime: true },
+    });
+    expect(state).toMatchObject({ target: { sessionDate: "2026-12-15" }, loading: false });
+    // A late response from the older request must not overwrite the newer 15th target.
+    const lateSuccess = recipeTargetReducer(state, {
+      type: "success", seq: 2, recipeId: "r1",
+      target: { sessionDate: "2026-12-14", status: "ready" },
+    });
+    const lateFailure = recipeTargetReducer(state, { type: "failure", seq: 2, recipeId: "r1", message: "old" });
+    expect(lateSuccess.target?.sessionDate).toBe("2026-12-15");
+    expect(lateFailure).toBe(state);
+    // Switching strategy drops the old target and later responses for the previous strategy are ignored.
+    state = recipeTargetReducer(state, { type: "start", seq: 4, recipeId: "r2" });
+    expect(state).toMatchObject({ recipeId: "r2", target: null, loading: true });
+    const staleRecipe = recipeTargetReducer(state, {
+      type: "success", seq: 3, recipeId: "r1", target: { sessionDate: "2026-12-15", status: "ready" },
+    });
+    expect(staleRecipe).toBe(state);
   });
 });
 

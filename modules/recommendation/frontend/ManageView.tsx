@@ -633,6 +633,7 @@ export function ManageView({
       <TxDialog
         open={editorOpen}
         onOpenChange={open => { if (!editorBusy) setEditorOpen(open); }}
+        size="wide"
         title={editingRecipe ? t("Edit strategy (new version)") : t("New strategy from template")}
         footer={
           <>
@@ -719,9 +720,9 @@ export function ManageView({
                     {previewRows.slice(0, 10).map(row => (
                       <tr key={row.instrumentId}>
                         <TxTd numeric>{row.rank ?? "—"}</TxTd>
-                        <TxTd><span className="rec-code">{row.symbol ?? row.instrumentId}</span> <span className="rec-name">{row.name ?? ""}</span></TxTd>
+                        <TxTd className="rec-preview-stock"><span className="rec-code">{row.symbol ?? row.instrumentId}</span> <span className="rec-name">{row.name ?? ""}</span></TxTd>
                         <TxTd numeric>{matchScoreLabel(row, preview.payload!)}</TxTd>
-                        <TxTd className="rec-sub">{selectionReason(previewRecipe, row)}
+                        <TxTd className="rec-sub rec-preview-reason">{selectionReason(previewRecipe, row)}
                           {previewRecipe && actualMetrics(previewRecipe, row).length > 0
                             ? ` · ${actualMetrics(previewRecipe, row).map(item => `${item.label} ${item.value}`).join(" · ")}` : ""}
                         </TxTd>

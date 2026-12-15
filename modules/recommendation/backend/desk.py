@@ -263,6 +263,79 @@ class Desk:
                 attempts=(existing or {}).get("attempts", 0), next_at_ms=None, error_code=error_code,
                 error=message, input_token=token, last_attempt_ms=now_ms)
 
+    async def _forward_retry_gate(self, ws: str, binding: str, revision: int,
+                                  recipe: DailyWatchRecipe, day_iso: str,
+                                  latest_job: dict | None = None) -> bool:
+        """Whether a forward attempt for this day may be queued now.
+
+        A persisted retry row owns the backoff / manual / cancelled condition, including for older sessions that are
+        recovered after a restart across midnight. A pending backfill target owns data-gap retries, and an in-flight
+        job owns the day until it finishes. Terminal jobs without a retry row (legacy or interrupted) get one derived
+        from their result so discovery can never spin or silently publish twice.
+        """
+        pending = await asyncio.to_thread(self.store.get_backfill, ws, binding, revision, day_iso)
+        if pending and pending.get("state") == "pending":
+            return False
+        latest = latest_job if latest_job is not None else await asyncio.to_thread(
+            self.store.latest_forward_job, ws, binding, revision, day_iso)
+        if latest is not None and latest.get("state") in {"queued", "running"}:
+            return False
+        retry = await asyncio.to_thread(self.store.get_retry, ws, binding, revision, day_iso)
+        now_ms = self._store_now_ms()
+        day = date.fromisoformat(day_iso)
+        if retry is not None:
+            state = retry.get("state")
+            if state in {"waiting_manual", "cancelled"}:
+                token = await asyncio.to_thread(self._retry_input_token, ws, binding, revision, recipe, day)
+                if retry.get("inputToken") == token:
+                    return False
+                await asyncio.to_thread(self.store.clear_retry, ws, binding, revision, day_iso)
+                return True
+            if state == "backoff":
+                if retry.get("nextAtMs") is not None and now_ms < int(retry["nextAtMs"]):
+                    return False
+                return True
+            return False
+        if latest is None:
+            return True
+        if latest.get("state") == "succeeded":
+            return False
+        token = await asyncio.to_thread(self._retry_input_token, ws, binding, revision, recipe, day)
+        result = latest.get("result") or {}
+        if latest.get("state") == "cancelled":
+            await asyncio.to_thread(
+                self.store.save_retry, ws, binding, revision, day_iso, recipe.recipe_id, state="cancelled",
+                attempts=0, next_at_ms=None, error_code="cancelled", error="cancelled by user",
+                input_token=token, last_attempt_ms=now_ms)
+            return False
+        codes = set(result.get("blockingCodes") or [])
+        missing = result.get("missingStocks") or result.get("missingSymbols") or []
+        if latest.get("state") == "blocked" and (
+                "market_incomplete" in codes or "signal_stale" in codes
+                or ("coverage_unexplained" in codes and bool(missing))):
+            # Owned by the persisted backfill target (created when the job ended); never spin a forward loop here.
+            return False
+        transient = bool(codes & _RETRY_TRANSIENT_BLOCK_CODES) or (
+            latest.get("state") == "failed"
+            and result.get("errorCode") not in _RETRY_MANUAL_ERROR_CODES
+            and result.get("errorCode") not in _RETRY_TRANSIENT_BLOCK_CODES | {"cancelled"})
+        if transient:
+            delay = min(RETRY_BASE_SECONDS, RETRY_MAX_SECONDS)
+            await asyncio.to_thread(
+                self.store.save_retry, ws, binding, revision, day_iso, recipe.recipe_id,
+                state="backoff", attempts=1, next_at_ms=now_ms + delay * 1000,
+                error_code=result.get("errorCode") or ",".join(sorted(codes)) or latest.get("state"),
+                error=result.get("message") or result.get("errorCode") or latest.get("state"),
+                input_token=token, last_attempt_ms=now_ms)
+        else:
+            await asyncio.to_thread(
+                self.store.save_retry, ws, binding, revision, day_iso, recipe.recipe_id,
+                state="waiting_manual", attempts=0, next_at_ms=None,
+                error_code=",".join(sorted(codes)) or result.get("errorCode") or latest.get("state"),
+                error=result.get("message") or result.get("errorCode") or latest.get("state"),
+                input_token=token, last_attempt_ms=now_ms)
+        return False
+
     async def note_cancel(self, ws: str, job: dict) -> None:
         """A user cancel must not immediately re-trigger an automatic run for the same revision/date."""
         if job.get("mode") != "forward" or not job.get("bindingId"):
@@ -679,10 +752,9 @@ class Desk:
                                 last_error="重启后发现未补齐的暂定榜，继续补采", last_error_code="restart_discovered")
                     continue
                 latest_job = await asyncio.to_thread(self.store.latest_forward_job, ws, binding, revision, day_iso)
-                if latest_job is not None:
-                    continue
-                existing = await asyncio.to_thread(self.store.get_backfill, ws, binding, revision, day_iso)
-                if existing is not None and existing.get("state") == "pending":
+                # Older sessions with a persisted retry row (for example a backoff that crossed midnight while the
+                # process was restarting) recover here once due, keeping their original target day and gate semantics.
+                if not await self._forward_retry_gate(ws, binding, revision, recipe, day_iso, latest_job):
                     continue
                 try:
                     await asyncio.to_thread(
@@ -744,60 +816,8 @@ class Desk:
                     continue
                 if await asyncio.to_thread(self.store.already_ran, ws, binding, revision, today):
                     continue
-                pending = await asyncio.to_thread(self.store.get_backfill, ws, binding, revision, today)
-                if pending and pending.get("state") == "pending":
+                if not await self._forward_retry_gate(ws, binding, revision, recipe, today):
                     continue
-                retry = await asyncio.to_thread(self.store.get_retry, ws, binding, revision, today)
-                now_ms = self._store_now_ms()
-                if retry is not None:
-                    token = await asyncio.to_thread(self._retry_input_token, ws, binding, revision, recipe,
-                                                    date.fromisoformat(today))
-                    state = retry.get("state")
-                    if state in {"waiting_manual", "cancelled"}:
-                        if retry.get("inputToken") == token:
-                            continue
-                        await asyncio.to_thread(self.store.clear_retry, ws, binding, revision, today)
-                    elif state == "backoff":
-                        if retry.get("nextAtMs") is not None and now_ms < int(retry["nextAtMs"]):
-                            continue
-                    else:
-                        continue
-                else:
-                    latest = await asyncio.to_thread(self.store.latest_forward_job, ws, binding, revision, today)
-                    if latest is not None and latest.get("state") in {"cancelled", "blocked", "failed"}:
-                        # A terminal job without a persisted retry row (for example an interrupted/restored job or a
-                        # direct store finish) still never auto-restarts in a tight loop.
-                        token = await asyncio.to_thread(self._retry_input_token, ws, binding, revision,
-                                                        recipe, date.fromisoformat(today))
-                        if latest.get("state") == "cancelled":
-                            await asyncio.to_thread(
-                                self.store.save_retry, ws, binding, revision, today, recipe_id, state="cancelled",
-                                attempts=0, next_at_ms=None, error_code="cancelled", error="cancelled by user",
-                                input_token=token, last_attempt_ms=now_ms)
-                        else:
-                            codes = set((latest.get("result") or {}).get("blockingCodes") or [])
-                            result = latest.get("result") or {}
-                            transient = bool(codes & _RETRY_TRANSIENT_BLOCK_CODES) or (
-                                latest.get("state") == "failed"
-                                and result.get("errorCode") not in _RETRY_MANUAL_ERROR_CODES
-                                and result.get("errorCode") not in _RETRY_TRANSIENT_BLOCK_CODES | {"cancelled"}
-                            )
-                            if transient:
-                                delay = min(RETRY_BASE_SECONDS, RETRY_MAX_SECONDS)
-                                await asyncio.to_thread(
-                                    self.store.save_retry, ws, binding, revision, today, recipe_id,
-                                    state="backoff", attempts=1, next_at_ms=now_ms + delay * 1000,
-                                    error_code=result.get("errorCode") or ",".join(sorted(codes)) or latest.get("state"),
-                                    error=result.get("message") or result.get("errorCode") or latest.get("state"),
-                                    input_token=token, last_attempt_ms=now_ms)
-                            else:
-                                await asyncio.to_thread(
-                                    self.store.save_retry, ws, binding, revision, today, recipe_id,
-                                    state="waiting_manual", attempts=0, next_at_ms=None,
-                                    error_code=",".join(sorted(codes)) or result.get("errorCode") or latest.get("state"),
-                                    error=result.get("message") or result.get("errorCode") or latest.get("state"),
-                                    input_token=token, last_attempt_ms=now_ms)
-                        continue
                 try:
                     await asyncio.to_thread(self.store.enqueue, ws, uuid.uuid4().hex, binding, revision,
                                             "forward", today, {"recipeId": recipe_id})

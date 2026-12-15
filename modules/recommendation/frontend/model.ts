@@ -487,10 +487,65 @@ export function todayPrimaryAction(opts: {
   const status = opts.targetInfo.status;
   const date = opts.targetInfo.sessionDate || "";
   if (status && status !== "ready") {
-    return { kind: status === "waiting_market" ? "waiting" : "closed", mode: null, sessionDate: date, enabled: false };
+    // A verified calendar that is temporarily unknown is not "market closed": keep the action disabled and say the
+    // target date is unavailable so the next refresh can retry instead of claiming a closed session.
+    if (status === "waiting_market") return { kind: "waiting", mode: null, sessionDate: date, enabled: false };
+    if (status === "closed") return { kind: "closed", mode: null, sessionDate: date, enabled: false };
+    return { kind: "unavailable", mode: null, sessionDate: "", enabled: false };
   }
   if (!date) return { kind: "unavailable", mode: null, sessionDate: "", enabled: false };
   return { kind: "generate", mode: "forward", sessionDate: date, enabled: true };
+}
+
+export type RecipeTargetInfo = {
+  recipeId: string;
+  sessionDate?: string | null;
+  status?: string;
+  realtime?: boolean;
+  closeAt?: string | null;
+  validUntil?: string | null;
+};
+
+export type RecipeTargetState = {
+  latestSeq: number;
+  recipeId: string | null;
+  target: RecipeTargetInfo | null;
+  loading: boolean;
+  error: string | null;
+};
+
+export type RecipeTargetAction =
+  | { type: "reset" }
+  | { type: "start"; seq: number; recipeId: string }
+  | { type: "success"; seq: number; recipeId: string; target: Omit<RecipeTargetInfo, "recipeId"> }
+  | { type: "failure"; seq: number; recipeId: string; message: string };
+
+export const initialRecipeTargetState: RecipeTargetState = {
+  latestSeq: 0, recipeId: null, target: null, loading: false, error: null,
+};
+
+export function recipeTargetReducer(state: RecipeTargetState, action: RecipeTargetAction): RecipeTargetState {
+  switch (action.type) {
+    case "reset":
+      return { ...state, latestSeq: state.latestSeq + 1, recipeId: null, target: null, loading: false, error: null };
+    case "start": {
+      // Refresh the target on every dashboard refresh. Keep the last target for the same recipe visible while the
+      // request is in flight to avoid button flicker; a new recipe starts from loading with no stale target.
+      const keep = state.recipeId === action.recipeId && state.target?.recipeId === action.recipeId;
+      return {
+        latestSeq: action.seq, recipeId: action.recipeId, target: keep ? state.target : null,
+        loading: !keep, error: null,
+      };
+    }
+    case "success":
+      if (action.seq !== state.latestSeq || action.recipeId !== state.recipeId) return state;
+      return { ...state, target: { ...action.target, recipeId: action.recipeId }, loading: false, error: null };
+    case "failure":
+      if (action.seq !== state.latestSeq || action.recipeId !== state.recipeId) return state;
+      return { ...state, target: null, loading: false, error: action.message };
+    default:
+      return state;
+  }
 }
 
 export function historyBindingFor(recipe: Recipe | undefined, bindings: Binding[]): string | null {

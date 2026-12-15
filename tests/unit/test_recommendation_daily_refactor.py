@@ -1401,3 +1401,242 @@ def test_retry_restart_exception_cancel_unrecoverable_manual_and_other_strategy(
                 store_local.close()
 
     asyncio.run(scenario())
+
+
+def test_cross_midnight_due_retry_recovers_after_restart_and_does_not_republish(tmp_path, monkeypatch):
+    """A retry that becomes due after midnight must recover its original Friday target after a Saturday restart."""
+    day = date(2026, 12, 11)  # Friday
+    assert day.weekday() == 4
+    day_iso = day.isoformat()
+    t0 = _sh_dt(2026, 12, 11, 23, 59)
+    clock = FakeClock(int(t0.astimezone(UTC).timestamp() * 1000))
+    path, store, bindings = _retry_store(tmp_path, clock)
+    binding = bindings["lowvol-daily-v1"]
+    monkeypatch.setattr(desk_module, "_now_utc",
+                        lambda: datetime.fromtimestamp(clock.now_ms / 1000, tz=UTC))
+    monkeypatch.setattr(forward_module, "_now_utc",
+                        lambda: datetime.fromtimestamp(clock.now_ms / 1000, tz=UTC))
+    calls: list[tuple[str, int]] = []
+    published: list[str] = []
+
+    async def fake_forward(*args, **kwargs):
+        calls.append((kwargs["session_date"].isoformat(), clock.now_ms))
+        if len(calls) == 1:
+            return _blocked_outcome(day_iso, ["input_revision_changed"])
+        published.append(kwargs["session_date"].isoformat())
+        return _published_outcome(day_iso)
+
+    monkeypatch.setattr(forward_module, "run_forward_watch", fake_forward)
+
+    async def until(pred, timeout=4.0):
+        deadline = asyncio.get_running_loop().time() + timeout
+        while asyncio.get_running_loop().time() < deadline:
+            if pred():
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    async def scenario():
+        first_desk = Desk(None, store)
+        first_desk.source = lambda _ws: _ClosedSource(_retry_sessions(day))  # type: ignore[assignment]
+        runner = asyncio.create_task(first_desk.run())
+        try:
+            assert await until(lambda: len(calls) == 1), "initial Friday attempt did not run"
+            assert await until(lambda: (store.get_retry(WORKSPACE, binding, 1, day_iso) or {}).get("attempts") == 1)
+            retry = store.get_retry(WORKSPACE, binding, 1, day_iso)
+            assert retry["state"] == "backoff"
+            due_local = datetime.fromtimestamp(retry["nextAtMs"] / 1000, tz=UTC).astimezone(SH)
+            assert due_local.isoformat().startswith("2026-12-12T00:00")
+        finally:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+        store.close()
+
+        # Restart before midnight (23:59:30): the persisted backoff gate still suppresses the old Friday target.
+        clock.now_ms += 30_000
+        store2 = DeskStore(path, now=clock); store2.open_desk()
+        desk2 = Desk(None, store2)
+        desk2.source = lambda _ws: _ClosedSource(_retry_sessions(day))  # type: ignore[assignment]
+        runner2 = asyncio.create_task(desk2.run())
+        try:
+            await asyncio.sleep(0.2)
+            desk2.wake()
+            await asyncio.sleep(0.15)
+            assert len(calls) == 1, "backoff must still gate across restart before due"
+            assert store2.get_retry(WORKSPACE, binding, 1, day_iso)["attempts"] == 1
+
+            # Cross midnight (Saturday 00:00): discovery must recover the original Friday day, not Saturday.
+            persisted = store2.get_retry(WORKSPACE, binding, 1, day_iso)
+            clock.now_ms = int(persisted["nextAtMs"])
+            desk2.wake()
+            assert await until(lambda: len(calls) == 2), "due old-day retry did not recover after midnight"
+            assert calls[1][0] == day_iso
+            assert await until(lambda: store2.get_retry(WORKSPACE, binding, 1, day_iso) is None)
+            assert await until(lambda: store2.latest_forward_job(WORKSPACE, binding, 1, day_iso)["state"] == "succeeded")
+            assert published == [day_iso]
+            # Repeated wakes after success must not enqueue or publish the old day again.
+            for _ in range(3):
+                clock.now_ms += 60_000
+                desk2.wake()
+                await asyncio.sleep(0.1)
+            assert len(calls) == 2 and published == [day_iso]
+        finally:
+            runner2.cancel()
+            await asyncio.gather(runner2, return_exceptions=True)
+            store2.close()
+
+        # Restart again at Saturday 03:00 on the same database: the succeeded Friday day stays quiet.
+        clock.now_ms = int(_sh_dt(2026, 12, 12, 3, 0).astimezone(UTC).timestamp() * 1000)
+        store3 = DeskStore(path, now=clock); store3.open_desk()
+        desk3 = Desk(None, store3)
+        desk3.source = lambda _ws: _ClosedSource(_retry_sessions(day))  # type: ignore[assignment]
+        runner3 = asyncio.create_task(desk3.run())
+        try:
+            await asyncio.sleep(0.25)
+            desk3.wake()
+            await asyncio.sleep(0.15)
+            assert len(calls) == 2, "successful old-day retry must not be republished after another restart"
+            assert published == [day_iso]
+            assert store3.get_retry(WORKSPACE, binding, 1, day_iso) is None
+        finally:
+            runner3.cancel()
+            await asyncio.gather(runner3, return_exceptions=True)
+            store3.close()
+
+    asyncio.run(scenario())
+
+
+def test_cross_midnight_old_retry_transitions_to_backfill_and_publishes_once(tmp_path, monkeypatch):
+    """After restart, a due old-day retry that finds a data gap hands off to one backfill target and publishes once."""
+    day = date(2026, 12, 11)
+    day_iso = day.isoformat()
+    t0 = _sh_dt(2026, 12, 11, 23, 59)
+    clock = FakeClock(int(t0.astimezone(UTC).timestamp() * 1000))
+    path, store, bindings = _retry_store(tmp_path, clock)
+    binding = bindings["lowvol-daily-v1"]
+    monkeypatch.setattr(desk_module, "_now_utc",
+                        lambda: datetime.fromtimestamp(clock.now_ms / 1000, tz=UTC))
+    monkeypatch.setattr(forward_module, "_now_utc",
+                        lambda: datetime.fromtimestamp(clock.now_ms / 1000, tz=UTC))
+    calls: list[tuple[str, int]] = []
+    fetch_calls: list[str] = []
+
+    async def fake_forward(*args, **kwargs):
+        calls.append((kwargs["session_date"].isoformat(), clock.now_ms))
+        if len(calls) == 1:
+            return _blocked_outcome(day_iso, ["input_revision_changed"])
+        if len(calls) == 2:
+            return _blocked_outcome(day_iso, ["market_incomplete"],
+                                    missing=[{"symbol": "600000.SH", "fields": ["daily"]}])
+        return _published_outcome(day_iso)
+
+    async def fake_fetch_missing(source, recipe, target_day, missing):
+        fetch_calls.append(target_day.isoformat())
+        return {"ok": True, "jobId": "job-backfill-1"}
+
+    monkeypatch.setattr(forward_module, "run_forward_watch", fake_forward)
+    monkeypatch.setattr(desk_module, "fetch_missing", fake_fetch_missing)
+
+    async def until(pred, timeout=4.0):
+        deadline = asyncio.get_running_loop().time() + timeout
+        while asyncio.get_running_loop().time() < deadline:
+            if pred():
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    async def scenario():
+        first_desk = Desk(None, store)
+        first_desk.source = lambda _ws: _ClosedSource(_retry_sessions(day))  # type: ignore[assignment]
+        runner = asyncio.create_task(first_desk.run())
+        try:
+            assert await until(lambda: len(calls) == 1)
+            assert await until(lambda: (store.get_retry(WORKSPACE, binding, 1, day_iso) or {}).get("state") == "backoff")
+        finally:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+        store.close()
+
+        # Reopen Saturday 03:00: retry is overdue; the attempt hits a data gap and must hand off to backfill.
+        clock.now_ms = int(_sh_dt(2026, 12, 12, 3, 0).astimezone(UTC).timestamp() * 1000)
+        store2 = DeskStore(path, now=clock); store2.open_desk()
+        desk2 = Desk(None, store2)
+        desk2.source = lambda _ws: _ClosedSource(_retry_sessions(day))  # type: ignore[assignment]
+        runner2 = asyncio.create_task(desk2.run())
+        try:
+            assert await until(lambda: len(calls) >= 2), "old-day retry did not run after Saturday restart"
+            assert await until(lambda: (store2.get_backfill(WORKSPACE, binding, 1, day_iso) or {}).get("state") in {"pending", "done"})
+            assert await until(lambda: store2.get_retry(WORKSPACE, binding, 1, day_iso) is None)
+            # The single backfill target fetches and enqueues exactly one backfill-flagged forward run.
+            assert await until(lambda: len(calls) == 3), "backfill did not resume the old-day forward run"
+            assert fetch_calls == [day_iso]
+            assert all(target == day_iso for target, _ts in calls)
+            assert await until(lambda: (store2.get_backfill(WORKSPACE, binding, 1, day_iso) or {}).get("state") == "done")
+            assert await until(lambda: store2.latest_forward_job(WORKSPACE, binding, 1, day_iso)["state"] == "succeeded")
+            job_states = [j["state"] for j in store2.dashboard(WORKSPACE)["jobs"]
+                          if j["sessionDate"] == day_iso and j["mode"] == "forward"]
+            assert sorted(job_states) == ["blocked", "blocked", "succeeded"]
+            # No duplicate forward runs or backfill retriggers after completion.
+            clock.now_ms += 3_600_000
+            for _ in range(3):
+                desk2.wake()
+                await asyncio.sleep(0.12)
+            assert len(calls) == 3 and fetch_calls == [day_iso]
+            assert store2.get_retry(WORKSPACE, binding, 1, day_iso) is None
+        finally:
+            runner2.cancel()
+            await asyncio.gather(runner2, return_exceptions=True)
+            store2.close()
+
+    asyncio.run(scenario())
+
+
+def test_cross_midnight_cancelled_or_manual_old_retry_stays_gated(tmp_path, monkeypatch):
+    """Old-day retry rows keep waiting_manual/cancelled semantics across restart instead of auto-running."""
+    day = date(2026, 12, 11)
+    day_iso = day.isoformat()
+    t0 = _sh_dt(2026, 12, 11, 23, 58)
+    clock = FakeClock(int(t0.astimezone(UTC).timestamp() * 1000))
+    path, store, bindings = _retry_store(tmp_path, clock)
+    binding = bindings["lowvol-daily-v1"]
+    monkeypatch.setattr(desk_module, "_now_utc",
+                        lambda: datetime.fromtimestamp(clock.now_ms / 1000, tz=UTC))
+    monkeypatch.setattr(forward_module, "_now_utc",
+                        lambda: datetime.fromtimestamp(clock.now_ms / 1000, tz=UTC))
+    calls: list[str] = []
+
+    async def fake_forward(*args, **kwargs):
+        calls.append(kwargs["session_date"].isoformat())
+        return _published_outcome(day_iso)
+
+    monkeypatch.setattr(forward_module, "run_forward_watch", fake_forward)
+    desk = Desk(None, store)
+    desk.source = lambda _ws: _ClosedSource(_retry_sessions(day))  # type: ignore[assignment]
+    recipe = desk.recipe(WORKSPACE, "lowvol-daily-v1")
+    token = desk._retry_input_token(WORKSPACE, binding, 1, recipe, day)
+    store.save_retry(WORKSPACE, binding, 1, day_iso, recipe.recipe_id, state="cancelled", attempts=2,
+                     next_at_ms=None, error_code="cancelled", error="cancelled by user",
+                     input_token=token, last_attempt_ms=clock.now_ms)
+    store.close()
+
+    async def scenario():
+        clock.now_ms = int(_sh_dt(2026, 12, 12, 3, 0).astimezone(UTC).timestamp() * 1000)
+        store2 = DeskStore(path, now=clock); store2.open_desk()
+        desk2 = Desk(None, store2)
+        desk2.source = lambda _ws: _ClosedSource(_retry_sessions(day))  # type: ignore[assignment]
+        runner = asyncio.create_task(desk2.run())
+        try:
+            await asyncio.sleep(0.25)
+            for _ in range(3):
+                clock.now_ms += 120_000
+                desk2.wake()
+                await asyncio.sleep(0.1)
+            assert calls == [], "cancelled old-day retry must not auto-restart after a restart"
+            row = store2.get_retry(WORKSPACE, binding, 1, day_iso)
+            assert row is not None and row["state"] == "cancelled" and row["attempts"] == 2
+        finally:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+            store2.close()
+
+    asyncio.run(scenario())
