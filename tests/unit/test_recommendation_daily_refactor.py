@@ -928,7 +928,8 @@ def test_restart_discovers_friday_without_target_checks_fetches_and_recomputes(t
             deadline = asyncio.get_running_loop().time() + 20.0
             while asyncio.get_running_loop().time() < deadline:
                 snaps = reopened.query_history(WORKSPACE, binding_id=binding, channel="watch", mode="forward", limit=20)
-                if len(snaps) >= 2:
+                target_now = reopened.get_backfill(WORKSPACE, binding, 1, fri_iso)
+                if len(snaps) >= 2 and target_now and target_now.get("state") == "done":
                     break
                 await asyncio.sleep(0.05)
             snaps = reopened.query_history(WORKSPACE, binding_id=binding, channel="watch", mode="forward", limit=20)
