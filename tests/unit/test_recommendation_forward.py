@@ -460,31 +460,39 @@ def test_forward_ready_no_receipt_and_session_not_ready(monkeypatch):
     assert r_early["status"] == "waiting_market"
     assert r_early["code"] == "session_waiting_market"
 
-    # After close, no downloads at all
+    # After close, no downloads at all -> receipts are clues only, so caller proceeds to verify actual coverage
     _pin_now(monkeypatch, _sh_dt(2026, 6, 15, 15, 15, 0))
     src_empty = _FakeForwardSource(sessions=sessions, downloads=[])
     r_empty = asyncio.run(forward_ready(src_empty, "lowvol-daily-v1"))
-    assert r_empty["status"] == "waiting_market"
+    assert r_empty["status"] == "verify"
     assert r_empty["code"] == "no_download_receipt"
     assert r_empty["message"]
 
 
 def test_forward_ready_unqualified_receipt_matrix(monkeypatch):
+    """Receipts are clues only: a qualifying covering receipt (single, merged or batched) is ``ready``; anything
+    else falls through to actual coverage verification (``verify``). Only an active related download waits."""
     sessions = _calendar_sessions_for(["2026-06-15", "2026-06-16"])
     _pin_now(monkeypatch, _sh_dt(2026, 6, 15, 15, 30, 0))
     after_close_ns = _sh_ns(2026, 6, 15, 15, 5, 0)
     before_close_ns = _sh_ns(2026, 6, 15, 14, 59, 59)
     yesterday_ns = _sh_ns(2026, 6, 14, 16, 0, 0)
 
-    cases: list[tuple[str, dict[str, Any], str]] = [
-        ("created_before_close", _make_download_job(created_at_ns=before_close_ns), "no_post_close_download"),
-        ("created_yesterday", _make_download_job(created_at_ns=yesterday_ns), "no_post_close_download"),
-        ("wrong_index", _make_download_job(created_at_ns=after_close_ns, target={"index": "000300.SH"}),
-         "download_target_mismatch"),
-        ("bare_symbol_not_index", _make_download_job(created_at_ns=after_close_ns, target={"symbol": "000905.SH"}),
-         "download_target_mismatch"),
-        ("multiple_targets_ambiguous", _make_download_job(created_at_ns=after_close_ns, target_count=2),
-         "download_target_mismatch"),
+    ready_cases = [
+        ("created_before_close", _make_download_job(created_at_ns=before_close_ns)),
+        ("created_yesterday_with_covering_end", _make_download_job(created_at_ns=yesterday_ns, end="2026-06-15")),
+        ("below_lower_bound_clue_ok", _make_download_job(created_at_ns=after_close_ns, done=999, total=999, failed=0)),
+        ("next_day_0200_fetch", _make_download_job(created_at_ns=_sh_ns(2026, 6, 16, 2, 0, 0))),
+    ]
+    for label, job in ready_cases:
+        src = _FakeForwardSource(sessions=sessions, downloads=[job])
+        res = asyncio.run(forward_ready(src, "lowvol-daily-v1"))
+        assert res["status"] == "ready", (label, res)
+
+    verify_cases = [
+        ("wrong_index", _make_download_job(created_at_ns=after_close_ns, target={"index": "000300.SH"}), "download_target_mismatch"),
+        ("bare_symbol_not_index", _make_download_job(created_at_ns=after_close_ns, target={"symbol": "000905.SH"}), "download_target_mismatch"),
+        ("multiple_targets_ambiguous", _make_download_job(created_at_ns=after_close_ns, target_count=2), "download_target_mismatch"),
         ("missing_actions_kind", _make_download_job(created_at_ns=after_close_ns,
                                                     kinds=[{"kind": "bars", "timeframe": "1d"}]),
          "download_kinds_incomplete"),
@@ -492,30 +500,25 @@ def test_forward_ready_unqualified_receipt_matrix(monkeypatch):
                                                     kinds=[{"kind": "bars", "timeframe": "1h"}, {"kind": "actions"}]),
          "download_kinds_incomplete"),
         ("interrupted_state", _make_download_job(created_at_ns=after_close_ns, state="interrupted",
-                                                 interruption="workspace_closed"),
-         "download_not_completed"),
+                                                 interruption="workspace_closed"), "download_not_completed"),
         ("has_failures", _make_download_job(created_at_ns=after_close_ns, done=999, total=1000, failed=1),
          "download_has_failures"),
         ("incomplete_items", _make_download_job(created_at_ns=after_close_ns, done=999, total=1000, failed=0),
          "download_incomplete"),
-        ("below_lower_bound", _make_download_job(created_at_ns=after_close_ns, done=999, total=999, failed=0),
-         "download_items_insufficient"),
-        ("stale_end_date", _make_download_job(created_at_ns=after_close_ns, end="2026-06-14"),
-         "download_range_incomplete"),
+        ("stale_end_date", _make_download_job(created_at_ns=after_close_ns, end="2026-06-14"), "download_range_incomplete"),
         ("stale_members_until", _make_download_job(
             created_at_ns=after_close_ns,
             target={"index": "000905.SH", "membersUntil": str(_sh_ns(2026, 6, 14, 15, 0, 0))},
         ), "download_range_incomplete"),
     ]
-
-    for label, job, expected_code in cases:
+    for label, job, expected_code in verify_cases:
         src = _FakeForwardSource(sessions=sessions, downloads=[job])
         res = asyncio.run(forward_ready(src, "lowvol-daily-v1"))
-        assert res["status"] == "waiting_market", label
+        assert res["status"] == "verify", label
         assert res["code"] == expected_code, (label, res)
         assert "receipt" not in res, label
 
-    # Active in-progress download for same index must block even if an older completed post-close job exists
+    # Active in-progress download for same index still waits
     valid_old = _make_download_job(job_id="job_old_ok", created_at_ns=_sh_ns(2026, 6, 15, 15, 2, 0))
     running_new = _make_download_job(job_id="job_running", state="running", done=200, total=1000,
                                      created_at_ns=_sh_ns(2026, 6, 15, 15, 10, 0))
@@ -524,10 +527,10 @@ def test_forward_ready_unqualified_receipt_matrix(monkeypatch):
     assert res_active["status"] == "waiting_market"
     assert res_active["code"] == "download_in_progress"
 
-    # Incomplete pagination raises market_incomplete -> waiting_market
+    # Incomplete pagination is reported as verify/market_incomplete (collection still verifies actual coverage)
     src_err = _FakeForwardSource(sessions=sessions, downloads_error=DomainError(code="market_incomplete", message="loop"))
     res_err = asyncio.run(forward_ready(src_err, "lowvol-daily-v1"))
-    assert res_err["status"] == "waiting_market"
+    assert res_err["status"] == "verify"
     assert res_err["code"] == "market_incomplete"
 
 
@@ -565,13 +568,13 @@ def test_run_forward_watch_pre_gate_blocks_without_collect_or_snapshots(tmp_path
     store, binding_id = _live_store(tmp_path, clock)
     try:
         sessions = _calendar_sessions_for(["2026-06-12", "2026-06-15", "2026-06-16"])
-
-        # a) Non-trading day -> session_closed
         _pin_now(monkeypatch, _sh_dt(2026, 6, 13, 15, 30, 0))
+
+        # a) Explicit non-trading day -> session_closed, no collection
         src_closed = _FakeForwardSource(sessions=sessions)
         r_closed = asyncio.run(run_forward_watch(
             store, workspace_id=WORKSPACE, binding_id=binding_id, revision=1,
-            recipe_id="lowvol-daily-v1", source=src_closed,
+            recipe_id="lowvol-daily-v1", source=src_closed, session_date=date(2026, 6, 13),
         ))
         assert r_closed["status"] == "blocked"
         assert r_closed["published"] is False
@@ -579,12 +582,12 @@ def test_run_forward_watch_pre_gate_blocks_without_collect_or_snapshots(tmp_path
         assert r_closed["blockingCodes"] == ["session_closed"]
         assert src_closed.collect_calls == []
 
-        # b) Before close -> session_waiting_market
+        # b) Before close -> session_waiting_market, no collection
         _pin_now(monkeypatch, _sh_dt(2026, 6, 15, 14, 30, 0))
         src_open = _FakeForwardSource(sessions=sessions)
         r_open = asyncio.run(run_forward_watch(
             store, workspace_id=WORKSPACE, binding_id=binding_id, revision=1,
-            recipe_id="lowvol-daily-v1", source=src_open,
+            recipe_id="lowvol-daily-v1", source=src_open, session_date=date(2026, 6, 15),
         ))
         assert r_open["status"] == "blocked"
         assert r_open["blockingCodes"] == ["session_waiting_market"]
@@ -601,18 +604,7 @@ def test_run_forward_watch_pre_gate_blocks_without_collect_or_snapshots(tmp_path
         assert r_unk["blockingCodes"] == ["session_calendar_unknown"]
         assert src_unk.collect_calls == []
 
-        # d) Session ready, but no receipt -> waiting_market
-        src_no_rec = _FakeForwardSource(sessions=sessions, downloads=[])
-        r_wait = asyncio.run(run_forward_watch(
-            store, workspace_id=WORKSPACE, binding_id=binding_id, revision=1,
-            recipe_id="lowvol-daily-v1", source=src_no_rec,
-        ))
-        assert r_wait["status"] == "blocked"
-        assert r_wait["published"] is False
-        assert r_wait["blockingCodes"] == ["waiting_market"]
-        assert src_no_rec.collect_calls == []
-
-        # e) Workspace mismatch raises DomainError
+        # d) Workspace mismatch still raises before touching Market
         src_other_ws = _FakeForwardSource(workspace="other-ws", sessions=sessions)
         with pytest.raises(DomainError) as exc_ws:
             asyncio.run(run_forward_watch(
@@ -620,15 +612,6 @@ def test_run_forward_watch_pre_gate_blocks_without_collect_or_snapshots(tmp_path
                 recipe_id="lowvol-daily-v1", source=src_other_ws,
             ))
         assert exc_ws.value.code == "workspace_context_mismatch"
-
-        # f) Requested session_date != today raises DomainError
-        with pytest.raises(DomainError) as exc_day:
-            asyncio.run(run_forward_watch(
-                store, workspace_id=WORKSPACE, binding_id=binding_id, revision=1,
-                recipe_id="lowvol-daily-v1", source=src_no_rec, session_date=date(2026, 6, 12),
-            ))
-        assert exc_day.value.code == "session_date_mismatch"
-
         assert store.query_history(WORKSPACE, channel=Channel.WATCH.value) == []
     finally:
         store.close()
@@ -739,23 +722,21 @@ def test_run_forward_watch_blocks_on_missing_data_and_releases_lease(tmp_path, m
     store, binding_id = _live_store(tmp_path, clock)
     try:
         _pin_now(monkeypatch, t1)
-        # Drop today's bar from 1 constituent -> 499/500 unknown gap must block
+        # Drop today's bar from 6 constituents -> above min(5, floor(500*1%)) -> must still block
         base_bundle = csi500_fixture["bundle_day1"]
         broken_bars = dict(base_bundle.bars)
-        victim_id = "vi2_fwd_0000"
-        victim = dict(broken_bars[victim_id])
-        victim["dates"] = list(victim["dates"][:-1])
-        victim["close"] = list(victim["close"][:-1])
-        victim["volume"] = list(victim["volume"][:-1])
-        victim["lastBarDate"] = victim["dates"][-1]
-        broken_bars[victim_id] = victim
+        for victim_idx in range(6):
+            victim_id = f"vi2_fwd_{victim_idx:04d}"
+            victim = dict(broken_bars[victim_id])
+            victim["dates"] = list(victim["dates"][:-1])
+            victim["close"] = list(victim["close"][:-1])
+            victim["volume"] = list(victim["volume"][:-1])
+            victim["lastBarDate"] = victim["dates"][-1]
+            broken_bars[victim_id] = victim
         broken_bundle = dataclasses.replace(base_bundle, bars=broken_bars)
 
-        receipt = _make_download_job(
-            job_id="job_day1_ok", created_at_ns=_sh_ns(d1.year, d1.month, d1.day, 15, 5, 0),
-        )
-        src = _FakeForwardSource(sessions=csi500_fixture["sessions"], downloads=[receipt], bundle=broken_bundle)
-
+        # No receipt needed: actual coverage verification decides, and 6 missing exceeds the tentative limit.
+        src = _FakeForwardSource(sessions=csi500_fixture["sessions"], downloads=[], bundle=broken_bundle)
         res = asyncio.run(run_forward_watch(
             store, workspace_id=WORKSPACE, binding_id=binding_id, revision=1,
             recipe_id="lowvol-daily-v1", source=src,
@@ -766,14 +747,13 @@ def test_run_forward_watch_blocks_on_missing_data_and_releases_lease(tmp_path, m
         assert res["payload"] is None
         assert ReasonCode.COVERAGE_UNEXPLAINED.value in res["blockingCodes"]
         assert res["attemptId"] is not None
+        assert len(res.get("missingStocks") or []) == 6
 
-        # Blocked attempt recorded, zero snapshots written
         attempts = store.list_slot_attempts(WORKSPACE, res["slotId"])
         assert len(attempts) == 1
         assert attempts[0]["job_state"] == JobState.BLOCKED.value
         assert store.query_history(WORKSPACE, channel=Channel.WATCH.value) == []
 
-        # Lease was released in finally (not leaked)
         lease_after = store.acquire_lease(WORKSPACE, res["slotId"], "next-worker", 10_000, explicit_validation=False)
         store.release_lease(WORKSPACE, res["slotId"], lease_after.token)
     finally:
@@ -787,7 +767,7 @@ def test_run_forward_watch_publication_expired_blocks_without_snapshot(tmp_path,
     d2 = date.fromisoformat(day2_iso)
 
     t1 = _sh_dt(d1.year, d1.month, d1.day, 15, 15, 0)
-    after_deadline = _sh_dt(d2.year, d2.month, d2.day, 9, 30, 0)  # exact next open = validUntil
+    after_deadline = _sh_dt(d2.year, d2.month, d2.day, 9, 30, 0)
     clock = FakeClock(to_utc_ms(t1))
     store, binding_id = _live_store(tmp_path, clock)
     try:
@@ -796,9 +776,10 @@ def test_run_forward_watch_publication_expired_blocks_without_snapshot(tmp_path,
             job_id="job_day1_ok", created_at_ns=_sh_ns(d1.year, d1.month, d1.day, 15, 5, 0),
         )
 
-        # Case 1: clock advances past validUntil during source.collect -> blocked before writing snapshot
+        # Crossing the next open mid-run no longer discards the data: it publishes as a non-realtime revision.
         def _expire_clock(_recipe, _day):
             clock.now_ms = to_utc_ms(after_deadline)
+            forward._now_utc = lambda: after_deadline.astimezone(UTC)
 
         src = _FakeForwardSource(
             sessions=csi500_fixture["sessions"],
@@ -810,38 +791,10 @@ def test_run_forward_watch_publication_expired_blocks_without_snapshot(tmp_path,
             store, workspace_id=WORKSPACE, binding_id=binding_id, revision=1,
             recipe_id="lowvol-daily-v1", source=src,
         ))
-        assert res["status"] == "blocked"
-        assert res["published"] is False
-        assert res["snapshotId"] is None
-        assert res["payload"] is None
-        assert res["blockingCodes"] == ["publication_expired"]
-        assert store.query_history(WORKSPACE, channel=Channel.WATCH.value) == []
-
-        # Lease was released cleanly
-        slot_id = store.ensure_slot(WORKSPACE, binding_id, 1, "CN", d1, Channel.WATCH, Mode.FORWARD)
-        lease = store.acquire_lease(WORKSPACE, slot_id, "probe", 10_000, explicit_validation=False)
-        store.release_lease(WORKSPACE, slot_id, lease.token)
-
-        # Case 2: _persist_watch_bundle raises DomainError(code="publication_expired") inside commit -> clean blocked
-        clock.now_ms = to_utc_ms(t1)
-        src2 = _FakeForwardSource(
-            sessions=csi500_fixture["sessions"],
-            downloads=[receipt],
-            bundle=csi500_fixture["bundle_day1"],
-        )
-
-        def _raise_expired(*args, **kwargs):
-            raise DomainError(code="publication_expired", message="The publication window has closed")
-
-        monkeypatch.setattr(forward, "_persist_watch_bundle", _raise_expired)
-        res2 = asyncio.run(run_forward_watch(
-            store, workspace_id=WORKSPACE, binding_id=binding_id, revision=1,
-            recipe_id="lowvol-daily-v1", source=src2,
-        ))
-        assert res2["status"] == "blocked"
-        assert res2["published"] is False
-        assert res2["blockingCodes"] == ["publication_expired"]
-        assert store.query_history(WORKSPACE, channel=Channel.WATCH.value) == []
+        assert res["status"] == "published"
+        assert res["payload"]["realtime"] is False
+        assert res["payload"]["validity"] == Validity.CURRENT.value
+        assert res["realtime"] is False
     finally:
         store.close()
 
@@ -859,7 +812,7 @@ def test_run_forward_watch_lease_lost_and_desk_cancel(tmp_path, monkeypatch, csi
             job_id="job_day1_ok", created_at_ns=_sh_ns(d1.year, d1.month, d1.day, 15, 5, 0),
         )
 
-        # 1) User cancels a desk job during source.collect -> DeskStore.acquire_lease raises attempt_cancelled
+        # 1) User cancels a desk job during source.collect -> collection stops and nothing publishes
         job_id = "fwd-job-cancel"
         store.enqueue(WORKSPACE, job_id, binding_id, 1, "forward", day1_iso, {"recipeId": "lowvol-daily-v1"})
         claimed = store.claim()
@@ -882,7 +835,7 @@ def test_run_forward_watch_lease_lost_and_desk_cancel(tmp_path, monkeypatch, csi
         assert exc_cancel.value.code == "attempt_cancelled"
         assert store.query_history(WORKSPACE, channel=Channel.WATCH.value) == []
 
-        # 2) Binding paused after lease acquired (revoking lease token) -> raises DomainError, zero snapshot written
+        # 2) Compute happens off the lease: pausing the binding during compute makes the later publish gate fail
         job_id_2 = "fwd-job-revoked"
         store.enqueue(WORKSPACE, job_id_2, binding_id, 1, "forward", day1_iso, {"recipeId": "lowvol-daily-v1"})
         assert store.claim() is not None
@@ -890,9 +843,8 @@ def test_run_forward_watch_lease_lost_and_desk_cancel(tmp_path, monkeypatch, csi
         orig_compute = forward.compute_daily_watch
 
         def _pause_during_compute(*args, **kwargs):
-            # Desk job is already in 'publishing' stage; pausing the binding revokes all live leases
-            assert store.job(WORKSPACE, job_id_2)["stage"] == "publishing"
-            assert store.job(WORKSPACE, job_id_2)["cancellable"] is False
+            # The job remains cancellable while computing because the publish lease is taken afterwards.
+            assert store.job(WORKSPACE, job_id_2)["cancellable"] is True
             store.set_activation(WORKSPACE, binding_id, expected_current_revision=1, activation=Activation.PAUSED)
             return orig_compute(*args, **kwargs)
 
@@ -907,7 +859,7 @@ def test_run_forward_watch_lease_lost_and_desk_cancel(tmp_path, monkeypatch, csi
                 store, workspace_id=WORKSPACE, binding_id=binding_id, revision=1,
                 recipe_id="lowvol-daily-v1", source=src_revoked, actor=f"desk:{job_id_2}",
             ))
-        assert exc_revoked.value.code in {"lease_stale", "binding_paused"}
+        assert exc_revoked.value.code == "binding_paused"
         assert store.query_history(WORKSPACE, channel=Channel.WATCH.value) == []
     finally:
         store.close()
