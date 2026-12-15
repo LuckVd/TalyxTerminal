@@ -6,6 +6,9 @@ private SQLite or files, and strictly bounds every query to ``<= session_date`` 
 from __future__ import annotations
 
 import asyncio
+import copy
+import os
+import time
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Protocol, runtime_checkable
 from zoneinfo import ZoneInfo
@@ -75,12 +78,51 @@ class MarketWatchSource:
     """Formal read-only Market provider over the generated ``MarketClient`` (``fill="none"`` everywhere)."""
 
     def __init__(self, ctx, *, workspace: str, concurrency: int = _DEFAULT_CONCURRENCY,
-                 suspension_evidence: dict[str, dict[str, Any]] | None = None):
+                 suspension_evidence: dict[str, dict[str, Any]] | None = None,
+                 instrument_timeout: float | None = None, cache_ttl: float = 120.0):
         self.ctx = ctx
         self.workspace = workspace
         self.client = MarketClient(ctx)
         self._concurrency = max(1, int(concurrency))
         self._suspension_evidence = dict(suspension_evidence or {})
+        self._instrument_timeout = float(
+            instrument_timeout if instrument_timeout is not None
+            else os.environ.get("TALYX_RECOMMENDATION_INSTRUMENT_TIMEOUT", "45")
+        )
+        self._cache_ttl = max(0.0, float(cache_ttl))
+        self._cache: dict[tuple, tuple[float, Any]] = {}
+        self._inflight: dict[tuple, asyncio.Task] = {}
+        self.last_errors: dict[str, str] = {}
+
+    def invalidate_cache(self) -> None:
+        self._cache.clear()
+        self.last_errors.clear()
+
+    async def fetch_gap(self, request: dict[str, Any]) -> Any:
+        """Public ``market.fetch`` entry for the overnight gap backfill scheduler (writes only via public action)."""
+        result = await self.client.fetch(request, workspace=self.workspace)
+        self.invalidate_cache()
+        return result
+
+    async def _cached(self, key: tuple, loader):
+        now = time.monotonic()
+        found = self._cache.get(key)
+        if found is not None and found[0] > now:
+            return copy.deepcopy(found[1])
+        inflight = self._inflight.get(key)
+        if inflight is None:
+            async def run():
+                try:
+                    value = await loader()
+                    if self._cache_ttl > 0:
+                        self._cache[key] = (time.monotonic() + self._cache_ttl, copy.deepcopy(value))
+                    return value
+                finally:
+                    self._inflight.pop(key, None)
+            inflight = asyncio.create_task(run())
+            self._inflight[key] = inflight
+        value = await asyncio.shield(inflight)
+        return copy.deepcopy(value)
 
     async def _calendar_sessions(self, calendar_id: str, start_date: date, end_date: date) -> dict[str, Any]:
         sessions: list[dict[str, Any]] = []
@@ -124,7 +166,11 @@ class MarketWatchSource:
                       if after_date.isoformat() < str(s["date"]) < before_date.isoformat())
 
     async def _read_research_all(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Read all pages of one ``market.read_research`` query with ``fill="none"`` strictly forced."""
+        """Read all pages of one ``market.read_research`` query with ``fill="none"`` strictly forced (cached)."""
+        key = ("research", repr(sorted((k, repr(v)) for k, v in request.items())))
+        return await self._cached(key, lambda: self._read_research_all_uncached(request))
+
+    async def _read_research_all_uncached(self, request: dict[str, Any]) -> dict[str, Any]:
         rows: list[dict[str, Any]] = []
         meta: list[dict[str, Any]] = []
         cursor: str | None = None
@@ -180,6 +226,10 @@ class MarketWatchSource:
         }
 
     async def _instruments_get_all(self, symbols: list[str], *, at: str) -> dict[str, dict[str, Any]]:
+        key = ("instruments", at, tuple(symbols))
+        return await self._cached(key, lambda: self._instruments_get_all_uncached(symbols, at=at))
+
+    async def _instruments_get_all_uncached(self, symbols: list[str], *, at: str) -> dict[str, dict[str, Any]]:
         found: dict[str, dict[str, Any]] = {}
         unique = list(dict.fromkeys(symbols))
         for first in range(0, len(unique), 200):
@@ -225,6 +275,12 @@ class MarketWatchSource:
 
     async def _read_raw_bars(self, instrument: dict[str, Any], *, start_ns: int, end_ns: int,
                              timezone: str) -> dict[str, Any]:
+        key = ("bars", instrument["instrumentId"], start_ns, end_ns, timezone)
+        return await self._cached(key, lambda: self._read_raw_bars_uncached(
+            instrument, start_ns=start_ns, end_ns=end_ns, timezone=timezone))
+
+    async def _read_raw_bars_uncached(self, instrument: dict[str, Any], *, start_ns: int, end_ns: int,
+                                      timezone: str) -> dict[str, Any]:
         series = ohlcv_series(MarketInstrument.from_wire(instrument), "1d", adjustment="raw").to_dict()
         times: list[str] = []
         closes: list[Any] = []
@@ -278,9 +334,32 @@ class MarketWatchSource:
             "lastBarDate": out_dates[-1] if out_dates else None,
         }
 
-    async def collect(self, recipe: DailyWatchRecipe, session_date: date) -> WatchInputBundle:
+    async def collect(self, recipe: DailyWatchRecipe, session_date: date, *, progress=None,
+                      should_cancel=None) -> WatchInputBundle:
         """Collect all read-only Market inputs up to ``session_date``'s close (``fill="none"`` everywhere)."""
+        async def emit(done: int, total: int | None, message: str) -> None:
+            if progress is None:
+                return
+            try:
+                outcome = progress({"phase": "reading", "done": done, "total": total, "message": message})
+                if asyncio.iscoroutine(outcome):
+                    await outcome
+            except Exception:  # noqa: BLE001
+                pass
+
+        async def check_cancel() -> None:
+            if should_cancel is None:
+                return
+            try:
+                outcome = should_cancel()
+                cancelled = bool(await outcome) if asyncio.iscoroutine(outcome) else bool(outcome)
+            except Exception:  # noqa: BLE001
+                cancelled = False
+            if cancelled:
+                raise DomainError(code="attempt_cancelled", message="the job was cancelled by the user")
+
         day_iso = session_date.isoformat()
+        await check_cancel()
         cal_start = session_date - timedelta(days=_CALENDAR_LOOKBACK_DAYS)
         cal = await self._calendar_sessions(recipe.calendar_id, cal_start, session_date)
         sessions = sorted(cal["sessions"], key=lambda s: str(s["date"]))
@@ -341,20 +420,50 @@ class MarketWatchSource:
         shares_map: dict[str, dict[str, Any]] = {}
 
         gate = asyncio.Semaphore(self._concurrency)
+        self.last_errors = {}
+        progress_lock = asyncio.Lock()
+        completed = 0
+        total = len(mapped_ids)
+        await emit(0, total, f"读取行情 0/{total}")
+
+        async def bump() -> None:
+            nonlocal completed
+            async with progress_lock:
+                completed += 1
+                await emit(completed, total, f"读取行情 {completed}/{total}")
 
         async def load_one(iid: str) -> None:
+            nonlocal completed
+            await check_cancel()
             inst = instruments.get(iid)
             if inst is None:
                 return
+            try:
+                await self._load_one_inner(iid, inst)
+            except DomainError as exc:
+                if exc.code == "attempt_cancelled":
+                    raise
+                self.last_errors[iid] = exc.code
+                bars_map[iid] = {"dates": [], "close": [], "volume": [],
+                                 "gaps": [{"reason": "unavailable"}], "revision": 0, "timeout": True}
+            except TimeoutError:
+                self.last_errors[iid] = "timeout"
+                bars_map[iid] = {"dates": [], "close": [], "volume": [],
+                                 "gaps": [{"reason": "timeout"}], "revision": 0, "timeout": True}
+            finally:
+                await bump()
+
+        async def _load_one_inner(iid: str, inst: dict[str, Any]) -> None:
             async with gate:
-                bars_map[iid] = await self._read_raw_bars(
+                await check_cancel()
+                bars_map[iid] = await asyncio.wait_for(self._read_raw_bars(
                     inst, start_ns=window_start_ns, end_ns=cutoff_ns, timezone=recipe.timezone,
-                )
+                ), timeout=self._instrument_timeout)
                 if (recipe.adjustment != "raw" or recipe.split_adjust_shares) and inst.get("adjustmentEligible", True):
-                    fac = await self._read_research_all({
+                    fac = await asyncio.wait_for(self._read_research_all({
                         "data": "factors", "symbols": [iid],
                         "start": factors_start_iso, "end": day_iso, "asOf": cutoff_iso, "limit": 500,
-                    })
+                    }), timeout=self._instrument_timeout)
                     fmeta = fac["meta"][0] if fac["meta"] else {}
                     factors_map[iid] = {
                         "rows": fac["rows"],
@@ -376,10 +485,10 @@ class MarketWatchSource:
                     }
 
                 if recipe.neutralize in {"industry", "industry+size"}:
-                    cls = await self._read_research_all({
+                    cls = await asyncio.wait_for(self._read_research_all({
                         "data": "classification", "symbols": [iid],
                         "start": cls_start_iso, "end": day_iso, "asOf": cutoff_iso, "limit": 100,
-                    })
+                    }), timeout=self._instrument_timeout)
                     cmeta = cls["meta"][0] if cls["meta"] else {}
                     cls_map[iid] = {
                         "rows": cls["rows"],
@@ -394,10 +503,10 @@ class MarketWatchSource:
                         "metaPresent": cls["metaPresent"],
                     }
                 if needs_shares:
-                    sh = await self._read_research_all({
+                    sh = await asyncio.wait_for(self._read_research_all({
                         "data": "shares", "symbols": [iid],
                         "end": day_iso, "asOf": cutoff_iso, "limit": 500,
-                    })
+                    }), timeout=self._instrument_timeout)
                     smeta = sh["meta"][0] if sh["meta"] else {}
                     shares_map[iid] = {
                         "rows": sh["rows"],
@@ -412,7 +521,16 @@ class MarketWatchSource:
                         "metaPresent": sh["metaPresent"],
                     }
 
-        await asyncio.gather(*(load_one(iid) for iid in mapped_ids))
+        tasks = [asyncio.create_task(load_one(iid)) for iid in mapped_ids]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        await check_cancel()
 
         # Concurrency guard (v1 §5.2-6): verify members revision did not move mid-collection
         post_members = await self.client.read_research({**members_req, "fill": "none", "limit": 1},

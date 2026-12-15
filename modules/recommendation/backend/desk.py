@@ -7,19 +7,39 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import uuid
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Request, Response
 from talyx_sdk.i18n import t
 
+from .backfill import (
+    build_fetch_request,
+    fetch_missing,
+    schedule_ms,
+)
 from .continuous import continuous_preflight
 from .desk_store import DeskStore, watch_config
-from .domain import Activation, DomainError
+from .domain import Activation, DomainError, Mode, content_digest
 from .insights import instrument_history, resonance
-from .recipes import RECIPES, DailyWatchRecipe, get_recipe
+from .recipes import (
+    RECIPES,
+    DailyWatchRecipe,
+    build_custom_recipe,
+    new_custom_recipe_id,
+    next_custom_version,
+    template_catalog,
+)
 from .watch import run_watch_day_async
+from .watch_engine import (
+    ReadinessVerdict,
+    build_watch_payload,
+    compare_watch_snapshots,
+    compute_daily_watch,
+    evaluate_watch_readiness,
+)
 
 log = logging.getLogger("talyx.recommendation.desk")
 POLL_SECONDS = 120
@@ -29,8 +49,12 @@ _STATUS = {"conflict": 409, "stale_revision": 409, "job_busy": 409, "not_cancell
            "binding_not_enabled": 409, "binding_paused": 409, "channel_not_enabled": 409}
 
 
+def _now_utc() -> datetime:
+    return datetime.now(UTC)
+
+
 def _local_date(timezone: str) -> date:
-    return datetime.now(ZoneInfo(timezone)).date()
+    return _now_utc().astimezone(ZoneInfo(timezone)).date()
 
 
 def ensure_watch_binding(store: DeskStore, ws: str, recipe: DailyWatchRecipe) -> int:
@@ -85,9 +109,21 @@ def summary(result: dict) -> dict:
     payload = result.get("payload") or {}
     missing = sorted({row.get("symbol") for row in result.get("exclusions") or []
                       if row.get("coverageClass") in {"unknown_missing", "invalid"} and row.get("symbol")})
+    for item in result.get("missingStocks") or []:
+        symbol = item.get("symbol") if isinstance(item, dict) else None
+        if isinstance(symbol, str) and symbol and symbol not in missing:
+            missing.append(symbol)
     out = {"snapshotId": result.get("snapshotId"), "reused": bool(result.get("reused")),
            "blockingCodes": list(result.get("blockingCodes") or []), "missingSymbols": missing[:30],
-           "outcome": payload.get("outcome"), "sessionDate": payload.get("sessionDate") or result.get("sessionDate")}
+           "outcome": payload.get("outcome"), "sessionDate": payload.get("sessionDate") or result.get("sessionDate"),
+           "tentative": bool(result.get("tentative") or payload.get("tentative")),
+           "missingStocks": list(result.get("missingStocks") or payload.get("missingStocks") or [])[:50],
+           "missingLimit": result.get("missingLimit"),
+           "completeCount": result.get("completeCount", payload.get("completeCount")),
+           "nextBackfillAt": result.get("nextBackfillAt") or payload.get("nextBackfillAt"),
+           "revisionNo": result.get("revisionNo"),
+           "revisionKind": result.get("revisionKind") or payload.get("revisionKind"),
+           "realtime": result.get("realtime", payload.get("realtime"))}
     message = _blocking_message(result)
     if message:
         out["message"] = message
@@ -99,10 +135,18 @@ class Desk:
         self.ctx, self.store = ctx, store
         self.sources: dict[str, object] = {}
         self.wakeup = asyncio.Event()
+        self._current_job_id: str | None = None
+        self._current_task: asyncio.Task | None = None
+        self.states: dict[str, dict] = {}
+        self._last_schedule_ms = 0
 
     def wake(self) -> None:
         """A job the panel just queued runs at once instead of at the next poll."""
         self.wakeup.set()
+
+    def cancel_job(self, job_id: str) -> None:
+        if self._current_job_id == job_id and self._current_task is not None:
+            self._current_task.cancel()
 
     def source(self, ws: str):
         from .providers.market_watch import MarketWatchSource
@@ -110,43 +154,164 @@ class Desk:
             self.sources[ws] = MarketWatchSource(self.ctx, workspace=ws)
         return self.sources[ws]
 
+    def recipe(self, ws: str, recipe_id: str) -> DailyWatchRecipe:
+        recipe = RECIPES.get(recipe_id)
+        if recipe is not None:
+            return recipe
+        found = self.store.get_custom_recipe(ws, recipe_id)
+        if found is None:
+            raise DomainError(code="unknown_recipe", message="unknown daily watch recipe",
+                              details={"recipeId": recipe_id})
+        return found
+
     async def execute(self, ws: str, job: dict, request: dict) -> None:
         job_id, actor = job["id"], f"desk:{job['id']}"
+        self._current_job_id = job_id
+        self._current_task = asyncio.current_task()
+        should_cancel = lambda: self.store.job(ws, job_id)["state"] == "cancelled"
+
+        async def report(update: dict) -> None:
+            progress = {**update, "updatedAtMs": int(datetime.now(UTC).timestamp() * 1000)}
+            await asyncio.to_thread(self.store.update_progress, ws, job_id, progress)
+
         try:
             if job["mode"] == "import":
                 from .catalog import import_history
+                await report({"phase": "importing", "message": "导入历史记录"})
                 outcome = await import_history(self.ctx, self.store, ws, request["objectId"], request["runId"])
                 result = {"bindingId": outcome.get("bindingId"), "decisionCount": outcome.get("decisionCount"),
                           "simulationCount": outcome.get("simulationCount")}
                 state, stage = "succeeded", "imported"
             else:
-                recipe = get_recipe(request["recipeId"])
+                recipe = self.recipe(ws, request["recipeId"])
                 revision = job["revision"] or await asyncio.to_thread(ensure_watch_binding, self.store, ws, recipe)
                 if job["mode"] == "forward":
                     from .forward import run_forward_watch
-                    outcome = await run_forward_watch(
+                    target_day = date.fromisoformat(job["sessionDate"])
+                    outcome = await asyncio.wait_for(run_forward_watch(
                         self.store, workspace_id=ws, binding_id=job["bindingId"], revision=revision,
-                        recipe_id=recipe.recipe_id, source=self.source(ws), actor=actor)
+                        recipe_id=recipe.recipe_id, source=self.source(ws), session_date=target_day,
+                        recipe=recipe, actor=actor, manual=bool(request.get("manual")),
+                        progress=report, should_cancel=should_cancel,
+                    ), timeout=float(os.environ.get("TALYX_RECOMMENDATION_JOB_TIMEOUT", "1800")))
+                    result = summary(outcome)
+                    if outcome.get("published"):
+                        state, stage = "succeeded", "published"
+                        if outcome.get("tentative"):
+                            next_ms = schedule_ms(target_day, _now_utc())
+                            fields = {}
+                            for item in outcome.get("missingStocks") or []:
+                                for fname in item.get("fields") or []:
+                                    fields.setdefault(fname, []).append(item.get("symbol"))
+                            await asyncio.to_thread(
+                                self.store.upsert_backfill, ws, job["bindingId"], revision, recipe.recipe_id,
+                                target_day.isoformat(), missing_stocks=outcome.get("missingStocks") or [],
+                                fields=fields, next_at_ms=next_ms, last_job_id=job_id)
+                        else:
+                            await asyncio.to_thread(
+                                self.store.complete_backfill, ws, job["bindingId"], revision, target_day.isoformat())
+                    else:
+                        state, stage = "blocked", "readiness"
+                        codes = set(outcome.get("blockingCodes") or [])
+                        if codes & {"coverage_unexplained", "market_incomplete", "signal_stale"}:
+                            next_ms = schedule_ms(target_day, _now_utc())
+                            missing_stocks = outcome.get("missingStocks") or []
+                            await asyncio.to_thread(
+                                self.store.upsert_backfill, ws, job["bindingId"], revision, recipe.recipe_id,
+                                target_day.isoformat(), missing_stocks=missing_stocks,
+                                fields={}, next_at_ms=next_ms,
+                                last_error=(outcome.get("blockingReasons") or [{}])[0].get("message")
+                                if outcome.get("blockingReasons") else "missing data",
+                                last_error_code=",".join(sorted(codes)), last_job_id=job_id)
                 else:
-                    outcome = await run_watch_day_async(
-                        self.store, workspace_id=ws, binding_id=job["bindingId"], revision=revision,
-                        session_date=date.fromisoformat(job["sessionDate"]), recipe_id=recipe.recipe_id,
-                        source=self.source(ws), actor=actor, explicit_validation=True)
-                result = summary(outcome)
-                if outcome.get("published"):
-                    state, stage = "succeeded", "published"
-                    if job["mode"] == "replay":
-                        await asyncio.to_thread(self._verified, ws, job["bindingId"], revision, recipe, outcome)
-                else:
-                    state, stage = "blocked", "readiness"
+                    if request.get("autoDate") or not job.get("sessionDate"):
+                        outcome = await self._auto_replay(ws, job, request, recipe, revision, actor,
+                                                          report, should_cancel)
+                    else:
+                        outcome = await asyncio.wait_for(run_watch_day_async(
+                            self.store, workspace_id=ws, binding_id=job["bindingId"], revision=revision,
+                            session_date=date.fromisoformat(job["sessionDate"]), recipe_id=recipe.recipe_id,
+                            recipe=recipe, source=self.source(ws), actor=actor, explicit_validation=True,
+                            progress=report, should_cancel=should_cancel,
+                        ), timeout=float(os.environ.get("TALYX_RECOMMENDATION_JOB_TIMEOUT", "1800")))
+                    result = summary(outcome)
+                    if outcome.get("published"):
+                        state, stage = "succeeded", "published"
+                        if job["mode"] == "replay":
+                            await asyncio.to_thread(self._verified, ws, job["bindingId"], revision, recipe, outcome)
+                    else:
+                        state, stage = "blocked", "readiness"
+        except asyncio.CancelledError:
+            try:
+                if self.store.job(ws, job_id)["state"] == "cancelled":
+                    return
+            except Exception:  # noqa: BLE001
+                return
+            raise
         except DomainError as error:
             result, state, stage = {"errorCode": error.code, "message": error.message}, "failed", "error"
             if error.code == "attempt_cancelled":
-                return  # the user's cancel already ended this job
+                try:
+                    if self.store.job(ws, job_id)["state"] == "cancelled":
+                        return
+                except Exception:  # noqa: BLE001
+                    return
+        except TimeoutError:
+            result, state, stage = {"errorCode": "timeout", "message": "任务超时，已停止等待并保留后续重试机会。"}, "failed", "timeout"
         except Exception as error:  # noqa: BLE001 - the job records a stable code, never a traceback
             log.exception("Job %s failed", job_id)
-            result, state, stage = {"errorCode": type(error).__name__}, "failed", "error"
+            result, state, stage = {"errorCode": type(error).__name__, "message": str(error) or type(error).__name__}, "failed", "error"
+        finally:
+            self._current_job_id = None
+            self._current_task = None
         await asyncio.to_thread(self.store.finish, ws, job_id, state, stage, result)
+
+    async def _auto_replay(self, ws: str, job: dict, request: dict, recipe: DailyWatchRecipe, revision: int,
+                           actor: str, report, should_cancel) -> dict:
+        """Trial run: automatically locate this strategy's most recent complete trading day."""
+        source = self.source(ws)
+        from .forward import forward_target
+        candidates: list[date] = []
+        try:
+            target = await forward_target(source, recipe.recipe_id, recipe=recipe)
+            latest_iso = target.get("sessionDate")
+            if target.get("status") == "ready" and latest_iso:
+                latest_day = date.fromisoformat(str(latest_iso))
+                reader = getattr(source, "_calendar_sessions", None)
+                if callable(reader):
+                    cal = await reader(recipe.calendar_id, latest_day - timedelta(days=30), latest_day)
+                    sessions = sorted(str(s.get("date")) for s in cal.get("sessions") or []
+                                      if isinstance(s, dict) and str(s.get("date") or "") <= latest_iso)
+                    candidates = [date.fromisoformat(d) for d in reversed(sessions)][:12]
+                if latest_day not in candidates:
+                    candidates.insert(0, latest_day)
+        except Exception:  # noqa: BLE001 - fallback to job day
+            pass
+        if not candidates:
+            candidates = [date.fromisoformat(job["sessionDate"])]
+        last_outcome: dict = {}
+        for candidate in candidates:
+            if should_cancel():
+                raise DomainError(code="attempt_cancelled", message="the job was cancelled by the user")
+            await report({"phase": "reading", "message": f"寻找最近完整交易日（{candidate.isoformat()}）",  # i18n: ignore
+                          "candidate": candidate.isoformat()})
+            try:
+                outcome = await asyncio.wait_for(run_watch_day_async(
+                    self.store, workspace_id=ws, binding_id=job["bindingId"], revision=revision,
+                    session_date=candidate, recipe_id=recipe.recipe_id, recipe=recipe,
+                    source=source, actor=actor, explicit_validation=True,
+                    progress=report, should_cancel=should_cancel,
+                ), timeout=float(os.environ.get("TALYX_RECOMMENDATION_JOB_TIMEOUT", "1800")))
+            except DomainError as error:
+                if error.code == "session_date_mismatch":
+                    continue
+                raise
+            last_outcome = outcome
+            if outcome.get("published"):
+                if candidate.isoformat() != job.get("sessionDate"):
+                    await asyncio.to_thread(self.store.update_job_day, ws, job["id"], candidate.isoformat())
+                return outcome
+        return last_outcome
 
     def _verified(self, ws: str, binding: str, revision: int, recipe: DailyWatchRecipe, outcome: dict) -> None:
         """A published replay is this recipe's technical receipt: the same code produced the same list twice
@@ -157,44 +322,172 @@ class Desk:
             "sessionDate": outcome["payload"]["sessionDate"], "mode": outcome["payload"]["mode"],
         }, actor="desk")
 
+    async def _process_backfills(self) -> None:
+        """Execute persisted unfinished targets whose scheduled time has arrived (including after a restart)."""
+        now_ms = int(_now_utc().timestamp() * 1000)
+        store_now = getattr(self.store, "_now", None)
+        if callable(store_now):
+            try:
+                now_ms = int(store_now())
+            except Exception:  # noqa: BLE001
+                pass
+        now_dt = datetime.fromtimestamp(now_ms / 1000, tz=UTC).astimezone(ZoneInfo("Asia/Shanghai"))
+        for target in await asyncio.to_thread(self.store.pending_backfills, now_ms):
+            ws = target["workspaceId"]
+            try:
+                recipe = self.recipe(ws, target["recipeId"])
+            except DomainError:
+                await asyncio.to_thread(self.store.drop_backfill, ws, target["bindingId"], target["revision"],
+                                        target["sessionDate"], reason="unknown_recipe")
+                continue
+            day = date.fromisoformat(target["sessionDate"])
+            today = now_dt.date()
+            if day > today:
+                continue
+            source = self.source(ws)
+            # Keep chasing only the most recent five trading days; older targets remain manual.
+            try:
+                gap_days = await source.trading_days_between(recipe.calendar_id, day, today)
+            except Exception:  # noqa: BLE001
+                gap_days = []
+            if len(gap_days) >= 5 and day < today:
+                await asyncio.to_thread(self.store.drop_backfill, ws, target["bindingId"], target["revision"],
+                                        target["sessionDate"], reason="beyond_5_trading_days")
+                continue
+            latest_job = await asyncio.to_thread(self.store.latest_forward_job, ws, target["bindingId"],
+                                                 target["revision"], target["sessionDate"])
+            if latest_job and latest_job["state"] in {"queued", "running"}:
+                continue
+            # Avoid duplicate downloads: an active related download already covers this gap.
+            try:
+                active_download = await self._has_related_active_download(source, recipe, day)
+            except Exception:  # noqa: BLE001
+                active_download = False
+            if active_download:
+                await asyncio.to_thread(
+                    self.store.upsert_backfill, ws, target["bindingId"], target["revision"], recipe.recipe_id,
+                    target["sessionDate"], missing_stocks=target.get("missingStocks") or [],
+                    fields=target.get("fields") or {}, next_at_ms=now_ms + POLL_SECONDS * 1000,
+                    last_error="行情下载仍在进行中，完成后继续核验", last_error_code="download_in_progress")
+                continue
+            request_preview = build_fetch_request(recipe, day, target.get("missingStocks") or [])
+            download_key = content_digest(request_preview)
+            fetch_result = await fetch_missing(source, recipe, day, target.get("missingStocks") or [])
+            if fetch_result.get("ok"):
+                next_ms = schedule_ms(day, now_dt)
+                await asyncio.to_thread(
+                    self.store.upsert_backfill, ws, target["bindingId"], target["revision"], recipe.recipe_id,
+                    target["sessionDate"], missing_stocks=target.get("missingStocks") or [],
+                    fields=target.get("fields") or {}, next_at_ms=next_ms, last_error=None,
+                    last_error_code=None, attempts_delta=1, download_key=download_key,
+                    last_job_id=fetch_result.get("jobId"))
+                try:
+                    await asyncio.to_thread(
+                        self.store.enqueue, ws, uuid.uuid4().hex, target["bindingId"], target["revision"],
+                        "forward", target["sessionDate"],
+                        {"recipeId": recipe.recipe_id, "manual": True, "backfill": True})
+                    self.wake()
+                except DomainError as error:
+                    if error.code not in {"job_busy", "conflict"}:
+                        raise
+            else:
+                next_ms = schedule_ms(day, now_dt)
+                await asyncio.to_thread(
+                    self.store.upsert_backfill, ws, target["bindingId"], target["revision"], recipe.recipe_id,
+                    target["sessionDate"], missing_stocks=target.get("missingStocks") or [],
+                    fields=target.get("fields") or {}, next_at_ms=next_ms,
+                    last_error=fetch_result.get("message"), last_error_code=fetch_result.get("code"),
+                    attempts_delta=1, download_key=download_key)
+
+    async def _has_related_active_download(self, source, recipe: DailyWatchRecipe, day: date) -> bool:
+        from .forward import _read_download_jobs
+        try:
+            jobs = await _read_download_jobs(source)
+        except Exception:  # noqa: BLE001
+            return False
+        active = {"queued", "running", "waiting"}
+        for job in jobs:
+            if not isinstance(job, dict) or str(job.get("state") or "") not in active:
+                continue
+            request = job.get("request") or {}
+            targets = request.get("targets") or []
+            for target in targets if isinstance(targets, (list, tuple)) else []:
+                if not isinstance(target, dict):
+                    continue
+                idx = target.get("index")
+                symbol = idx.get("symbol") if isinstance(idx, dict) else (idx if isinstance(idx, str) else None)
+                if symbol == recipe.index_symbol:
+                    return True
+            if not targets and str(job.get("market") or recipe.market) == recipe.market:
+                return True
+        return False
+
     async def schedule(self) -> None:
-        """After close, once the market's own record shows today's batch complete, queue one forward run per
-        enabled strategy. The job table is the watermark: a day runs once, whatever order polls arrive in."""
+        """Run due backfills, then queue one automatic forward run per enabled strategy after today's close."""
+        await self._process_backfills()
         for ws, binding, revision, recipe_id in await asyncio.to_thread(self.store.enabled):
             recipe = RECIPES.get(recipe_id)
             if recipe is None:
-                continue
-            today = _local_date(recipe.timezone).isoformat()
-            if await asyncio.to_thread(self.store.already_ran, ws, binding, revision, today):
-                continue
-            from .forward import forward_ready, forward_session
-            session = await forward_session(self.source(ws), recipe_id)
-            if session.get("status") != "ready" or session.get("sessionDate") != today:
-                continue
-            ready = await forward_ready(self.source(ws), recipe_id)
-            if ready.get("status") != "ready":
+                recipe = self.store.get_custom_recipe(ws, recipe_id)
+            if recipe is None:
                 continue
             try:
-                await asyncio.to_thread(self.store.enqueue, ws, uuid.uuid4().hex, binding, revision, "forward",
-                                        today, {"recipeId": recipe_id})
+                today_dt = _now_utc().astimezone(ZoneInfo(recipe.timezone))
+                today = _local_date(recipe.timezone).isoformat()
+                from .forward import forward_session
+                session = await forward_session(self.source(ws), recipe_id, target_date=date.fromisoformat(today), recipe=recipe)
+                self.states[f"{ws}:{binding}"] = {
+                    "session": session.get("status"), "sessionDate": session.get("sessionDate"),
+                    "today": today, "checkedAt": today_dt.isoformat(timespec="seconds"),
+                    "nextCheckAt": (today_dt + timedelta(seconds=POLL_SECONDS)).isoformat(timespec="seconds"),
+                }
+                if session.get("status") != "ready" or session.get("sessionDate") != today:
+                    continue
+                if await asyncio.to_thread(self.store.already_ran, ws, binding, revision, today):
+                    continue
+                pending = await asyncio.to_thread(self.store.get_backfill, ws, binding, revision, today)
+                if pending and pending.get("state") == "pending":
+                    continue
+                try:
+                    await asyncio.to_thread(self.store.enqueue, ws, uuid.uuid4().hex, binding, revision,
+                                            "forward", today, {"recipeId": recipe_id})
+                except DomainError as error:
+                    if error.code not in {"job_busy", "conflict"}:
+                        raise
             except DomainError as error:
-                if error.code != "job_busy":
-                    raise
+                if error.code in {"calendar_unknown"}:
+                    today_dt = _now_utc().astimezone(ZoneInfo(recipe.timezone))
+                    self.states[f"{ws}:{binding}"] = {
+                        "session": "calendar_unknown", "sessionDate": None, "today": today_dt.date().isoformat(),
+                        "checkedAt": today_dt.isoformat(timespec="seconds"),
+                        "nextCheckAt": (today_dt + timedelta(seconds=POLL_SECONDS)).isoformat(timespec="seconds"),
+                    }
+                    continue
+                raise
+        self._last_schedule_ms = int(datetime.now(UTC).timestamp() * 1000)
 
     async def run(self) -> None:
         while True:
+            # Clear BEFORE claiming/scheduling so a wake() arriving during work is never lost.
+            self.wakeup.clear()
             try:
-                while True:
+                await self.schedule()
+                processed = 0
+                while processed < 20:
                     claimed = await asyncio.to_thread(self.store.claim)
                     if claimed is None:
                         break
+                    processed += 1
                     await self.execute(*claimed)
-                await self.schedule()
+                if processed >= 20:
+                    # Give the scheduler a chance even under a continuous queue.
+                    continue
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - a bad poll must not stop later days
                 log.exception("Scheduler tick failed")
-            self.wakeup.clear()
+            if self.wakeup.is_set():
+                continue
             try:
                 await asyncio.wait_for(self.wakeup.wait(), POLL_SECONDS)
             except TimeoutError:
@@ -203,14 +496,80 @@ class Desk:
 
 def dashboard(desk: Desk, ws: str) -> dict:
     data = desk.store.dashboard(ws)
+    now_local = datetime.now(ZoneInfo("Asia/Shanghai"))
     today = _local_date("Asia/Shanghai").isoformat()
     data["today"] = today
     # Lightweight read-only default for replay forms: newest published watch snapshot date, else today.
     # Never triggers market.fetch, provider calls or a full-universe scan.
     data["suggestedReplayDate"] = desk.store.latest_watch_session_date(ws) or today
-    data["now"] = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+    data["now"] = now_local.isoformat(timespec="seconds")
+    data["nextCheckAt"] = (now_local + timedelta(seconds=POLL_SECONDS)).isoformat(timespec="seconds")
+    states = {k.split(":", 1)[1]: v for k, v in getattr(desk, "states", {}).items() if k.startswith(ws + ":")}
+    data["workStates"] = states
     data["continuous"] = continuous_preflight()
     return data
+
+
+def _recipe_response(store: DeskStore, ws: str, recipe: DailyWatchRecipe, *, template_id: str | None = None,
+                     custom: bool | None = None) -> dict:
+    meta = store.get_custom_recipe_meta(ws, recipe.recipe_id) if hasattr(store, "get_custom_recipe_meta") else None
+    is_custom = bool(meta) if custom is None else custom
+    spec = recipe.specification()
+    return {
+        **spec, **recipe.identity(),
+        "bindingId": watch_config(ws, recipe).binding_id,
+        "custom": is_custom,
+        "templateId": (meta or {}).get("template_id") or template_id or recipe.recipe_id,
+        "customVersion": (meta or {}).get("version"),
+        "factor": {**spec["factor"], "turnoverLog": recipe.turnover_log, "skipBars": recipe.factor_skip_bars},
+    }
+
+
+async def _preview_recipe(desk: Desk, ws: str, recipe: DailyWatchRecipe, requested_day: str | None) -> dict:
+    from .forward import forward_session, forward_target
+    source = desk.source(ws)
+    if requested_day:
+        try:
+            day = date.fromisoformat(requested_day)
+        except ValueError:
+            raise DomainError(code="invalid_input", message=t("sessionDate must be YYYY-MM-DD.")) from None
+        session = await forward_session(source, recipe.recipe_id, target_date=day, recipe=recipe)
+    else:
+        target = await forward_target(source, recipe.recipe_id, recipe=recipe)
+        if target.get("status") != "ready" or not target.get("sessionDate"):
+            return {"status": "blocked", "blockingCodes": [f"session_{target.get('status')}"],
+                    "message": "暂无可用收盘交易日，请稍后再试。", "payload": None, "sessionDate": None}
+        day = date.fromisoformat(str(target["sessionDate"]))
+        session = target
+    if session.get("status") != "ready":
+        return {"status": "blocked", "blockingCodes": [f"session_{session.get('status')}"],
+                "message": "该交易日尚未收盘或不是交易日。", "payload": None, "sessionDate": day.isoformat()}
+    bundle = await source.collect(recipe, day)
+    verdict: ReadinessVerdict = await asyncio.to_thread(
+        evaluate_watch_readiness, bundle, recipe, allow_tentative=True,
+    )
+    if not verdict.ready:
+        return {"status": "blocked", "blockingCodes": list(verdict.blocking_codes),
+                "message": "；".join(str(r.get("message")) for r in verdict.blocking_reasons)[:300],
+                "missingStocks": list(verdict.missing_stocks), "sessionDate": day.isoformat(), "payload": None}
+    computation = await asyncio.to_thread(compute_daily_watch, bundle, recipe, readiness=verdict,
+                                          allow_tentative=True)
+    comparison = compare_watch_snapshots(None, {
+        "workspaceId": ws, "bindingId": watch_config(ws, recipe).binding_id,
+        "bindingRevision": 0, "market": recipe.market, "channel": "watch", "mode": "replay",
+        "validity": "historical", "outcome": computation.outcome.value, "recipeId": recipe.recipe_id,
+        "recipeDigest": recipe.digest(),
+    })
+    observed = datetime.now(ZoneInfo(recipe.timezone)).isoformat(timespec="seconds")
+    payload = build_watch_payload(
+        workspace_id=ws, binding_id=watch_config(ws, recipe).binding_id, binding_revision=0,
+        recipe=recipe, computation=computation, comparison=comparison, mode=Mode.REPLAY,
+        observed_at=observed, input_manifest_id=None,
+        next_backfill_at=None, realtime=False,
+    )
+    return {"status": "ready", "sessionDate": day.isoformat(), "payload": payload,
+            "tentative": verdict.tentative, "missingStocks": list(verdict.missing_stocks),
+            "completeCount": verdict.complete_count if verdict.tentative else verdict.universe_count}
 
 
 def routes(desk: Desk, probe=None):
@@ -220,7 +579,7 @@ def routes(desk: Desk, probe=None):
     app = FastAPI()
 
     async def body(request: Request) -> dict:
-        value = await request.json() if request.method == "POST" else dict(request.query_params)
+        value = await request.json() if request.method in {"POST", "PUT", "PATCH"} else dict(request.query_params)
         if not isinstance(value, dict):
             raise DomainError(code="invalid_input", message=t("Expected a JSON object."))
         return value
@@ -280,7 +639,7 @@ def routes(desk: Desk, probe=None):
     @app.post("/runs")
     async def post_runs(request: Request):
         async def start(ws, data):
-            recipe = get_recipe(text(data.get("recipeId"), "recipeId"))
+            recipe = await asyncio.to_thread(desk.recipe, ws, text(data.get("recipeId"), "recipeId"))
             mode = data.get("mode")
             if mode not in {"replay", "forward"}:
                 raise DomainError(code="invalid_input", message=t("mode must be replay or forward."))
@@ -288,17 +647,36 @@ def routes(desk: Desk, probe=None):
             revision = await asyncio.to_thread(ensure_watch_binding, store, ws, recipe)
             binding = watch_config(ws, recipe).binding_id
             if mode == "forward":
-                current = store.get_binding(ws, binding)
-                if current["activeRevision"] is None or not _verified_revision(store, ws, binding, revision):
+                if not _verified_revision(store, ws, binding, revision):
                     raise DomainError(code="revision_unverified",
                                       message=t("Run a historical replay successfully before the live daily run."))
+            auto_date = bool(data.get("autoDate")) or (mode == "replay" and not data.get("sessionDate"))
             day = data.get("sessionDate")
-            day = text(day, "sessionDate") if mode == "replay" and day else _local_date(recipe.timezone).isoformat()
-            try:
-                date.fromisoformat(day)
-            except ValueError:
-                raise DomainError(code="invalid_input", message=t("sessionDate must be YYYY-MM-DD.")) from None
-            job = await need(store.enqueue, ws, request_id, binding, revision, mode, day, {"recipeId": recipe.recipe_id})
+            if mode == "forward" and not day:
+                from .forward import forward_target
+                try:
+                    target = await forward_target(desk.source(ws), recipe.recipe_id, recipe=recipe)
+                except Exception:  # noqa: BLE001 - explicit date may still be supplied next time
+                    target = {"status": "calendar_unknown", "sessionDate": None}
+                if target.get("status") == "ready" and target.get("sessionDate"):
+                    day = target["sessionDate"]
+                else:
+                    raise DomainError(code=f"session_{target.get('status') or 'closed'}",
+                                      message="当前不是可运行交易日或行情尚未收盘，稍后会自动检查。")
+            if day:
+                day = text(day, "sessionDate")
+                try:
+                    date.fromisoformat(day)
+                except ValueError:
+                    raise DomainError(code="invalid_input", message=t("sessionDate must be YYYY-MM-DD.")) from None
+            else:
+                day = _local_date(recipe.timezone).isoformat()
+            payload_request = {"recipeId": recipe.recipe_id}
+            if mode == "forward":
+                payload_request["manual"] = True
+            if auto_date:
+                payload_request["autoDate"] = True
+            job = await need(store.enqueue, ws, request_id, binding, revision, mode, day, payload_request)
             desk.wake()
             return job
         return await handle(request, start)
@@ -307,7 +685,9 @@ def routes(desk: Desk, probe=None):
     async def post_cancel(request: Request):
         job_id = text(request.path_params["job_id"], "id")
         async def read(ws, _):
-            return await need(store.cancel, ws, job_id)
+            job = await need(store.cancel, ws, job_id)
+            desk.cancel_job(job_id)
+            return job
         return await handle(request, read)
 
     def activation(ws: str, data: dict, binding: str, state: Activation):
@@ -317,8 +697,8 @@ def routes(desk: Desk, probe=None):
             if not _verified_revision(store, ws, binding, revision):
                 raise DomainError(code="revision_unverified",
                                   message=t("This strategy has no successful replay yet; run one first."))
-            if current["activeRevision"] is None:
-                store.activate_revision(ws, binding, revision, expected_active_revision=None)
+            if current["activeRevision"] != revision:
+                store.activate_revision(ws, binding, revision, expected_active_revision=current["activeRevision"])
         store.set_activation(ws, binding, current["currentRevision"], state)
         return _binding(store, ws, binding)
 
@@ -336,6 +716,112 @@ def routes(desk: Desk, probe=None):
 
         async def call(ws, data):
             return await need(activation, ws, data, binding, Activation.PAUSED)
+        return await handle(request, call)
+
+    @app.get("/recipes")
+    async def get_recipes(request: Request):
+        async def call(ws, _):
+            return {"templates": await need(template_catalog),
+                    "items": [_recipe_response(store, ws, r) for r in [*RECIPES.values(), *store.list_custom_recipes(ws)]]}
+        return await handle(request, call)
+
+    @app.get("/recipes/templates")
+    async def get_recipe_templates(request: Request):
+        async def call(_ws, _):
+            return {"items": await need(template_catalog)}
+        return await handle(request, call)
+
+    @app.post("/recipes")
+    async def post_recipe(request: Request):
+        async def call(ws, data):
+            template_id = text(data.get("templateId"), "templateId")
+            template = await asyncio.to_thread(desk.recipe, ws, template_id)
+            recipe_id = new_custom_recipe_id()
+            recipe = await need(build_custom_recipe, template_id, recipe_id=recipe_id,
+                                recipe_version="1.0.0", name=data.get("name"), overrides=data.get("overrides") or {},
+                                source=template)
+            await need(store.save_custom_recipe, ws, recipe, template_id=template_id)
+            await need(ensure_watch_binding, store, ws, recipe)
+            return _recipe_response(store, ws, recipe, template_id=template_id, custom=True)
+        return await handle(request, call)
+
+    @app.post("/recipes/preview")
+    async def post_recipe_preview(request: Request):
+        async def call(ws, data):
+            session_day = data.get("sessionDate")
+            if data.get("recipeId") and not data.get("templateId"):
+                source_recipe = await asyncio.to_thread(desk.recipe, ws, text(data.get("recipeId"), "recipeId"))
+            else:
+                template_id = text(data.get("templateId"), "templateId")
+                source_recipe = await asyncio.to_thread(desk.recipe, ws, template_id)
+            recipe = await need(
+                build_custom_recipe,
+                data.get("templateId") or source_recipe.recipe_id,
+                recipe_id=new_custom_recipe_id(), recipe_version="preview",
+                name=data.get("name") or source_recipe.strategy_name,
+                overrides=data.get("overrides") or {}, source=source_recipe,
+            )
+            return await _preview_recipe(desk, ws, recipe, session_day if isinstance(session_day, str) and session_day else None)
+        return await handle(request, call)
+
+    @app.put("/recipes/{recipe_id}")
+    @app.post("/recipes/{recipe_id}")
+    async def put_recipe(request: Request):
+        recipe_id = text(request.path_params["recipe_id"], "id")
+        async def call(ws, data):
+            existing = await need(store.get_custom_recipe, ws, recipe_id)
+            if existing is None:
+                raise DomainError(code="not_found", message=t("Custom strategy not found or is read-only."),
+                                  details={"recipeId": recipe_id})
+            overrides = {
+                "indexSymbol": existing.index_symbol,
+                "lookbackWindow": existing.lookback_window,
+                "topN": existing.top_n,
+            }
+            if existing.factor_kind == "momentum_skip":
+                overrides["skipBars"] = existing.factor_skip_bars
+            if existing.turnover_window is not None:
+                overrides["turnoverWindow"] = existing.turnover_window
+            supplied = data.get("overrides") or {}
+            if not isinstance(supplied, dict):
+                raise DomainError(code="invalid_input", message="overrides must be an object")
+            overrides.update(supplied)
+            new_version = next_custom_version(existing.recipe_version)
+            recipe = await need(build_custom_recipe, existing.recipe_id, recipe_id=existing.recipe_id,
+                                recipe_version=new_version,
+                                name=data.get("name") or existing.strategy_name,
+                                overrides=overrides, source=existing)
+            meta = await need(store.get_custom_recipe_meta, ws, recipe_id)
+            await need(store.save_custom_recipe, ws, recipe, template_id=(meta or {}).get("template_id"))
+            revision = await need(ensure_watch_binding, store, ws, recipe)
+            return {**_recipe_response(store, ws, recipe, template_id=(meta or {}).get("template_id"), custom=True),
+                    "bindingRevision": revision}
+        return await handle(request, call)
+
+    @app.post("/recipes/{recipe_id}/copy")
+    async def post_recipe_copy(request: Request):
+        recipe_id = text(request.path_params["recipe_id"], "id")
+        async def call(ws, data):
+            source_recipe = await asyncio.to_thread(desk.recipe, ws, recipe_id)
+            overrides = {
+                "indexSymbol": source_recipe.index_symbol,
+                "lookbackWindow": source_recipe.lookback_window,
+                "topN": source_recipe.top_n,
+            }
+            if source_recipe.factor_kind == "momentum_skip":
+                overrides["skipBars"] = source_recipe.factor_skip_bars
+            if source_recipe.turnover_window is not None:
+                overrides["turnoverWindow"] = source_recipe.turnover_window
+            overrides.update(data.get("overrides") or {})
+            new_id = new_custom_recipe_id()
+            name = data.get("name") or f"{source_recipe.strategy_name} 副本"
+            recipe = await need(build_custom_recipe, source_recipe.recipe_id, recipe_id=new_id,
+                                recipe_version="1.0.0", name=name, overrides=overrides, source=source_recipe)
+            template_id = recipe_id if recipe_id in RECIPES else (
+                (await need(store.get_custom_recipe_meta, ws, recipe_id) or {}).get("template_id") or recipe_id)
+            await need(store.save_custom_recipe, ws, recipe, template_id=template_id)
+            await need(ensure_watch_binding, store, ws, recipe)
+            return _recipe_response(store, ws, recipe, template_id=template_id, custom=True)
         return await handle(request, call)
 
     @app.get("/sources")
@@ -432,10 +918,8 @@ def _research_filters(data: dict) -> dict:
 
 
 def _verified_revision(store: DeskStore, ws: str, binding: str, revision: int) -> bool:
-    found = store.get_binding(ws, binding)
     row = store.get_revision_config(ws, binding, revision)
-    return bool(row["verifiedAtMs"] and (row["validation"] or {}).get("parity") == "passed"
-                and (found["activeRevision"] in {None, revision}))
+    return bool(row["verifiedAtMs"] and (row["validation"] or {}).get("parity") == "passed")
 
 
 def _binding(store: DeskStore, ws: str, binding: str) -> dict:

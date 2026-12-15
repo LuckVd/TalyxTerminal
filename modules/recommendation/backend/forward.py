@@ -17,12 +17,15 @@ Strictly separated from ``watch.run_watch_day_async`` (historical replay/backfil
 from __future__ import annotations
 
 import asyncio
+import inspect
+import os
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from talyx_sdk.i18n import t
 
+from .backfill import next_backfill_iso
 from .domain import (
     SUSPENSION_EVIDENCE_SOURCES,
     Channel,
@@ -119,97 +122,160 @@ async def _calendar_window(source: Any, recipe: DailyWatchRecipe, *, start: date
     return await reader(recipe.calendar_id, start, end)
 
 
-async def forward_session(source, recipe_id: str) -> dict:
-    """Evaluate today's exchange session in ``recipe.timezone``.
+async def _next_open_after(source: Any, recipe: DailyWatchRecipe, day: date,
+                           day_close: datetime) -> datetime:
+    """Next verified trading session open strictly after ``day`` (fallback: next calendar day 09:00 local)."""
+    zone = ZoneInfo(recipe.timezone)
+    next_open: datetime | None = None
+    try:
+        cal = await _calendar_window(source, recipe, start=day + timedelta(days=1),
+                                     end=day + timedelta(days=_NEXT_SESSION_LOOKAHEAD_DAYS))
+        if isinstance(cal, dict) and cal.get("evidence") == "verified" \
+                and isinstance(cal.get("sessions"), (list, tuple)):
+            guarded = sorted(
+                (s for s in cal["sessions"] if isinstance(s, dict)
+                 and str(s.get("date") or "") > day.isoformat()),
+                key=lambda s: str(s.get("date") or ""),
+            )
+            future = next((s for s in guarded if str(s.get("date") or "") > day.isoformat()), None)
+            if future is not None:
+                parsed = _parse_moment(future.get("open"), zone)
+                if parsed is not None and parsed[0] > day_close:
+                    next_open = parsed[0]
+    except DomainError as exc:
+        if exc.code != "calendar_unknown":
+            raise
+    except Exception:  # noqa: BLE001 - fallback deadline is safe
+        next_open = None
+    if next_open is not None:
+        return next_open
+    tomorrow = day + timedelta(days=1)
+    return datetime(tomorrow.year, tomorrow.month, tomorrow.day, _FALLBACK_VALID_UNTIL_HOUR,
+                    _FALLBACK_VALID_UNTIL_MINUTE, 0, tzinfo=zone)
+
+
+def _calendar_verified(calendar: Any, recipe: DailyWatchRecipe, day_iso: str) -> bool:
+    return _is_verified_calendar_for_day(calendar, recipe, day_iso)
+
+
+async def _session_for_day(source: Any, recipe: DailyWatchRecipe, day: date) -> dict:
+    """Evaluate one explicit exchange day against the verified calendar and the current local clock."""
+    zone = ZoneInfo(recipe.timezone)
+    now_local = _now_utc().astimezone(zone)
+    day_iso = day.isoformat()
+    unknown = {"sessionDate": None, "status": "calendar_unknown", "closeAt": None, "validUntil": None}
+    try:
+        calendar = await _calendar_window(source, recipe, start=day, end=day)
+    except DomainError as exc:
+        if exc.code == "calendar_unknown":
+            return unknown
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise DomainError(code="calendar_unknown", message="exchange calendar could not be read",
+                          details={"calendarId": recipe.calendar_id, "reason": type(exc).__name__}) from exc
+    if not _calendar_verified(calendar, recipe, day_iso):
+        return unknown
+    sessions = sorted((s for s in calendar.get("sessions") or [] if isinstance(s, dict)),
+                      key=lambda s: str(s.get("date") or ""))
+    session_row = next((s for s in sessions if str(s.get("date") or "") == day_iso), None)
+    if session_row is None:
+        return {"sessionDate": None, "status": "closed", "closeAt": None, "validUntil": None}
+    parsed_close = _parse_moment(session_row.get("close"), zone)
+    if parsed_close is None or parsed_close[0].date() != day:
+        return unknown
+    close_local = parsed_close[0]
+    close_iso = close_local.isoformat()
+    if now_local < close_local:
+        return {"sessionDate": day_iso, "status": "waiting_market", "closeAt": close_iso, "validUntil": None}
+    valid_until = await _next_open_after(source, recipe, day, close_local)
+    return {"sessionDate": day_iso, "status": "ready", "closeAt": close_iso,
+            "validUntil": valid_until.isoformat()}
+
+
+async def forward_session(source, recipe_id: str, target_date: date | None = None,
+                          recipe: DailyWatchRecipe | None = None) -> dict:
+    """Evaluate today's (or one explicit day's) exchange session in ``recipe.timezone``.
 
     Returns ``{sessionDate, status, closeAt, validUntil}`` where ``status`` is one of
     ``'ready'``, ``'closed'``, ``'waiting_market'``, or ``'calendar_unknown'``. All returned ISO
     timestamps carry the recipe timezone offset (e.g. ``+08:00`` for XSHG).
     """
-    recipe = get_recipe(recipe_id)
-    zone = ZoneInfo(recipe.timezone)
+    resolved = recipe or get_recipe(recipe_id)
+    if target_date is not None:
+        return await _session_for_day(source, resolved, target_date)
+    zone = ZoneInfo(resolved.timezone)
     now_local = _now_utc().astimezone(zone)
     today = now_local.date()
-    today_iso = today.isoformat()
-    unknown = {"sessionDate": None, "status": "calendar_unknown", "closeAt": None, "validUntil": None}
+    return await _session_for_day(source, resolved, today)
 
+
+async def forward_target(source, recipe_id: str, recipe: DailyWatchRecipe | None = None) -> dict:
+    """The actual target date for a manual/watch run: the most recent verified closed trading session.
+
+    Intraday (before today's close) or on a weekend/holiday this returns the previous closed trading session, so a
+    user can still look at the most recent close list; ``realtime`` is true only when the target is today's session
+    and still before the next trading day's open.
+    """
+    resolved = recipe or get_recipe(recipe_id)
+    zone = ZoneInfo(resolved.timezone)
+    now_local = _now_utc().astimezone(zone)
+    today = now_local.date()
+    lookback_start = today - timedelta(days=45)
+    unknown = {"sessionDate": None, "status": "calendar_unknown", "closeAt": None,
+               "validUntil": None, "realtime": False, "isLatestClosed": False}
     try:
-        calendar = await _calendar_window(source, recipe, start=today, end=today)
+        calendar = await _calendar_window(source, resolved, start=lookback_start, end=today)
     except DomainError as exc:
         if exc.code == "calendar_unknown":
             return unknown
         raise
-    except Exception as exc:  # noqa: BLE001 - unreadable calendar has no verified evidence
-        raise DomainError(
-            code="calendar_unknown",
-            message="exchange calendar could not be read",
-            details={"calendarId": recipe.calendar_id, "reason": type(exc).__name__},
-        ) from exc
-
-    if not _is_verified_calendar_for_day(calendar, recipe, today_iso):
+    except Exception as exc:  # noqa: BLE001
+        raise DomainError(code="calendar_unknown", message="exchange calendar could not be read",
+                          details={"calendarId": resolved.calendar_id, "reason": type(exc).__name__}) from exc
+    if not isinstance(calendar, dict) or calendar.get("evidence") != "verified":
         return unknown
-
-    sessions = sorted(
-        (s for s in calendar["sessions"] if isinstance(s, dict)),
-        key=lambda s: str(s.get("date") or ""),
-    )
-    today_session = next((s for s in sessions if str(s.get("date") or "") == today_iso), None)
-    if today_session is None:
-        return {"sessionDate": None, "status": "closed", "closeAt": None, "validUntil": None}
-
-    parsed_close = _parse_moment(today_session.get("close"), zone)
-    if parsed_close is None:
+    if calendar.get("calendarId") is not None and str(calendar.get("calendarId")) != resolved.calendar_id:
         return unknown
-    close_local, _ = parsed_close
-    if close_local.date() != today:
+    covered_until = _parse_iso_date_strict(str(calendar.get("coveredUntil") or "")[:10])
+    if covered_until is None or covered_until < today.isoformat():
         return unknown
-
-    close_iso = close_local.isoformat()
-    if now_local < close_local:
-        return {"sessionDate": today_iso, "status": "waiting_market", "closeAt": close_iso, "validUntil": None}
-
-    # Determine validUntil: next verified trading session open when available, else tomorrow 09:00 local.
-    next_open: datetime | None = None
-    next_session = next((s for s in sessions if str(s.get("date") or "") > today_iso), None)
-    if next_session is None:
-        covered_until_str = _parse_iso_date_strict(str(calendar.get("coveredUntil") or "")[:10])
-        if covered_until_str is not None and covered_until_str > today_iso:
-            next_start = today + timedelta(days=1)
-            next_end = min(date.fromisoformat(covered_until_str), today + timedelta(days=_NEXT_SESSION_LOOKAHEAD_DAYS))
-            if next_end >= next_start:
-                try:
-                    future_cal = await _calendar_window(source, recipe, start=next_start, end=next_end)
-                    if (
-                        isinstance(future_cal, dict)
-                        and future_cal.get("evidence") == "verified"
-                        and isinstance(future_cal.get("sessions"), (list, tuple))
-                    ):
-                        future_sessions = sorted(
-                            (s for s in future_cal["sessions"] if isinstance(s, dict)),
-                            key=lambda s: str(s.get("date") or ""),
-                        )
-                        next_session = next((s for s in future_sessions if str(s.get("date") or "") > today_iso), None)
-                except DomainError as exc:
-                    if exc.code != "calendar_unknown":
-                        raise
-
-    if next_session is not None:
-        parsed_open = _parse_moment(next_session.get("open"), zone)
-        if parsed_open is not None and parsed_open[0] > close_local:
-            next_open = parsed_open[0]
-
-    tomorrow = today + timedelta(days=1)
-    fallback_until = datetime(
-        tomorrow.year, tomorrow.month, tomorrow.day,
-        _FALLBACK_VALID_UNTIL_HOUR, _FALLBACK_VALID_UNTIL_MINUTE, 0,
-        tzinfo=zone,
-    )
-    valid_until = next_open if next_open is not None else fallback_until
+    covered_from = _parse_iso_date_strict(str(calendar.get("coveredFrom") or "")[:10]) if calendar.get("coveredFrom") else None
+    if covered_from is not None and covered_from > lookback_start.isoformat():
+        # The verified calendar does not cover the lookback window; still use what is covered.
+        lookback_start = covered_from
+    sessions = sorted((s for s in calendar.get("sessions") or [] if isinstance(s, dict)),
+                      key=lambda s: str(s.get("date") or ""))
+    today_row = next((s for s in sessions if str(s.get("date") or "") == today.isoformat()), None)
+    today_close = _parse_moment(today_row.get("close"), zone) if today_row else None
+    today_closed = bool(today_close and now_local >= today_close[0])
+    candidates: list[tuple[str, datetime]] = []
+    for row in sessions:
+        day_iso = str(row.get("date") or "")
+        if day_iso > today.isoformat():
+            continue
+        parsed_close = _parse_moment(row.get("close"), zone)
+        if parsed_close is None:
+            continue
+        if now_local >= parsed_close[0]:
+            candidates.append((day_iso, parsed_close[0]))
+    if not candidates:
+        if today_row is not None:
+            close_iso = today_close[0].isoformat() if today_close else None
+            return {"sessionDate": today.isoformat(), "status": "waiting_market", "closeAt": close_iso,
+                    "validUntil": None, "realtime": False, "isLatestClosed": False}
+        return {"sessionDate": None, "status": "closed", "closeAt": None, "validUntil": None,
+                "realtime": False, "isLatestClosed": False}
+    chosen_day_iso, close_local = candidates[-1]
+    chosen_day = date.fromisoformat(chosen_day_iso)
+    valid_until = await _next_open_after(source, resolved, chosen_day, close_local)
+    realtime = bool(chosen_day == today and today_closed and now_local < valid_until)
     return {
-        "sessionDate": today_iso,
+        "sessionDate": chosen_day_iso,
         "status": "ready",
-        "closeAt": close_iso,
+        "closeAt": close_local.isoformat(),
         "validUntil": valid_until.isoformat(),
+        "realtime": realtime,
+        "isLatestClosed": True,
     }
 
 
@@ -319,16 +385,37 @@ def _is_index_job(job: dict[str, Any], recipe: DailyWatchRecipe) -> bool:
     return _index_target_symbol(targets[0], recipe.market) == recipe.index_symbol
 
 
+def _job_target_index_symbols(job: dict[str, Any], recipe: DailyWatchRecipe) -> list[str]:
+    request = job.get("request")
+    if not isinstance(request, dict):
+        return []
+    targets = request.get("targets")
+    if not isinstance(targets, (list, tuple)):
+        return []
+    out: list[str] = []
+    for target in targets:
+        symbol = _index_target_symbol(target, recipe.market)
+        if symbol:
+            out.append(symbol)
+    return out
+
+
 def _active_job_conflicts(job: dict[str, Any], recipe: DailyWatchRecipe) -> bool:
+    """An active download for the same index (or an ambiguous single/multi-target CN job) blocks a fast receipt."""
     if str(job.get("state") or "") not in _ACTIVE_DOWNLOAD_STATES:
         return False
     request = job.get("request")
     if not isinstance(request, dict):
         return True
-    target_count = request.get("targetCount")
-    if isinstance(target_count, bool) or not isinstance(target_count, int) or target_count != 1:
+    targets = request.get("targets")
+    if not isinstance(targets, (list, tuple)) or not targets:
         return True
-    return _is_index_job(job, recipe)
+    symbols = _job_target_index_symbols(job, recipe)
+    if symbols:
+        return recipe.index_symbol in symbols
+    # A symbol-level active fetch cannot be proven unrelated to our constituents; treat same-market active jobs
+    # conservatively as in progress.
+    return str(job.get("market") or recipe.market) == recipe.market
 
 
 def _evaluate_receipt(
@@ -339,114 +426,99 @@ def _evaluate_receipt(
     session_iso: str,
     close_ns: int,
 ) -> tuple[dict[str, Any] | None, tuple[str, str] | None]:
-    """Validate one ``market.downloads`` job as a strict post-close completion receipt."""
+    """Evaluate one ``market.downloads`` record as a *clue* that D's data may be present.
+
+    The receipt is deliberately not authoritative: a single-index, merged multi-index or batched/symbol-level
+    completed job that covers D with 1d bars + actions all count as a useful clue. Actual point-in-time coverage is
+    verified later by the read-only collector and readiness gate.
+    """
     if not isinstance(job, dict):
         return None, ("download_receipt_invalid", "download record is not an object")
-
     job_id = job.get("jobId")
     if not isinstance(job_id, str) or not job_id.strip():
         return None, ("download_receipt_invalid", "download record lacks a valid jobId")
-
-    created_ns = _parse_ns(job.get("createdAt"))
-    if created_ns is None:
-        return None, ("download_receipt_invalid", "download record lacks a valid nanosecond createdAt")
-    try:
-        created_local = _ns_to_local(created_ns, zone)
-    except (ValueError, OverflowError, OSError):
-        return None, ("download_receipt_invalid", "download createdAt is out of range")
-    if created_local.date().isoformat() != session_iso or created_ns < close_ns:
-        return None, ("no_post_close_download", "download was not created after today's market close")
-
+    created_raw = job.get("createdAt")
+    created_ns = _parse_ns(created_raw)
+    created_iso = None
+    if created_ns is not None:
+        try:
+            created_iso = _ns_to_local(created_ns, zone).isoformat()
+        except (ValueError, OverflowError, OSError):
+            created_iso = None
     request = job.get("request")
     if not isinstance(request, dict):
         return None, ("download_receipt_invalid", "download record lacks request metadata")
     env = request.get("environment")
     if env is not None and env != "production":
         return None, ("download_non_production", "download did not target the production environment")
-
     targets = request.get("targets")
     target_count = request.get("targetCount")
-    if (
-        not isinstance(targets, (list, tuple))
-        or len(targets) != 1
-        or isinstance(target_count, bool)
-        or not isinstance(target_count, int)
-        or target_count != 1
-    ):
-        return None, ("download_target_mismatch", "download must target solely the recipe index")
-
-    first_target = targets[0]
-    index_symbol = _index_target_symbol(first_target, recipe.market)
-    if not recipe.index_symbol or index_symbol != recipe.index_symbol:
-        return None, ("download_target_mismatch", f"download target does not match index {recipe.index_symbol}")
-
-    mem_from_day, _, mem_from_ok = _parse_bound_date_or_ns(first_target.get("membersFrom"), zone)
-    mem_until_day, _, mem_until_ok = _parse_bound_date_or_ns(first_target.get("membersUntil"), zone)
-    if not mem_from_ok or not mem_until_ok:
-        return None, ("download_range_incomplete", "download constituent window is invalid")
-    if mem_from_day is not None and mem_from_day > session_iso:
-        return None, ("download_range_incomplete", "download constituent window starts after sessionDate")
-    if mem_until_day is not None and mem_until_day < session_iso:
-        return None, ("download_range_incomplete", "download constituent window ended before sessionDate")
-
+    if not isinstance(targets, (list, tuple)) or not targets:
+        return None, ("download_target_mismatch", "download has no targets")
+    if target_count is not None and (isinstance(target_count, bool) or not isinstance(target_count, int)
+                                     or target_count != len(targets)):
+        return None, ("download_target_mismatch", "download targetCount does not match its targets")
+    matching_targets = [t for t in targets if _index_target_symbol(t, recipe.market) == recipe.index_symbol]
+    if not matching_targets:
+        # Symbol-level batched receipts are clues too when the window covers D and the kinds are right.
+        symbol_targets = [t for t in targets if isinstance(t, dict) and "instrument" in t]
+        if not symbol_targets:
+            return None, ("download_target_mismatch", f"download target does not match index {recipe.index_symbol}")
+    for target in matching_targets[:1]:
+        mem_from_day, _, mem_from_ok = _parse_bound_date_or_ns(target.get("membersFrom"), zone)
+        mem_until_day, _, mem_until_ok = _parse_bound_date_or_ns(target.get("membersUntil"), zone)
+        if not mem_from_ok or not mem_until_ok:
+            return None, ("download_range_incomplete", "download constituent window is invalid")
+        if mem_from_day is not None and mem_from_day > session_iso:
+            return None, ("download_range_incomplete", "download constituent window starts after sessionDate")
+        if mem_until_day is not None and mem_until_day < session_iso:
+            return None, ("download_range_incomplete", "download constituent window ended before sessionDate")
     kinds = _normalized_kinds(request.get("kinds"))
     if kinds is None or "bars:1d" not in kinds or "actions" not in kinds:
         return None, ("download_kinds_incomplete", "download must include both 1d bars and actions")
-
     start_day, _, start_ok = _parse_bound_date_or_ns(request.get("start"), zone)
     end_day, end_ns, end_ok = _parse_bound_date_or_ns(request.get("end"), zone)
     if not start_ok or not end_ok:
         return None, ("download_range_incomplete", "download start/end bounds are invalid")
     if start_day is not None and start_day > session_iso:
-        return None, ("download_range_incomplete", "download start is after today's session")
-    if end_ns is not None and end_ns < close_ns:
-        return None, ("download_range_incomplete", "download end is before today's close")
+        return None, ("download_range_incomplete", "download start is after the session")
     if end_day is not None and end_day < session_iso:
-        return None, ("download_range_incomplete", "download end is before today's session")
-
+        return None, ("download_range_incomplete", "download end is before the session")
+    if end_day is None and end_ns is None:
+        # Without an explicit end, use creation day >= session as a clue only.
+        if created_iso is None or created_iso[:10] < session_iso:
+            return None, ("download_range_incomplete", "download end is not stated and creation is before the session")
+    if end_ns is not None and end_ns < close_ns:
+        return None, ("download_range_incomplete", "download end is before the session close")
     state = str(job.get("state") or "")
     if state != "completed":
         return None, ("download_not_completed", f"download job state is '{state}', not 'completed'")
     if job.get("interruption") is not None or job.get("waitingFor") is not None:
         return None, ("download_not_completed", "download job carries an unresolved interruption or wait state")
-
     done, total, failed = job.get("done"), job.get("total"), job.get("failed")
-    if (
-        isinstance(done, bool) or not isinstance(done, int)
-        or isinstance(total, bool) or not isinstance(total, int)
-        or isinstance(failed, bool) or not isinstance(failed, int)
-    ):
+    if (isinstance(done, bool) or not isinstance(done, int) or isinstance(total, bool)
+            or not isinstance(total, int) or isinstance(failed, bool) or not isinstance(failed, int)):
         return None, ("download_progress_unknown", "download progress counters are missing or invalid")
     if failed != 0:
         return None, ("download_has_failures", f"download job recorded {failed} failed item(s)")
     if total <= 0 or done != total:
         return None, ("download_incomplete", f"download job finished {done}/{total} items")
-
-    expected = recipe.expected_constituent_count
-    if expected is None or expected < 1:
-        return None, ("download_universe_unknown", "recipe does not define expected_constituent_count")
-    min_items = expected * _REQUIRED_KINDS_COUNT
-    if total < min_items:
-        return None, (
-            "download_items_insufficient",
-            f"download total {total} is below the required lower bound {min_items} for {recipe.index_symbol}",
-        )
-
-    rows = job.get("rows")
-    bytes_count = job.get("bytes")
     receipt: dict[str, Any] = {
         "jobId": job_id,
         "state": state,
-        "createdAt": created_local.isoformat(),
-        "indexSymbol": index_symbol,
-        "targetCount": target_count,
+        "createdAt": created_iso,
+        "indexSymbol": (_index_target_symbol(matching_targets[0], recipe.market) if matching_targets else recipe.index_symbol) or recipe.index_symbol,
+        "targetCount": target_count if isinstance(target_count, int) else len(targets),
         "kinds": list(kinds),
         "start": start_day,
         "end": end_day,
         "done": done,
         "total": total,
         "failed": failed,
+        "clueOnly": True,
     }
+    rows = job.get("rows")
+    bytes_count = job.get("bytes")
     if isinstance(rows, int) and not isinstance(rows, bool):
         receipt["rows"] = rows
     if isinstance(bytes_count, int) and not isinstance(bytes_count, bool):
@@ -454,77 +526,51 @@ def _evaluate_receipt(
     return receipt, None
 
 
-async def forward_ready(source, recipe_id: str) -> dict:
-    """Low-cost read-only check for today's completed post-close Market download receipt.
+async def forward_ready(source, recipe_id: str, *, session_date: date | None = None,
+                        recipe: DailyWatchRecipe | None = None) -> dict:
+    """Low-cost read-only clues from public ``market.downloads`` for the target session.
 
-    Reads public ``market.downloads`` scoped to ``source.workspace`` (newest-first). Returns
-    ``{status: 'ready', receipt: {...}}`` only when every strict criterion holds; otherwise returns
-    ``{status: 'waiting_market', code, message}``. Never fabricates a ``completedAt`` timestamp.
+    Returns ``{status:'ready', receipt}`` when a completed covering download clue exists, otherwise
+    ``{status:'verify', code, message}``; the caller must still verify actual point-in-time data coverage. Only a
+    related active download yields ``waiting_market``.
     """
-    recipe = get_recipe(recipe_id)
-    session = await forward_session(source, recipe_id)
+    resolved = recipe or get_recipe(recipe_id)
+    session = await forward_session(source, recipe_id, target_date=session_date, recipe=resolved)
     if session["status"] != "ready":
         return {
             "status": "waiting_market",
             "code": f"session_{session['status']}",
             "message": t("Exchange session is not ready for a live run ({status}).", status=session["status"]),
         }
-
-    zone = ZoneInfo(recipe.timezone)
+    zone = ZoneInfo(resolved.timezone)
     session_iso = str(session["sessionDate"])
     close_ns = _parse_iso_ns_strict(session["closeAt"], field_name="closeAt")
-
     try:
         jobs = await _read_download_jobs(source)
     except DomainError as exc:
         if exc.code == "market_incomplete":
-            return {
-                "status": "waiting_market",
-                "code": "market_incomplete",
-                "message": t("The market's download records could not be read completely."),
-            }
+            return {"status": "verify", "code": "market_incomplete",
+                    "message": t("The market's download records could not be read completely.")}
         raise
-
     if not jobs:
-        return {
-            "status": "waiting_market",
-            "code": "no_download_receipt",
-            "message": t("This workspace has no market download records yet."),
-        }
-
-    # Block immediately if a matching or ambiguous download is actively writing.
+        return {"status": "verify", "code": "no_download_receipt",
+                "message": t("This workspace has no market download records yet.")}
     for job in jobs:
-        if isinstance(job, dict) and _active_job_conflicts(job, recipe):
-            return {
-                "status": "waiting_market",
-                "code": "download_in_progress",
-                "message": t("A related market download is still in progress."),
-            }
-
-    # Evaluate newest-first by createdAt (stable tie-break by original list order).
+        if isinstance(job, dict) and _active_job_conflicts(job, resolved):
+            return {"status": "waiting_market", "code": "download_in_progress",
+                    "message": t("A related market download is still in progress.")}
     indexed = list(enumerate(jobs))
     indexed.sort(key=lambda pair: (_parse_ns(pair[1].get("createdAt")) if isinstance(pair[1], dict) else -1, -pair[0]),
                  reverse=True)
-
-    matching_failure: tuple[str, str] | None = None
-    post_close_failure: tuple[str, str] | None = None
+    last_failure: tuple[str, str] | None = None
     for _, job in indexed:
-        receipt, failure = _evaluate_receipt(job, recipe, zone=zone, session_iso=session_iso, close_ns=close_ns)
+        receipt, failure = _evaluate_receipt(job, resolved, zone=zone, session_iso=session_iso, close_ns=close_ns)
         if receipt is not None:
             return {"status": "ready", "receipt": receipt}
-        if failure is not None and isinstance(job, dict):
-            created_ns = _parse_ns(job.get("createdAt"))
-            if created_ns is not None and created_ns >= close_ns:
-                if _is_index_job(job, recipe) and matching_failure is None:
-                    matching_failure = failure
-                if post_close_failure is None:
-                    post_close_failure = failure
-
-    code, message = matching_failure or post_close_failure or (
-        "no_post_close_download",
-        f"no completed post-close download receipt for {recipe.index_symbol} on {session_iso}",
-    )
-    return {"status": "waiting_market", "code": code, "message": message}
+        if failure is not None and last_failure is None:
+            last_failure = failure
+    code, message = last_failure or ("no_download_receipt", f"no completed download clue for {resolved.index_symbol} on {session_iso}")
+    return {"status": "verify", "code": code, "message": message}
 
 
 def forward_evidence_summary(result: dict[str, Any]) -> dict[str, Any]:
@@ -563,6 +609,8 @@ def _blocked_result(
     session_date: date | None,
     session: dict[str, Any] | None,
     forward_evidence: dict[str, Any] | None = None,
+    missing_stocks: list[dict[str, Any]] | None = None,
+    next_backfill_at: str | None = None,
 ) -> dict[str, Any]:
     day_iso = (
         session_date.isoformat()
@@ -610,6 +658,9 @@ def _blocked_result(
         "lastValidSnapshot": None,
         "falseExitsReported": False,
         "payload": None,
+        "missingStocks": missing_stocks or [],
+        "nextBackfillAt": next_backfill_at,
+        "realtime": False,
     }
     if forward_evidence is not None:
         result["forwardEvidence"] = forward_evidence
@@ -632,6 +683,54 @@ def _release_quietly(store: Store, workspace_id: str, slot_id: int, token: int) 
             raise
 
 
+async def _emit(progress, update: dict[str, Any]) -> None:
+    if progress is None:
+        return
+    try:
+        outcome = progress(update)
+        if inspect.isawaitable(outcome):
+            await outcome
+    except Exception:  # noqa: BLE001 - progress reporting must never fail the job
+        pass
+
+
+async def _check_cancelled(should_cancel, store: Store, workspace_id: str, actor: str) -> None:
+    cancelled = False
+    if should_cancel is not None:
+        try:
+            outcome = should_cancel()
+            cancelled = bool(await outcome) if inspect.isawaitable(outcome) else bool(outcome)
+        except Exception:  # noqa: BLE001
+            cancelled = False
+    if cancelled:
+        raise DomainError(code="attempt_cancelled", message="the job was cancelled by the user")
+    if actor.startswith("desk:"):
+        try:
+            job = store.job(workspace_id, actor[5:])
+            cancelled = job.get("state") == "cancelled"
+        except Exception:  # noqa: BLE001
+            cancelled = False
+    if cancelled:
+        raise DomainError(code="attempt_cancelled", message="the job was cancelled by the user")
+
+
+async def _collect_bundle(source: Any, recipe: DailyWatchRecipe, day: date, *,
+                          progress=None, should_cancel=None) -> WatchInputBundle:
+    kwargs: dict[str, Any] = {}
+    try:
+        sig = inspect.signature(source.collect)
+        names = set(sig.parameters)
+        if "progress" in names or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            kwargs["progress"] = progress
+        if "should_cancel" in names or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            kwargs["should_cancel"] = should_cancel
+    except (TypeError, ValueError):
+        pass
+    timeout = float(os.environ.get("TALYX_RECOMMENDATION_COLLECT_TIMEOUT", "900"))
+    bundle = await asyncio.wait_for(source.collect(recipe, day, **kwargs), timeout=timeout)
+    return bundle
+
+
 async def run_forward_watch(
     store: Store,
     *,
@@ -642,144 +741,183 @@ async def run_forward_watch(
     source,
     session_date: date | None = None,
     actor: str = DEFAULT_FORWARD_ACTOR,
+    recipe: DailyWatchRecipe | None = None,
+    allow_tentative: bool = True,
+    manual: bool = False,
+    progress=None,
+    should_cancel=None,
 ) -> dict:
-    """Run today's real post-close daily watch under ``mode="forward"``.
+    """Run the read-only daily watch for the latest closed session (or an explicit target day).
 
-    Returns the same structure as ``run_watch_day_async``:
-    - published: ``status="published"``, ``published=True``, ``snapshotId``, ``reused``, ``payload``.
-    - blocked: ``status="blocked"``, ``published=False``, ``blockingCodes``, ``snapshotId=None``,
-      ``payload=None``.
+    The publication gate verifies actual point-in-time Market coverage; download receipts are clues only. Isolated
+    per-stock gaps within ``min(5, floor(M×1%))`` publish a clearly marked tentative list with the missing fields
+    and next backfill time. Publication happens after readiness/compute (and is lease-fenced); cancellation during
+    collection or compute aborts cleanly and prevents any late write.
     """
     if getattr(source, "workspace", None) != workspace_id:
-        raise DomainError(
-            code="workspace_context_mismatch",
-            message="the Market source's trusted workspace does not match this watch run",
-        )
+        raise DomainError(code="workspace_context_mismatch",
+                          message="the Market source's trusted workspace does not match this watch run")
     if session_date is not None and (isinstance(session_date, datetime) or not isinstance(session_date, date)):
         raise DomainError(code="invalid_input", message="session_date must be a date")
 
-    recipe = get_recipe(recipe_id)
-    zone = ZoneInfo(recipe.timezone)
+    resolved = await asyncio.to_thread(_resolve_recipe_placeholder, store, workspace_id, recipe_id, recipe)
+    zone = ZoneInfo(resolved.timezone)
 
-    session = await forward_session(source, recipe_id)
-    if session["status"] != "ready":
-        return _blocked_result(
-            code=f"session_{session['status']}",
-            message=t("Today's exchange session is not ready ({status}).", status=session["status"]),
-            workspace_id=workspace_id,
-            binding_id=binding_id,
-            revision=revision,
-            recipe=recipe,
-            session_date=session_date,
-            session=session,
-        )
+    latest = await forward_target(source, recipe_id, recipe=resolved)
+    if session_date is None:
+        if latest.get("status") != "ready" or latest.get("sessionDate") is None:
+            return _blocked_result(
+                code=f"session_{latest.get('status')}",
+                message=t("Today's exchange session is not ready ({status}).", status=latest.get("status")),
+                workspace_id=workspace_id, binding_id=binding_id, revision=revision, recipe=resolved,
+                session_date=None, session=latest,
+            )
+        target_day = date.fromisoformat(str(latest["sessionDate"]))
+        session = await forward_session(source, recipe_id, target_date=target_day, recipe=resolved)
+        if session["status"] != "ready":
+            return _blocked_result(
+                code=f"session_{session['status']}",
+                message=t("Today's exchange session is not ready ({status}).", status=session["status"]),
+                workspace_id=workspace_id, binding_id=binding_id, revision=revision, recipe=resolved,
+                session_date=target_day, session=session,
+            )
+    else:
+        target_day = session_date
+        session = await forward_session(source, recipe_id, target_date=target_day, recipe=resolved)
+        if session["status"] != "ready":
+            code = f"session_{session['status']}"
+            detail = session.get("sessionDate")
+            return _blocked_result(
+                code=code,
+                message=(f"目标交易日 {target_day.isoformat()} 尚未收盘或不是交易日（{session['status']}）。"
+                         if code == "session_waiting_market" else
+                         f"目标交易日 {target_day.isoformat()} 不是已验证的交易日（{session['status']}）。"),
+                workspace_id=workspace_id, binding_id=binding_id, revision=revision, recipe=resolved,
+                session_date=date.fromisoformat(detail) if isinstance(detail, str) else target_day, session=session,
+            )
 
-    today = date.fromisoformat(str(session["sessionDate"]))
-    if session_date is not None and session_date != today:
+    day_iso = target_day.isoformat()
+    valid_until = datetime.fromisoformat(str(session["validUntil"]))
+    now_local = _now_utc().astimezone(zone)
+    realtime = bool(latest.get("status") == "ready" and latest.get("sessionDate") == day_iso
+                    and now_local < valid_until)
+    # Publication deadline only applies to an initial real-time current-day publication. Late data/backfill
+    # revisions of an existing or historical day are allowed and are marked non-realtime below.
+    valid_until_ms = to_utc_ms(valid_until)
+
+    # Read receipts as a clue only; absence or a non-qualifying receipt never blocks actual coverage verification.
+    receipt = None
+    receipt_hint = None
+    try:
+        ready = await forward_ready(source, recipe_id, session_date=target_day, recipe=resolved)
+        if ready.get("status") == "ready":
+            receipt = ready.get("receipt")
+        else:
+            receipt_hint = {"status": ready.get("status"), "code": ready.get("code"),
+                            "message": ready.get("message")}
+    except DomainError as exc:
+        if exc.code != "calendar_unknown":
+            receipt_hint = {"status": "unknown", "code": exc.code, "message": exc.message}
+    except Exception as exc:  # noqa: BLE001 - receipts are clues, not gates
+        receipt_hint = {"status": "unknown", "code": type(exc).__name__, "message": str(exc)}
+
+    await _emit(progress, {"phase": "reading", "done": 0, "total": None,
+                           "message": "读取行情数据准备中"})
+    try:
+        await _check_cancelled(should_cancel, store, workspace_id, actor)
+        bundle: WatchInputBundle = await _collect_bundle(source, resolved, target_day,
+                                                         progress=progress, should_cancel=should_cancel)
+    except DomainError as exc:
+        if exc.code == "attempt_cancelled":
+            raise
+        return _blocked_result(code=exc.code, message=exc.message, workspace_id=workspace_id,
+                               binding_id=binding_id, revision=revision, recipe=resolved,
+                               session_date=target_day, session=session)
+    if bundle.session_date != target_day:
         raise DomainError(
             code="session_date_mismatch",
-            message="forward watch only runs for today's closed session",
-            details={"requested": session_date.isoformat(), "today": today.isoformat()},
+            message="bundle sessionDate does not match the target session",
+            details={"bundle": bundle.session_date.isoformat(), "target": day_iso},
         )
+    await _check_cancelled(should_cancel, store, workspace_id, actor)
 
-    ready = await forward_ready(source, recipe_id)
-    if ready["status"] != "ready":
-        return _blocked_result(
-            code="waiting_market",
-            message=str(ready.get("message") or ready.get("code") or "waiting for post-close market data"),
-            workspace_id=workspace_id,
-            binding_id=binding_id,
-            revision=revision,
-            recipe=recipe,
-            session_date=today,
-            session=session,
-        )
-
-    receipt = ready["receipt"]
-    valid_until_ms = to_utc_ms(datetime.fromisoformat(str(session["validUntil"])))
-
-    bundle: WatchInputBundle = await source.collect(recipe, today)
-    if bundle.session_date != today:
-        raise DomainError(
-            code="session_date_mismatch",
-            message="bundle sessionDate does not match today's closed session",
-            details={"bundle": bundle.session_date.isoformat(), "today": today.isoformat()},
-        )
     observed_at = _now_utc().astimezone(zone).isoformat(timespec="seconds")
-    forward_evidence = {
+    forward_evidence: dict[str, Any] = {
         "session": {
             "sessionDate": session["sessionDate"],
             "closeAt": session["closeAt"],
             "validUntil": session["validUntil"],
         },
-        "receipt": receipt,
         "observedAt": observed_at,
+        "realtime": realtime,
+        "receiptHint": receipt_hint,
     }
+    if receipt is not None:
+        forward_evidence["receipt"] = receipt
 
-    slot_id = await asyncio.to_thread(
-        store.ensure_slot,
-        workspace_id, binding_id, revision, recipe.market, today, Channel.WATCH, Mode.FORWARD,
+    await _emit(progress, {"phase": "validating", "message": "校验股票池与数据完整性"})
+    verdict: ReadinessVerdict = await asyncio.to_thread(
+        evaluate_watch_readiness, bundle, resolved, allow_tentative=allow_tentative,
     )
-    lease: Lease = await asyncio.to_thread(
-        store.acquire_lease,
-        workspace_id, slot_id, actor, _LEASE_TTL_MS, explicit_validation=False,
-    )
+    await _check_cancelled(should_cancel, store, workspace_id, actor)
 
-    try:
-        verdict: ReadinessVerdict = evaluate_watch_readiness(bundle, recipe)
-        if not verdict.ready:
-            blocked = await asyncio.to_thread(
-                _record_blocked_attempt,
-                store,
-                workspace_id=workspace_id,
-                binding_id=binding_id,
-                revision=revision,
-                market=recipe.market,
-                session_date=today,
-                mode=Mode.FORWARD,
-                recipe=recipe,
-                verdict=verdict,
-                actor=actor,
-                lease_ttl_ms=_LEASE_TTL_MS,
-                explicit_validation=False,
-                members_revision=(bundle.members_meta or {}).get("revision"),
-                held_lease=lease,
-            )
-            return {**blocked, "forwardEvidence": forward_evidence}
-
-        computation: WatchComputation = compute_daily_watch(bundle, recipe, readiness=verdict)
-
-        previous = await asyncio.to_thread(
-            store.latest_watch_snapshot_before,
-            workspace_id,
-            binding_id=binding_id,
-            revision=revision,
-            market=recipe.market,
-            channel=Channel.WATCH,
-            mode=Mode.FORWARD,
-            before_date=today,
-            recipe_id=recipe.recipe_id,
-            recipe_digest=recipe.digest(),
+    if not verdict.ready:
+        next_at = None
+        missing_list = list(verdict.missing_stocks)
+        if any(code in {"coverage_unexplained", "market_incomplete", "signal_stale"} for code in verdict.blocking_codes):
+            next_at = next_backfill_iso(target_day, now_local)
+        await _emit(progress, {"phase": "blocked", "message": "数据校验未通过",
+                               "blockingCodes": list(verdict.blocking_codes)})
+        slot_id = await asyncio.to_thread(
+            store.ensure_slot, workspace_id, binding_id, revision, resolved.market, target_day,
+            Channel.WATCH, Mode.FORWARD,
         )
-        gap_days: list[str] | None = None
-        if previous is not None:
-            prev_day = date.fromisoformat(previous["sessionDate"])
-            gap_days = await source.trading_days_between(recipe.calendar_id, prev_day, today)
+        blocked = await asyncio.to_thread(
+            _record_blocked_attempt, store,
+            workspace_id=workspace_id, binding_id=binding_id, revision=revision, market=resolved.market,
+            session_date=target_day, mode=Mode.FORWARD, recipe=resolved, verdict=verdict, actor=actor,
+            lease_ttl_ms=_LEASE_TTL_MS, explicit_validation=manual,
+            members_revision=(bundle.members_meta or {}).get("revision"),
+        )
+        return {**blocked, "forwardEvidence": forward_evidence, "missingStocks": missing_list,
+                "nextBackfillAt": next_at, "realtime": realtime}
 
-        # Enforce publication deadline before persisting (defensive guard alongside store.publish_snapshot).
-        if _store_now_ms(store) >= valid_until_ms:
-            return _blocked_result(
-                code="publication_expired",
-                message="the publication window closed before the snapshot could be written",
-                workspace_id=workspace_id,
-                binding_id=binding_id,
-                revision=revision,
-                recipe=recipe,
-                session_date=today,
-                session=session,
-                forward_evidence=forward_evidence,
-            )
+    await _emit(progress, {"phase": "computing", "message": "计算全榜排名与匹配分"})
+    computation: WatchComputation = await asyncio.to_thread(
+        compute_daily_watch, bundle, resolved, readiness=verdict, allow_tentative=allow_tentative,
+    )
+    await _check_cancelled(should_cancel, store, workspace_id, actor)
 
+    previous = await asyncio.to_thread(
+        store.latest_watch_snapshot_before,
+        workspace_id, binding_id=binding_id, revision=revision, market=resolved.market,
+        channel=Channel.WATCH, mode=Mode.FORWARD, before_date=target_day,
+        recipe_id=resolved.recipe_id, recipe_digest=resolved.digest(),
+    )
+    gap_days: list[str] | None = None
+    if previous is not None:
+        prev_day = date.fromisoformat(previous["sessionDate"])
+        try:
+            gap_days = await source.trading_days_between(resolved.calendar_id, prev_day, target_day)
+        except Exception:  # noqa: BLE001 - comparison gap can be derived from bundle calendar later
+            gap_days = None
+
+    # Re-evaluate the realtime window now (compute/collect may have crossed the next open).
+    observed_local = _now_utc().astimezone(zone)
+    realtime = bool(realtime and observed_local < valid_until)
+    deadline_ms = valid_until_ms if realtime else None
+    next_at = next_backfill_iso(target_day, observed_local) if verdict.tentative else None
+
+    await _emit(progress, {"phase": "writing", "message": "写入榜单快照"})
+    slot_id = await asyncio.to_thread(
+        store.ensure_slot, workspace_id, binding_id, revision, resolved.market, target_day,
+        Channel.WATCH, Mode.FORWARD,
+    )
+    await _check_cancelled(should_cancel, store, workspace_id, actor)
+    lease: Lease = await asyncio.to_thread(
+        store.acquire_lease, workspace_id, slot_id, actor, _LEASE_TTL_MS, explicit_validation=manual,
+    )
+    try:
         try:
             persisted = await asyncio.to_thread(
                 _persist_watch_bundle,
@@ -787,13 +925,13 @@ async def run_forward_watch(
                 workspace_id=workspace_id,
                 binding_id=binding_id,
                 revision=revision,
-                session_date=today,
-                recipe=recipe,
+                session_date=target_day,
+                recipe=resolved,
                 bundle=bundle,
                 mode=Mode.FORWARD,
                 actor=actor,
                 lease_ttl_ms=_LEASE_TTL_MS,
-                explicit_validation=False,
+                explicit_validation=manual,
                 trusted_suspension_sources=SUSPENSION_EVIDENCE_SOURCES,
                 strict_fact_coverage=True,
                 gap_days_override=gap_days,
@@ -801,22 +939,59 @@ async def run_forward_watch(
                 held_lease=lease,
                 prepared=computation,
                 forward_evidence=forward_evidence,
-                valid_until_ms=valid_until_ms,
+                valid_until_ms=deadline_ms,
+                allow_tentative=allow_tentative,
+                next_backfill_at=next_at,
+                realtime=realtime,
             )
-            return {**persisted, "forwardEvidence": forward_evidence}
         except DomainError as exc:
             if exc.code == "publication_expired":
-                return _blocked_result(
-                    code="publication_expired",
-                    message="the publication window closed before the snapshot was committed",
+                # The live window closed mid-write; retry as a non-realtime revision/backfill without deadline.
+                persisted = await asyncio.to_thread(
+                    _persist_watch_bundle,
+                    store,
                     workspace_id=workspace_id,
                     binding_id=binding_id,
                     revision=revision,
-                    recipe=recipe,
-                    session_date=today,
-                    session=session,
+                    session_date=target_day,
+                    recipe=resolved,
+                    bundle=bundle,
+                    mode=Mode.FORWARD,
+                    actor=actor,
+                    lease_ttl_ms=_LEASE_TTL_MS,
+                    explicit_validation=manual,
+                    trusted_suspension_sources=SUSPENSION_EVIDENCE_SOURCES,
+                    strict_fact_coverage=True,
+                    gap_days_override=gap_days,
+                    observed_at=observed_at,
+                    held_lease=lease,
+                    prepared=computation,
                     forward_evidence=forward_evidence,
+                    valid_until_ms=None,
+                    allow_tentative=allow_tentative,
+                    next_backfill_at=next_at,
+                    realtime=False,
                 )
-            raise
+                realtime = False
+            else:
+                raise
     finally:
         await asyncio.to_thread(_release_quietly, store, workspace_id, slot_id, lease.token)
+    await _emit(progress, {"phase": "done", "message": "榜单已写入", "snapshotId": persisted.get("snapshotId")})
+    return {**persisted, "forwardEvidence": forward_evidence, "realtime": realtime,
+            "nextBackfillAt": next_at if persisted.get("tentative") else persisted.get("nextBackfillAt")}
+
+
+
+def _resolve_recipe_placeholder(store: Any, workspace_id: str, recipe_id: str,
+                                recipe: DailyWatchRecipe | None) -> DailyWatchRecipe:
+    if recipe is not None:
+        return recipe
+    if hasattr(store, "get_custom_recipe"):
+        try:
+            found = store.get_custom_recipe(workspace_id, recipe_id)
+            if found is not None:
+                return found
+        except Exception:  # noqa: BLE001
+            pass
+    return get_recipe(recipe_id)
