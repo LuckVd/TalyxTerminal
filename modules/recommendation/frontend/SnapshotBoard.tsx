@@ -54,7 +54,7 @@ export function SnapshotBoard({
   const effectiveValidity = payload.validity ?? snapshot.validity ?? summary?.validity ?? "historical";
   const effectiveOutcome = payload.outcome ?? summary?.outcome ?? "";
   const sessionDate = payload.sessionDate ?? summary?.sessionDate ?? "—";
-  const live = isLiveSnapshot({ mode: effectiveMode, validity: effectiveValidity });
+  const live = isLiveSnapshot({ mode: effectiveMode, validity: effectiveValidity, realtime: payload.realtime, tentative: Boolean(payload.tentative) });
 
   const grouped = useMemo(() => lists(payload), [payload]);
   const diff = payload.diff;
@@ -297,7 +297,9 @@ export function SnapshotBoard({
         <span className="rec-meta-item">
           <span
             className="rec-badge"
-            data-tone={effectiveChannel === "watch" ? "replay" : undefined}
+            data-tone={effectiveChannel === "watch"
+              ? (tentative ? "warn" : payload.realtime === false ? "replay" : live ? "live" : "replay")
+              : undefined}
             title={
               effectiveChannel === "watch"
                 ? t("This list is a historical replay for {date} and does not represent today's live publication.", { date: sessionDate })
@@ -308,7 +310,13 @@ export function SnapshotBoard({
           >
             <TxIcon name={effectiveChannel === "watch" ? "history" : "info"} />
             {effectiveChannel === "watch"
-              ? t("Historical replay snapshot ({mode})", { mode: modeLabel(effectiveMode, effectiveValidity) })
+              ? (tentative
+                ? t("Tentative list")
+                : payload.realtime === false && effectiveMode === "forward"
+                  ? t("Historical revision")
+                  : effectiveMode === "forward" && effectiveValidity === "current"
+                    ? t("Live forward list")
+                    : t("Historical replay snapshot ({mode})", { mode: modeLabel(effectiveMode, effectiveValidity) }))
               : effectiveChannel === "decision"
                 ? t("Original strategy decision channel (separate from daily watch)")
                 : t("Simulated execution ledger (separate from daily watch and strategy decision)")}

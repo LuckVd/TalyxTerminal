@@ -70,6 +70,7 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
   const lastOkAtRef = useRef<number>(0);
   const lastRefreshAtRef = useRef<number>(0);
   const [actionError, setActionError] = useState<{ code: string; message: string; traceId?: string } | null>(null);
+  const [recipeTarget, setRecipeTarget] = useState<{ recipeId: string; sessionDate?: string | null; status?: string; realtime?: boolean } | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
 
   const snapshotCache = useRef<Map<string, Snapshot>>(new Map());
@@ -143,6 +144,17 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
       stopVisible();
     };
   }, [ctx]);
+
+  useEffect(() => {
+    if (!dashboard || !recipeId) { setRecipeTarget(null); return; }
+    let cancelled = false;
+    api.recipeTarget(recipeId).then(target => {
+      if (!cancelled) setRecipeTarget(target);
+    }).catch(() => {
+      if (!cancelled) setRecipeTarget(null);
+    });
+    return () => { cancelled = true; };
+  }, [api, dashboard?.now, dashboard?.today, recipeId, dashboard?.history?.length]);
 
   const loadSnapshotCached = useCallback(async (snapshotId: string): Promise<Snapshot> => {
     const cached = snapshotCache.current.get(snapshotId);
@@ -421,6 +433,7 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
               narrow={narrow}
               onLookupInstrument={handleLookupInstrument}
               onOpenManage={() => setTab("manage")}
+              targetInfo={recipeTarget && recipeTarget.recipeId === recipeId ? recipeTarget : null}
             />
           )}
           {tab === "history" && (

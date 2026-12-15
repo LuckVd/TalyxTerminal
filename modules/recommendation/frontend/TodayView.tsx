@@ -35,6 +35,7 @@ interface TodayViewProps {
   narrow: boolean;
   onLookupInstrument: (instrumentId: string) => void;
   onOpenManage: () => void;
+  targetInfo?: { recipeId?: string; sessionDate?: string | null; status?: string; realtime?: boolean } | null;
 }
 
 function jobProgressText(job: Job): string {
@@ -55,7 +56,7 @@ export function TodayView({
   dashboard, recipeId, onSelectRecipe, channel, onSelectChannel,
   selectedSnapshotId, onSelectSnapshot, snapshot, snapshotLoading, snapshotError, onRetrySnapshot,
   onStartRun, onCancelJob, onToggleBinding, actionBusy, splitWidth, onSplitWidth, narrow,
-  onLookupInstrument, onOpenManage,
+  onLookupInstrument, onOpenManage, targetInfo,
 }: TodayViewProps) {
   const recipes = dashboard.recipes;
   const activeRecipe = useMemo(
@@ -142,6 +143,10 @@ export function TodayView({
       return { tone: "warn", text: t("Needs attention") };
     }
     if (!verified) return { tone: "muted", text: t("Trial run required") };
+    if (shownSummary?.tentative) return { tone: "warn", text: t("Tentative list") };
+    if (shownSummary && (shownSummary.revisionKind === "data_revision" || shownSummary.realtime === false)) {
+      return { tone: "replay", text: t("Historical revision") };
+    }
     if (!autoEnabled) {
       const session = workState?.session;
       if (session === "closed") return { tone: "muted", text: t("Market closed · auto paused") };
@@ -152,10 +157,7 @@ export function TodayView({
     if (session === "waiting_market") return { tone: "muted", text: t("Waiting for market close") };
     if (session === "closed") return { tone: "muted", text: t("Market closed") };
     if (session === "calendar_unknown") return { tone: "warn", text: t("Trading calendar unavailable") };
-    if (shownSummary?.tentative) return { tone: "warn", text: t("Tentative list") };
-    if (shownSummary && live) {
-      return { tone: "live", text: shownSummary.revisionKind === "data_revision" ? t("Data revision") : t("Generated") };
-    }
+    if (shownSummary && live) return { tone: "live", text: t("Generated") };
     if (shownSummary) return { tone: "replay", text: t("Trial list") };
     return { tone: "muted", text: t("Not generated") };
   }, [activeBusyJob, gapJob, verified, autoEnabled, workState, shownSummary, live]);
@@ -164,11 +166,17 @@ export function TodayView({
     if (!activeRecipe || activeBusyJob) return;
     if (!verified) {
       void onStartRun(activeRecipe, "replay", "");
-    } else {
+    } else if (targetIsReady) {
       void onStartRun(activeRecipe, "forward", "");
     }
   };
-  const primaryLabel = !verified ? t("Trial run") : live ? t("Run once again") : t("Generate today's list");
+  const targetDate = targetInfo?.sessionDate || workState?.sessionDate || null;
+  const targetIsReady = !targetInfo || targetInfo.status === undefined || targetInfo.status === "ready";
+  const primaryLabel = !verified
+    ? t("Trial run")
+    : targetIsReady && targetDate
+      ? t("Generate {date} list", { date: targetDate })
+      : (targetInfo?.status === "waiting_market" ? t("Waiting for market close") : t("Market closed"));
   const nextCheck = workState?.nextCheckAt || dashboard.nextCheckAt;
   const lastUpdated = shownSummary ? stamp(shownSummary.publishedAtMs) : (snapshot ? stamp(snapshot.publishedAtMs) : "—");
 
@@ -243,7 +251,21 @@ export function TodayView({
                 <span className="rec-meta-item">
                   <span className="rec-meta-label">{t("List status")}</span>
                   <span className="rec-meta-value">
-                    {shownSummary.tentative ? t("Tentative") : shownSummary.mode === "replay" ? t("Trial list") : live ? t("Complete") : t("Previous period")}
+                    {shownSummary.tentative
+                      ? t("Tentative")
+                      : shownSummary.revisionKind === "data_revision" || shownSummary.realtime === false
+                        ? t("Historical revision")
+                        : shownSummary.mode === "replay" ? t("Trial list") : live ? t("Complete") : t("Previous period")}
+                  </span>
+                </span>
+              )}
+              {verified && targetInfo && (
+                <span className="rec-meta-item">
+                  <span className="rec-meta-label">{t("Run target")}</span>
+                  <span className="rec-meta-value tx-num">
+                    {targetInfo.sessionDate ?? "—"}
+                    {targetInfo.sessionDate && shownSummary && targetInfo.sessionDate !== shownSummary.sessionDate
+                      ? ` (${t("differs from shown {date}", { date: shownSummary.sessionDate })})` : ""}
                   </span>
                 </span>
               )}
@@ -271,7 +293,7 @@ export function TodayView({
             <TxButton
               variant="primary"
               size="sm"
-              disabled={actionBusy || Boolean(activeBusyJob) || !activeRecipe}
+              disabled={actionBusy || Boolean(activeBusyJob) || !activeRecipe || (verified && !targetIsReady)}
               loading={actionBusy && Boolean(activeBusyJob)}
               onClick={primaryAction}
             >

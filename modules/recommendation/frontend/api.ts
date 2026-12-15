@@ -102,6 +102,8 @@ export const recommendationApi = (ctx: ModuleContext) => ({
     route<import("./model").Recipe>(ctx, "PUT", at`/recipes/${recipeId}`, input),
   copyRecipe: (recipeId: string, input: { name?: string; overrides?: Record<string, unknown> }) =>
     route<import("./model").Recipe>(ctx, "POST", at`/recipes/${recipeId}/copy`, input),
+  recipeTarget: (recipeId: string) =>
+    route<{ recipeId: string; sessionDate?: string | null; status?: string; realtime?: boolean; closeAt?: string | null; validUntil?: string | null }>(ctx, "GET", at`/recipes/${recipeId}/target`),
   previewRecipe: (input: { templateId?: string; recipeId?: string; name?: string; overrides: Record<string, unknown>; sessionDate?: string }) =>
     route<{ status: string; sessionDate?: string | null; payload?: import("./model").Payload | null; message?: string; blockingCodes?: string[]; missingStocks?: import("./model").MissingStock[]; tentative?: boolean; completeCount?: number }>(ctx, "POST", "/recipes/preview", input),
   cancelRun: (jobId: string) => route<Job>(ctx, "POST", at`/runs/${jobId}/cancel`, {}),

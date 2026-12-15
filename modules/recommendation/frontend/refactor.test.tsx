@@ -170,3 +170,26 @@ describe("tentative list surface", () => {
     expect(html).toContain("Match score only reflects");
   });
 });
+
+import { bestSnapshot, isLiveSnapshot, type Summary } from "./model";
+
+describe("realtime snapshot classification", () => {
+  const summary = (over: Partial<Summary>): Summary => ({
+    snapshotId: "s", bindingId: "b", bindingRevision: 1, revisionNo: 1, market: "CN",
+    sessionDate: "2026-12-14", channel: "watch", mode: "forward", outcome: "selected",
+    validity: "current", isLatest: true, publishedAtMs: 1, ...over,
+  });
+  it("does not label historical backfill or tentative snapshots as live", () => {
+    expect(isLiveSnapshot(summary({ realtime: true }))).toBe(true);
+    expect(isLiveSnapshot(summary({ realtime: false }))).toBe(false);
+    expect(isLiveSnapshot(summary({ realtime: true, tentative: true }))).toBe(false);
+  });
+  it("bestSnapshot prefers a realtime complete current list before historical revision/tentative fallbacks", () => {
+    const revised = summary({ snapshotId: "rev", realtime: false, revisionKind: "data_revision" });
+    const live = summary({ snapshotId: "live", sessionDate: "2026-12-13", realtime: true });
+    expect(bestSnapshot([revised, live])?.snapshotId).toBe("live");
+    expect(bestSnapshot([revised])?.snapshotId).toBe("rev");
+    const tent = summary({ snapshotId: "tent", tentative: true, realtime: true });
+    expect(bestSnapshot([tent])?.snapshotId).toBe("tent");
+  });
+});

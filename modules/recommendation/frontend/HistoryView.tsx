@@ -82,6 +82,41 @@ export function HistoryView({
     () => new Map(dashboard.recipes.map(recipe => [recipe.recipeId, recipe])),
     [dashboard.recipes],
   );
+  const bindingById = useMemo(
+    () => new Map(dashboard.bindings.map(binding => [binding.bindingId, binding])),
+    [dashboard.bindings],
+  );
+  const sourceName = useCallback((src: { recipeId?: string | null; bindingId?: string; familyId?: string; strategyName?: string | null }): string => {
+    const direct = src.recipeId ? recipeById.get(src.recipeId) : undefined;
+    const bound = !direct && src.bindingId ? bindingById.get(src.bindingId) : undefined;
+    const matched = direct ?? (bound?.recipeId ? recipeById.get(bound.recipeId) : undefined) ?? (src.bindingId ? recipeByBinding.get(src.bindingId) : undefined);
+    if (matched) return shortStrategyName(matched);
+    if (src.strategyName) return src.strategyName;
+    if (bound?.name) return bound.name;
+    return t("Strategy");
+  }, [recipeById, bindingById, recipeByBinding]);
+
+  const sourceSummary = useCallback((src: {
+    recipeId?: string | null; bindingId?: string; familyId?: string; strategyName?: string | null;
+    channel?: string | null; rank?: number | null; score?: number | null; matchScore?: number | null;
+    rankedCount?: number | null; weight?: number | null;
+  }, channelHint?: string): { label: string; title?: string } => {
+    const name = sourceName(src);
+    const rank = src.rank != null ? `#${src.rank}` : "";
+    const isWatch = (src.channel ?? channelHint) === "watch";
+    if (isWatch) {
+      const match = src.matchScore != null
+        ? `${t("Match score")} ${src.matchScore.toFixed(1)}`
+        : (src.rank != null ? t("Rank {rank}", { rank: src.rank }) : "");
+      return {
+        label: [name, rank, match].filter(Boolean).join(" · "),
+        title: src.score != null ? `${t("Raw factor score")}: ${fixed(src.score, 4)}` : undefined,
+      };
+    }
+    const metric = src.weight != null ? ` (${percent(src.weight)})`
+      : src.score != null ? ` (${fixed(src.score, 3)})` : "";
+    return { label: `${name}${rank ? ` ${rank}` : ""}${metric}` };
+  }, [sourceName]);
 
   const strategyOptions = useMemo(() => {
     const covered = new Set<string>();
@@ -490,7 +525,7 @@ export function HistoryView({
                             <tbody>
                               {resonanceView.absent.map((item, idx) => (
                                 <tr key={`${item.bindingId ?? item.familyId ?? idx}`}>
-                                  <TxTd className="rec-code">{item.bindingId ?? item.familyId ?? "—"}</TxTd>
+                                  <TxTd>{sourceName({ bindingId: item.bindingId, familyId: item.familyId })}</TxTd>
                                   <TxTd>{item.reason ?? "—"}</TxTd>
                                   <TxTd className="rec-sub">{item.blockingCodes?.join(", ") || "—"}</TxTd>
                                 </tr>
@@ -529,13 +564,14 @@ export function HistoryView({
                                 </TxTd>
                                 <TxTd className="tx-cell-wrap">
                                   <div className="rec-chips">
-                                    {row.sources.map((src, idx) => (
-                                      <span key={idx} className="rec-chip">
-                                        {src.recipeId ?? src.bindingId?.slice(0, 8) ?? src.familyId?.slice(0, 8) ?? t("Strategy")}
-                                        {src.rank != null ? ` #${src.rank}` : ""}
-                                        {src.weight != null ? ` (${percent(src.weight)})` : src.score != null ? ` (${fixed(src.score, 3)})` : ""}
-                                      </span>
-                                    ))}
+                                    {row.sources.map((src, idx) => {
+                                      const summary = sourceSummary(src, resChannel === "watch" ? "watch" : undefined);
+                                      return (
+                                        <span key={idx} className="rec-chip" title={summary.title}>
+                                          {summary.label}
+                                        </span>
+                                      );
+                                    })}
                                   </div>
                                 </TxTd>
                                 <TxTd align="right">
@@ -687,13 +723,14 @@ export function HistoryView({
                                 <TxTd className="tx-cell-wrap">
                                   {day.sources.length === 0 ? "—" : (
                                     <div className="rec-chips">
-                                      {day.sources.map((src, idx) => (
-                                        <span key={idx} className="rec-chip">
-                                          {src.recipeId ?? src.bindingId?.slice(0, 8) ?? t("Strategy")}
-                                          {src.rank != null ? ` #${src.rank}` : ""}
-                                          {src.score != null ? ` (${fixed(src.score, 4)})` : ""}
-                                        </span>
-                                      ))}
+                                      {day.sources.map((src, idx) => {
+                                        const summary = sourceSummary(src, instChannel === "watch" ? "watch" : undefined);
+                                        return (
+                                          <span key={idx} className="rec-chip" title={summary.title}>
+                                            {summary.label}
+                                          </span>
+                                        );
+                                      })}
                                     </div>
                                   )}
                                 </TxTd>

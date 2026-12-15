@@ -11,7 +11,7 @@ import {
   noticeKindLabel, poolLabel, shortStrategyName, strategyRationaleText, templateLabel,
 } from "./labels";
 import {
-  actualMetrics, createRequestId, isBusy, matchScoreLabel, normalizeContinuousReasons, selectionReason, stamp,
+  actualMetrics, createRequestId, isBusy, isIsoDate, matchScoreLabel, normalizeContinuousReasons, selectionReason, stamp,
   suggestedReplayDate,
   type Binding, type Dashboard, type Job, type MissingStock, type Payload, type Recipe, type Source, type Template,
 } from "./model";
@@ -75,8 +75,11 @@ export function ManageView({
   const [topN, setTopN] = useState(20);
   const [turnoverWindow, setTurnoverWindow] = useState(20);
   const [preview, setPreview] = useState<PreviewState | null>(null);
+  const [previewDate, setPreviewDate] = useState("");
   const [editorBusy, setEditorBusy] = useState(false);
   const [editorError, setEditorError] = useState<string | null>(null);
+  const [manualDateRecipe, setManualDateRecipe] = useState<Recipe | null>(null);
+  const [manualDate, setManualDate] = useState("");
 
   const templates: Template[] = useMemo(() => {
     if (dashboard.templates && dashboard.templates.length > 0) return dashboard.templates;
@@ -186,6 +189,7 @@ export function ManageView({
     resetEditorFrom(base);
     setRecipeName("");
     setPreview(null);
+    setPreviewDate(suggestedReplayDate(dashboard));
     setEditorError(null);
     setEditorOpen(true);
   };
@@ -195,6 +199,7 @@ export function ManageView({
     resetEditorFrom(recipe);
     setRecipeName(recipe.strategyName);
     setPreview(null);
+    setPreviewDate(suggestedReplayDate(dashboard));
     setEditorError(null);
     setEditorOpen(true);
   };
@@ -230,6 +235,7 @@ export function ManageView({
         ...(editingRecipe ? { recipeId: editingRecipe.recipeId } : { templateId: chosenTemplate?.templateId }),
         name: recipeName || editingRecipe?.strategyName || chosenTemplate?.name || "Strategy",
         overrides,
+        ...(isIsoDate(previewDate) ? { sessionDate: previewDate } : {}),
       });
       setPreview(result as PreviewState);
     } catch (error) {
@@ -363,6 +369,17 @@ export function ManageView({
                       <TxIcon name="play" />
                       {t("Run once")}
                     </TxButton>
+                    {verified && (
+                      <TxButton
+                        size="sm"
+                        variant="quiet"
+                        disabled={actionBusy || busy}
+                        title={t("Manually backfill a specific trading date")}
+                        onClick={() => { setManualDateRecipe(recipe); setManualDate(replayDateDefault); }}
+                      >
+                        {t("Backfill date")}
+                      </TxButton>
+                    )}
                     {recipe.custom && (
                       <>
                         <TxButton size="sm" variant="quiet" disabled={actionBusy} onClick={() => openEdit(recipe)}>
@@ -629,6 +646,9 @@ export function ManageView({
           <TxField label={t("Strategy name")}>
             <TxInput value={recipeName} maxLength={80} onChange={event => setRecipeName(event.target.value)} />
           </TxField>
+          <TxField label={t("Preview trading day (optional)")} error={previewDate === "" || isIsoDate(previewDate) ? undefined : t("Enter a valid YYYY-MM-DD date.")}>
+            <TxInput type="date" value={previewDate} onChange={event => setPreviewDate(event.target.value)} />
+          </TxField>
           <div className="rec-editor-grid">
             <TxField label={t("Stock pool")}>
               <TxSelect value={pool} onChange={event => setPool(event.target.value)}>
@@ -694,6 +714,41 @@ export function ManageView({
             </div>
           )}
         </div>
+      </TxDialog>
+
+      <TxDialog
+        open={manualDateRecipe !== null}
+        onOpenChange={open => { if (!open) setManualDateRecipe(null); }}
+        title={t("Backfill a specific trading date")}
+        footer={
+          <>
+            <TxButton size="sm" variant="quiet" onClick={() => setManualDateRecipe(null)}>{t("Cancel")}</TxButton>
+            <TxButton
+              size="sm"
+              variant="primary"
+              disabled={actionBusy || !isIsoDate(manualDate)}
+              onClick={() => {
+                const recipe = manualDateRecipe;
+                const picked = manualDate;
+                setManualDateRecipe(null);
+                if (recipe) void onStartRun(recipe, "forward", picked);
+              }}
+            >
+              {t("Run once")}
+            </TxButton>
+          </>
+        }
+      >
+        {manualDateRecipe && (
+          <div className="rec-editor">
+            <p className="rec-sub">
+              {t("For dates beyond the automatic 5-trading-day backfill window, run one explicit trading day manually. The auto switch stays unchanged.")}
+            </p>
+            <TxField label={t("Trading day")} error={isIsoDate(manualDate) ? undefined : t("Enter a valid YYYY-MM-DD date.")}>
+              <TxInput type="date" value={manualDate} onChange={event => setManualDate(event.target.value)} />
+            </TxField>
+          </div>
+        )}
       </TxDialog>
 
       <TxDialog

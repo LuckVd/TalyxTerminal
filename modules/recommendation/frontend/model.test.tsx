@@ -165,8 +165,11 @@ describe("recommendation pure model logic", () => {
       recipeId: "lowvol-daily-v1", mode: "replay", revision: 0, requestId: "req-1", sessionDate: "2026-12-11",
     });
     const binding: Binding = { bindingId: "bind-watch-1", activation: "enabled", currentRevision: 2, activeRevision: 2, verified: true, recipeId: "lowvol-daily-v1", baselineRunId: "run-baseline-8" };
-    expect(runRequest(sampleRecipe, binding, "forward", "2026-12-14", "req-2")).toEqual({
+    expect(runRequest(sampleRecipe, binding, "forward", "", "req-2")).toEqual({
       recipeId: "lowvol-daily-v1", mode: "forward", revision: 2, requestId: "req-2",
+    });
+    expect(runRequest(sampleRecipe, binding, "forward", "2026-12-14", "req-3")).toEqual({
+      recipeId: "lowvol-daily-v1", mode: "forward", revision: 2, requestId: "req-3", sessionDate: "2026-12-14",
     });
     expect(channelBindingId(sampleRecipe, "watch", [binding], [])).toBe("bind-watch-1");
     expect(channelBindingId(sampleRecipe, "decision", [binding], [])).toBe("bind-history-1");

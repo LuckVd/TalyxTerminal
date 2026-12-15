@@ -362,8 +362,11 @@ export type SortKey = "rank" | "previousRank" | "rankChange" | "score" | "weight
 export const isBusy = (job: Job) => job.state === "queued" || job.state === "running";
 export const isFailure = (job: Job) => job.state === "blocked" || job.state === "failed";
 
-export function isLiveSnapshot(item?: { mode?: string; validity?: string } | null): boolean {
-  return Boolean(item && item.mode === "forward" && item.validity === "current");
+export function isLiveSnapshot(item?: { mode?: string; validity?: string; realtime?: boolean | null; tentative?: boolean } | null): boolean {
+  return Boolean(
+    item && item.mode === "forward" && item.validity === "current"
+    && item.realtime !== false && !item.tentative,
+  );
 }
 
 export function sortSummariesNewest(history: Summary[]): Summary[] {
@@ -379,7 +382,9 @@ export function bestSnapshot(history: Summary[], mode?: Mode): Summary | undefin
   const valid = sortSummariesNewest(history).filter(
     row => row.isLatest && row.validity !== "expired" && (!mode || row.mode === mode),
   );
-  return valid.find(row => row.mode === "forward" && row.validity === "current")
+  const forwardCurrent = valid.filter(row => row.mode === "forward" && row.validity === "current");
+  return forwardCurrent.find(row => row.realtime !== false && !row.tentative)
+    ?? forwardCurrent[0]
     ?? valid.find(row => row.mode !== "forward" && row.validity === "historical");
 }
 
@@ -663,7 +668,9 @@ export function runRequest(
     mode,
     revision: binding?.currentRevision ?? 0,
     requestId,
-    ...(mode === "replay" ? (sessionDate ? { sessionDate } : { autoDate: true }) : {}),
+    ...(mode === "replay"
+      ? (sessionDate ? { sessionDate } : { autoDate: true })
+      : (sessionDate ? { sessionDate } : {})),
   };
 }
 
@@ -738,9 +745,13 @@ export type LooseResonanceSource = {
   bindingId?: string;
   recipeId?: string | null;
   recipeVersion?: string | null;
+  strategyName?: string | null;
+  channel?: string | null;
   outcome?: string;
   rank?: number | null;
   score?: number | null;
+  matchScore?: number | null;
+  rankedCount?: number | null;
   weight?: number | null;
 };
 
@@ -786,9 +797,13 @@ export function normalizeResonance(raw: unknown): NormalizedResonance {
         bindingId: typeof src.bindingId === "string" ? src.bindingId : undefined,
         recipeId: typeof src.recipeId === "string" ? src.recipeId : null,
         recipeVersion: typeof src.recipeVersion === "string" ? src.recipeVersion : null,
+        strategyName: typeof src.strategyName === "string" ? src.strategyName : null,
+        channel: typeof src.channel === "string" ? src.channel : null,
         outcome: typeof src.outcome === "string" ? src.outcome : undefined,
         rank: typeof src.rank === "number" ? src.rank : null,
         score: typeof src.score === "number" ? src.score : null,
+        matchScore: typeof src.matchScore === "number" ? src.matchScore : null,
+        rankedCount: typeof src.rankedCount === "number" ? src.rankedCount : null,
         weight: typeof src.weight === "number" ? src.weight : null,
       }))
       : [];
@@ -854,9 +869,13 @@ export function normalizeInstrumentHistory(raw: unknown): NormalizedInstrumentHi
         bindingId: typeof src.bindingId === "string" ? src.bindingId : undefined,
         recipeId: typeof src.recipeId === "string" ? src.recipeId : null,
         recipeVersion: typeof src.recipeVersion === "string" ? src.recipeVersion : null,
+        strategyName: typeof src.strategyName === "string" ? src.strategyName : null,
+        channel: typeof src.channel === "string" ? src.channel : null,
         outcome: typeof src.outcome === "string" ? src.outcome : undefined,
         rank: typeof src.rank === "number" ? src.rank : null,
         score: typeof src.score === "number" ? src.score : null,
+        matchScore: typeof src.matchScore === "number" ? src.matchScore : null,
+        rankedCount: typeof src.rankedCount === "number" ? src.rankedCount : null,
         weight: typeof src.weight === "number" ? src.weight : null,
       }))
       : [];
