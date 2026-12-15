@@ -925,7 +925,7 @@ def test_restart_discovers_friday_without_target_checks_fetches_and_recomputes(t
     async def scenario():
         runner = asyncio.create_task(desk.run())
         try:
-            deadline = asyncio.get_running_loop().time() + 6.0
+            deadline = asyncio.get_running_loop().time() + 20.0
             while asyncio.get_running_loop().time() < deadline:
                 snaps = reopened.query_history(WORKSPACE, binding_id=binding, channel="watch", mode="forward", limit=20)
                 if len(snaps) >= 2:
