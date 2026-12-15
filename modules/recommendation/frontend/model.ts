@@ -13,12 +13,15 @@ export type Recipe = {
   timezone: string;
   calendarId: string;
   universe: { indexSymbol?: string; expectedConstituentCount?: number };
-  factor: { kind: string; formula: string; lookbackWindow: number; adjustment: string };
+  factor: { kind: string; formula: string; lookbackWindow: number; adjustment: string; turnoverWindow?: number; turnoverLog?: boolean; skipBars?: number };
   preprocessing: { neutralize: string; scale: string; extremes: string };
   ranking: { topN: number; direction: string };
-  derivedFrom: { originalFormula?: string; baselineRunId?: string; originalCadence?: string; strategyObjectId?: string };
+  derivedFrom: { originalFormula?: string; baselineRunId?: string; originalCadence?: string; strategyObjectId?: string; templateRecipeId?: string };
   derivedChanges: Record<string, string>[];
   originalOnlyOmitted: Record<string, string>[];
+  custom?: boolean;
+  templateId?: string;
+  customVersion?: string | null;
 };
 
 export type Binding = {
@@ -50,6 +53,11 @@ export type Summary = {
   targetCounts?: number | null;
   eventCounts?: number | null;
   rankingCount?: number | null;
+  tentative?: boolean;
+  revisionKind?: string | null;
+  nextBackfillAt?: string | null;
+  completeCount?: number | null;
+  realtime?: boolean;
 };
 
 export type Job = {
@@ -62,7 +70,19 @@ export type Job = {
   stage: string;
   createdAtMs: number;
   finishedAtMs: number | null;
+  updatedAtMs?: number;
   cancellable: boolean;
+  queuePosition?: number;
+  progress?: {
+    phase?: string;
+    done?: number | null;
+    total?: number | null;
+    message?: string;
+    updatedAtMs?: number;
+    queuePosition?: number;
+    blockingCodes?: string[];
+    snapshotId?: string;
+  } | null;
   result?: {
     snapshotId?: string;
     blockingCodes?: string[];
@@ -74,11 +94,28 @@ export type Job = {
     bindingId?: string;
     outcome?: string;
     sessionDate?: string;
+    tentative?: boolean;
+    missingStocks?: MissingStock[];
+    missingLimit?: number | null;
+    completeCount?: number | null;
+    nextBackfillAt?: string | null;
+    revisionNo?: number | null;
+    revisionKind?: string | null;
+    realtime?: boolean | null;
     errorCode?: string;
     code?: string;
     message?: string;
     error?: string;
   } | null;
+};
+
+export type MissingStock = {
+  instrumentId?: string | null;
+  symbol?: string | null;
+  name?: string | null;
+  fields?: string[];
+  reasons?: { code?: string | null; field?: string | null; message?: string | null }[];
+  coverageClass?: string;
 };
 
 export type Notice = {
@@ -99,11 +136,48 @@ export type ContinuousReason = {
   evidence?: string;
 };
 
+export type WorkState = {
+  session?: string;
+  sessionDate?: string | null;
+  today?: string;
+  checkedAt?: string;
+  nextCheckAt?: string;
+};
+
+export type BackfillTarget = {
+  workspaceId: string;
+  bindingId: string;
+  revision: number;
+  recipeId: string;
+  sessionDate: string;
+  state: string;
+  attempts: number;
+  nextAtMs: number | null;
+  lastAttemptAtMs?: number | null;
+  lastError?: string | null;
+  lastErrorCode?: string | null;
+  missingStocks?: MissingStock[];
+  fields?: Record<string, string[]>;
+};
+
+export type Template = Recipe & {
+  templateId: string;
+  name: string;
+  editable?: {
+    pools: string[];
+    lookbackWindow?: { min: number; max: number };
+    topN?: { min: number; max: number };
+    turnoverWindow?: { min: number; max: number } | null;
+  };
+};
+
 export type Dashboard = {
   today: string;
   suggestedReplayDate?: string;
   now: string;
+  nextCheckAt?: string;
   recipes: Recipe[];
+  templates?: Template[];
   bindings: Binding[];
   history: Summary[];
   jobs: Job[];
@@ -114,6 +188,10 @@ export type Dashboard = {
   };
   notifications: boolean;
   notices?: Notice[];
+  backfills?: BackfillTarget[];
+  unresolvedIssues?: Job[];
+  unresolvedCount?: number;
+  workStates?: Record<string, WorkState>;
 };
 
 export type Source = {
@@ -139,12 +217,18 @@ export type Stock = {
   rankChange?: number | null;
   previousScore?: number | null;
   score?: number | null;
+  matchScore?: number | null;
+  matchReason?: string | null;
+  matchScoreBasis?: string;
   weight?: number | null;
   direction?: string | null;
   selected?: boolean;
   watchStatus?: string;
   rawVolatility?: number | null;
   rawValue?: number | null;
+  rawTurn?: number | null;
+  rawTurnover?: number | null;
+  selectionReason?: string | null;
   rawClose?: number | null;
   adjustedClose?: number | null;
   industry?: string | null;
@@ -213,6 +297,24 @@ export type Payload = {
   evidenceStatus?: string;
   historyGap?: boolean;
   dataQuality?: DataQuality;
+  tentative?: boolean;
+  completeCount?: number;
+  missingStocks?: MissingStock[];
+  missingLimit?: number;
+  nextBackfillAt?: string | null;
+  realtime?: boolean;
+  revisionKind?: string | null;
+  revisionDelta?: {
+    kind?: string;
+    previousSnapshotId?: string | null;
+    previousRevisionNo?: number | null;
+    added?: string[];
+    removed?: string[];
+    addedCount?: number;
+    removedCount?: number;
+    changed?: boolean;
+    rankChanges?: { instrumentId?: string; symbol?: string; previousRank?: number | null; currentRank?: number | null; rankChange?: number | null }[];
+  } | null;
   diff?: {
     first: boolean;
     comparisonState: string;
@@ -387,15 +489,148 @@ export function lists(payload: Payload): Record<PickFilter, Stock[]> {
     };
   });
 
+  const match = matchScoreBasis(payload);
+  const attachMatch = (row: Stock): Stock => {
+    if (row.matchScore != null) return row;
+    const computed = match.scores.get(row.instrumentId);
+    return computed == null ? row : { ...row, matchScore: computed };
+  };
   const joined = new Map([...selected, ...exited].map(row => [row.instrumentId, row]));
   return {
-    selected,
-    exited,
-    entered: selected.filter(row => row.watchStatus === "entered"),
-    retained: selected.filter(row => row.watchStatus === "retained"),
+    selected: selected.map(attachMatch),
+    exited: exited.map(attachMatch),
+    entered: selected.filter(row => row.watchStatus === "entered").map(attachMatch),
+    retained: selected.filter(row => row.watchStatus === "retained").map(attachMatch),
     excluded: payload.exclusions ?? [],
-    ranking: ranking.map(row => joined.get(row.instrumentId) ?? row),
+    ranking: ranking.map(row => attachMatch(joined.get(row.instrumentId) ?? row)),
   };
+}
+
+export type MatchScoreBasis = {
+  available: boolean;
+  reason: "full" | "empty" | "single" | "missing_basis";
+  n: number;
+  scores: Map<string, number>;
+};
+
+/**
+ * Unified "匹配分" over one snapshot's complete ranking. N is the complete ranked count; ties use the average
+ * 1-based rank of the exact unrounded raw score. Higher is always better. With only TopN rows (no complete
+ * ranking) or an incomplete basis no score is invented.
+ */
+export function matchScoreBasis(payload: Payload): MatchScoreBasis {
+  const ranking = payload.ranking ?? [];
+  const rankedCount = payload.rankedCount ?? ranking.length;
+  if (payload.outcome === "empty" || rankedCount === 0) {
+    return { available: false, reason: "empty", n: 0, scores: new Map() };
+  }
+  if (ranking.length < 2) {
+    if (rankedCount === 1 && ranking.length === 1) {
+      return { available: false, reason: "single", n: 1, scores: new Map() };
+    }
+    return { available: false, reason: "missing_basis", n: ranking.length, scores: new Map() };
+  }
+  if (ranking.length < rankedCount) {
+    return { available: false, reason: "missing_basis", n: ranking.length, scores: new Map() };
+  }
+  const n = ranking.length;
+  const groups = new Map<number, number[]>();
+  ranking.forEach((row, idx) => {
+    if (row.score == null || !Number.isFinite(row.score)) return;
+    const list = groups.get(row.score) ?? [];
+    list.push(idx);
+    groups.set(row.score, list);
+  });
+  const averageRank = new Array<number>(n).fill(0);
+  groups.forEach(indices => {
+    const avg = indices.reduce((sum, idx) => sum + idx + 1, 0) / indices.length;
+    indices.forEach(idx => { averageRank[idx] = avg; });
+  });
+  const scores = new Map<string, number>();
+  ranking.forEach((row, idx) => {
+    if (row.score == null || !Number.isFinite(row.score)) return;
+    const value = 100 * (n - averageRank[idx]) / (n - 1);
+    scores.set(row.instrumentId, Math.round(value * 10) / 10);
+  });
+  return { available: true, reason: "full", n, scores };
+}
+
+export function matchScoreLabel(row: Stock, payload: Payload): string {
+  const basis = matchScoreBasis(payload);
+  if (basis.reason === "empty") return "—";
+  if (basis.reason === "single") return "仅 1 只";
+  if (basis.reason !== "full") return "—";
+  const value = row.matchScore ?? basis.scores.get(row.instrumentId);
+  return value == null || !Number.isFinite(value) ? "—" : value.toFixed(1);
+}
+
+export type ActualMetric = { label: string; value: string; raw?: number | null };
+
+export function actualMetrics(recipe: Recipe | undefined, row: Stock): ActualMetric[] {
+  if (!recipe) return [];
+  const kind = recipe.factor?.kind ?? "";
+  const pct = (value?: number | null, digits = 2) =>
+    value == null || !Number.isFinite(value) ? "—" : `${(value * 100).toFixed(digits)}%`;
+  const signedPct = (value?: number | null, digits = 2) =>
+    value == null || !Number.isFinite(value) ? "—" : `${value >= 0 ? "+" : ""}${(value * 100).toFixed(digits)}%`;
+  const vol = row.rawVolatility ?? (kind === "rolling_return_std" ? row.rawValue : null);
+  if (kind === "rolling_return_std") {
+    return [{ label: "日收益波动率", value: pct(vol, 2), raw: vol }];
+  }
+  if (kind === "mean_turnover") {
+    const raw = row.rawTurnover ?? (row.rawValue != null ? Math.exp(row.rawValue) : null);
+    return [{ label: `${recipe.factor.turnoverWindow ?? 20}日平均换手率`, value: pct(raw, 2), raw }];
+  }
+  if (kind === "momentum_skip") {
+    return [{ label: "区间涨幅", value: signedPct(row.rawValue, 2), raw: row.rawValue }];
+  }
+  if (kind === "lowvol_lowturn_composite") {
+    const rawTurn = row.rawTurnover ?? (row.rawTurn != null ? Math.exp(row.rawTurn) : null);
+    return [
+      { label: "日收益波动率", value: pct(vol, 2), raw: vol },
+      { label: `${recipe.factor.turnoverWindow ?? 20}日平均换手率`, value: pct(rawTurn, 2), raw: rawTurn },
+    ];
+  }
+  if (row.rawValue != null) return [{ label: "因子值", value: fixed(row.rawValue, 4), raw: row.rawValue }];
+  return [];
+}
+
+export function selectionReason(recipe: Recipe | undefined, row: Stock): string {
+  if (row.selectionReason || row.matchReason) return String(row.selectionReason ?? row.matchReason);
+  const limit = recipe?.ranking?.topN ?? 0;
+  const rank = row.rank ?? 0;
+  switch (recipe?.factor?.kind) {
+    case "rolling_return_std": return `波动率较低，进入前 ${limit}（第 ${rank} 名）`;
+    case "mean_turnover": return `换手率较低，进入前 ${limit}（第 ${rank} 名）`;
+    case "momentum_skip": return `12–1 动量居前，进入前 ${limit}（第 ${rank} 名）`;
+    case "lowvol_lowturn_composite": return `低波与低换手综合居前，进入前 ${limit}（第 ${rank} 名）`;
+    default: return limit > 0 ? `排名进入前 ${limit}（第 ${rank} 名）` : `排名第 ${rank}`;
+  }
+}
+
+export function strategyRationale(recipe: Recipe | undefined): string {
+  if (!recipe) return "";
+  const pool = recipe.universe.indexSymbol === "000905.SH" ? "中证500"
+    : recipe.universe.indexSymbol === "000300.SH" ? "沪深300"
+    : (recipe.universe.indexSymbol ?? recipe.market);
+  const top = recipe.ranking.topN;
+  const direction = recipe.ranking.direction === "asc" ? "越低越靠前" : "越高越靠前";
+  switch (recipe.factor.kind) {
+    case "rolling_return_std":
+      return `${pool} · 选取近 ${recipe.factor.lookbackWindow} 日收益波动最低的 ${top} 只（波动率${direction}）`;
+    case "mean_turnover":
+      return `${pool} · 选取近 ${recipe.factor.turnoverWindow ?? 20} 日换手率最低的 ${top} 只（换手率${direction}）`;
+    case "momentum_skip":
+      return `${pool} · 选取近 ${recipe.factor.lookbackWindow} 日（跳过近 ${recipe.factor.skipBars ?? 20} 日）涨幅居前的 ${top} 只（动量${direction}）`;
+    case "lowvol_lowturn_composite":
+      return `${pool} · 选取低波动与低换手综合最优的 ${top} 只（综合分${direction}）`;
+    default:
+      return `${pool} · 按 ${recipe.factor.formula} 选取前 ${top} 只`;
+  }
+}
+
+export function formatMetricValue(metric: ActualMetric): string {
+  return metric.value;
 }
 
 export function searchRank(rows: Stock[], query: string, by: SortKey, descending: boolean): Stock[] {
@@ -408,6 +643,10 @@ export function searchRank(rows: Stock[], query: string, by: SortKey, descending
       if (x == null || y == null) return x == null ? (y == null ? 0 : 1) : -1;
       const cmp = typeof x === "string" ? x.localeCompare(String(y)) : Number(x) - Number(y);
       if (cmp !== 0) return (descending ? -1 : 1) * cmp;
+      // Equal values keep the engine's original ranking order (same score never reorders arbitrarily).
+      const rankA = a.rank ?? Number.MAX_SAFE_INTEGER;
+      const rankB = b.rank ?? Number.MAX_SAFE_INTEGER;
+      if (rankA !== rankB) return rankA - rankB;
       return (a.symbol ?? a.instrumentId).localeCompare(b.symbol ?? b.instrumentId);
     });
 }
@@ -424,7 +663,7 @@ export function runRequest(
     mode,
     revision: binding?.currentRevision ?? 0,
     requestId,
-    ...(mode === "replay" ? { sessionDate } : {}),
+    ...(mode === "replay" ? (sessionDate ? { sessionDate } : { autoDate: true }) : {}),
   };
 }
 

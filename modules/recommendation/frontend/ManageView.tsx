@@ -1,18 +1,19 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
-  TxAlert, TxButton, TxDialog, TxDisclosure, TxEmpty, TxField, TxIcon, TxInput, TxPopover, TxRow,
+  TxAlert, TxButton, TxDialog, TxDisclosure, TxField, TxIcon, TxInput, TxRow, TxSelect,
   TxSettingsGroup, TxSettingsNote, TxSettingsPage, TxSkeleton, TxStatus, TxSwitch, TxTable, TxTd, TxTh,
   type ModuleContext,
 } from "@talyx/sdk";
 import { errorInfo, recommendationApi } from "./api";
 import { t } from "./i18n";
 import {
-  activationLabel, blockingCodeLabel, blockingNextStep, channelLabel, jobStageLabel, jobStateLabel, modeLabel,
-  noticeKindLabel, shortStrategyName,
+  activationLabel, blockingCodeLabel, blockingNextStep, channelLabel, jobPhaseLabel, jobStateLabel, modeLabel,
+  noticeKindLabel, poolLabel, shortStrategyName, strategyRationaleText, templateLabel,
 } from "./labels";
 import {
-  createRequestId, isBusy, isIsoDate, normalizeContinuousReasons, stamp, suggestedReplayDate,
-  type Binding, type Dashboard, type Job, type Recipe, type Source,
+  actualMetrics, createRequestId, isBusy, matchScoreLabel, normalizeContinuousReasons, selectionReason, stamp,
+  suggestedReplayDate,
+  type Binding, type Dashboard, type Job, type MissingStock, type Payload, type Recipe, type Source, type Template,
 } from "./model";
 
 interface ManageViewProps {
@@ -38,6 +39,17 @@ function jobStatusTone(state: Job["state"]): "off" | "busy" | "done" | "review" 
   }
 }
 
+type PreviewState = {
+  status: string;
+  sessionDate?: string | null;
+  payload?: Payload | null;
+  message?: string;
+  blockingCodes?: string[];
+  missingStocks?: MissingStock[];
+  tentative?: boolean;
+  completeCount?: number;
+};
+
 export function ManageView({
   ctx, dashboard, actionBusy, onToggleBinding, onStartRun, onCancelJob, onSetNotifications,
   onRefreshDashboard, onOpenSnapshotId,
@@ -45,16 +57,56 @@ export function ManageView({
   const api = useMemo(() => recommendationApi(ctx), [ctx]);
 
   const [sources, setSources] = useState<Source[]>([]);
-  const [sourcesLoading, setSourcesLoading] = useState(true);
+  const [sourcesLoading, setSourcesLoading] = useState(false);
   const [sourcesError, setSourcesError] = useState<{ code: string; message: string; traceId?: string; permission: boolean } | null>(null);
   const [inspectingKey, setInspectingKey] = useState<string | null>(null);
   const [confirmImport, setConfirmImport] = useState<Source | null>(null);
   const [importing, setImporting] = useState(false);
   const [sourceActionError, setSourceActionError] = useState<string | null>(null);
   const [notifyBusy, setNotifyBusy] = useState(false);
-  const [replayTarget, setReplayTarget] = useState<string | null>(null);
-  const replayDateDefault = suggestedReplayDate(dashboard);
-  const [replayDate, setReplayDate] = useState(replayDateDefault);
+  const [sourcesLoaded, setSourcesLoaded] = useState(false);
+
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editingRecipe, setEditingRecipe] = useState<Recipe | null>(null);
+  const [templateId, setTemplateId] = useState("");
+  const [recipeName, setRecipeName] = useState("");
+  const [pool, setPool] = useState("000905.SH");
+  const [lookback, setLookback] = useState(250);
+  const [topN, setTopN] = useState(20);
+  const [turnoverWindow, setTurnoverWindow] = useState(20);
+  const [preview, setPreview] = useState<PreviewState | null>(null);
+  const [editorBusy, setEditorBusy] = useState(false);
+  const [editorError, setEditorError] = useState<string | null>(null);
+
+  const templates: Template[] = useMemo(() => {
+    if (dashboard.templates && dashboard.templates.length > 0) return dashboard.templates;
+    return dashboard.recipes.map(recipe => ({ ...recipe, templateId: recipe.templateId || recipe.recipeId, name: recipe.strategyName }));
+  }, [dashboard.templates, dashboard.recipes]);
+
+  const recipeById = useMemo(
+    () => new Map(dashboard.recipes.map(r => [r.recipeId, r])),
+    [dashboard.recipes],
+  );
+  const bindingById = useMemo(
+    () => new Map(dashboard.bindings.map(b => [b.bindingId, b])),
+    [dashboard.bindings],
+  );
+  const recipeForBinding = (bindingId: string): Recipe | undefined => {
+    const direct = dashboard.recipes.find(r => r.bindingId === bindingId);
+    if (direct) return direct;
+    const binding = bindingById.get(bindingId);
+    return binding?.recipeId ? recipeById.get(binding.recipeId) : undefined;
+  };
+  const bindingLabel = useCallback((bindingId: string): string => {
+    const recipe = recipeForBinding(bindingId);
+    if (recipe) return shortStrategyName(recipe);
+    const binding = bindingById.get(bindingId);
+    if (binding?.recipeId) {
+      const matched = recipeById.get(binding.recipeId);
+      if (matched) return shortStrategyName(matched);
+    }
+    return binding?.name || t("Imported history binding");
+  }, [dashboard.recipes, bindingById, recipeById]);
 
   const loadSources = useCallback(async () => {
     setSourcesLoading(true);
@@ -62,16 +114,13 @@ export function ManageView({
     try {
       const response = await api.sources();
       setSources(response.items ?? []);
+      setSourcesLoaded(true);
     } catch (error) {
       setSourcesError(errorInfo(error));
     } finally {
       setSourcesLoading(false);
     }
   }, [api]);
-
-  useEffect(() => {
-    void loadSources();
-  }, [loadSources]);
 
   const handleInspect = async (source: Source) => {
     const key = `${source.objectId}:${source.runId}`;
@@ -117,221 +166,259 @@ export function ManageView({
     }
   };
 
-  const recipeById = useMemo(
-    () => new Map(dashboard.recipes.map(r => [r.recipeId, r])),
-    [dashboard.recipes],
+  const chosenTemplate = useMemo(
+    () => templates.find(item => item.templateId === templateId) ?? templates[0],
+    [templates, templateId],
   );
-  const bindingById = useMemo(
-    () => new Map(dashboard.bindings.map(b => [b.bindingId, b])),
-    [dashboard.bindings],
-  );
+
+  const resetEditorFrom = (source: Recipe | Template | undefined) => {
+    const template = source ?? templates[0];
+    setTemplateId(template?.templateId ?? template?.recipeId ?? "");
+    setPool(template?.universe.indexSymbol ?? "000905.SH");
+    setLookback(template?.factor.lookbackWindow ?? 250);
+    setTopN(template?.ranking.topN ?? 20);
+    setTurnoverWindow(template?.factor.turnoverWindow ?? 20);
+  };
+
+  const openNew = () => {
+    setEditingRecipe(null);
+    const base = templates[0];
+    resetEditorFrom(base);
+    setRecipeName("");
+    setPreview(null);
+    setEditorError(null);
+    setEditorOpen(true);
+  };
+
+  const openEdit = (recipe: Recipe) => {
+    setEditingRecipe(recipe);
+    resetEditorFrom(recipe);
+    setRecipeName(recipe.strategyName);
+    setPreview(null);
+    setEditorError(null);
+    setEditorOpen(true);
+  };
+
+  const overridesForEditor = () => {
+    const overrides: Record<string, unknown> = {
+      indexSymbol: pool,
+      lookbackWindow: Number(lookback),
+      topN: Number(topN),
+    };
+    const kind = (editingRecipe ?? chosenTemplate)?.factor.kind;
+    if (kind === "mean_turnover" || kind === "lowvol_lowturn_composite") {
+      overrides.turnoverWindow = Number(turnoverWindow);
+    }
+    if (kind === "momentum_skip") {
+      const baseSkip = (editingRecipe ?? chosenTemplate)?.factor.skipBars ?? 20;
+      if (Number(lookback) <= baseSkip) {
+        setEditorError(t("Lookback window must be larger than the momentum skip window."));
+        return null;
+      }
+      overrides.skipBars = baseSkip;
+    }
+    return overrides;
+  };
+
+  const handlePreview = async () => {
+    setEditorError(null);
+    const overrides = overridesForEditor();
+    if (!overrides) return;
+    setEditorBusy(true);
+    try {
+      const result = await api.previewRecipe({
+        ...(editingRecipe ? { recipeId: editingRecipe.recipeId } : { templateId: chosenTemplate?.templateId }),
+        name: recipeName || editingRecipe?.strategyName || chosenTemplate?.name || "Strategy",
+        overrides,
+      });
+      setPreview(result as PreviewState);
+    } catch (error) {
+      setEditorError(errorInfo(error).message);
+    } finally {
+      setEditorBusy(false);
+    }
+  };
+
+  const handleSave = async () => {
+    setEditorError(null);
+    const overrides = overridesForEditor();
+    if (!overrides) return;
+    const name = recipeName.trim();
+    if (!name) {
+      setEditorError(t("Please enter a strategy name."));
+      return;
+    }
+    setEditorBusy(true);
+    try {
+      if (editingRecipe) {
+        await api.updateRecipe(editingRecipe.recipeId, { name, overrides });
+      } else {
+        await api.createRecipe({ templateId: chosenTemplate?.templateId || "", name, overrides });
+      }
+      setEditorOpen(false);
+      setPreview(null);
+      await onRefreshDashboard();
+    } catch (error) {
+      setEditorError(errorInfo(error).message);
+    } finally {
+      setEditorBusy(false);
+    }
+  };
+
+  const handleCopy = async (recipe: Recipe) => {
+    setEditorError(null);
+    try {
+      await api.copyRecipe(recipe.recipeId, {});
+      await onRefreshDashboard();
+    } catch (error) {
+      setEditorError(errorInfo(error).message);
+    }
+  };
+
   const continuousReasons = useMemo(
     () => normalizeContinuousReasons(dashboard.continuous?.reasons),
     [dashboard.continuous?.reasons],
   );
-
-  const bindingLabel = useCallback((bindingId: string): string => {
-    const recipe = dashboard.recipes.find(r => r.bindingId === bindingId);
-    if (recipe) return shortStrategyName(recipe);
-    const binding = bindingById.get(bindingId);
-    if (binding?.recipeId) {
-      const matched = recipeById.get(binding.recipeId);
-      if (matched) return shortStrategyName(matched);
-    }
-    return binding?.name || t("Imported history binding");
-  }, [dashboard.recipes, bindingById, recipeById]);
-
-  // Merge registered recipes (even if binding not yet registered) + any extra imported bindings
+  const replayDateDefault = suggestedReplayDate(dashboard);
   const bindingRows = useMemo(() => {
     const seen = new Set<string>();
     const rows: { id: string; title: string; recipe?: Recipe; binding?: Binding }[] = [];
     for (const recipe of dashboard.recipes) {
       seen.add(recipe.bindingId);
-      rows.push({
-        id: recipe.bindingId,
-        title: recipe.displayName || recipe.strategyName,
-        recipe,
-        binding: bindingById.get(recipe.bindingId),
-      });
+      rows.push({ id: recipe.bindingId, title: recipe.displayName || recipe.strategyName, recipe, binding: bindingById.get(recipe.bindingId) });
     }
     for (const binding of dashboard.bindings) {
       if (seen.has(binding.bindingId)) continue;
-      rows.push({
-        id: binding.bindingId,
-        title: binding.name ?? binding.recipeId ?? t("Imported history binding"),
-        recipe: binding.recipeId ? recipeById.get(binding.recipeId) : undefined,
-        binding,
-      });
+      rows.push({ id: binding.bindingId, title: binding.name ?? binding.recipeId ?? t("Imported history binding"),
+        recipe: binding.recipeId ? recipeById.get(binding.recipeId) : undefined, binding });
     }
     return rows;
   }, [dashboard.recipes, dashboard.bindings, bindingById, recipeById]);
 
+  const previewRows = preview?.payload?.targets ?? preview?.payload?.ranking?.slice(0, preview?.payload?.targets?.length ? preview.payload.targets.length : 10) ?? [];
+  const previewRecipe = editingRecipe ?? recipeById.get(chosenTemplate?.templateId ?? "") ?? (chosenTemplate as Recipe | undefined);
+
   return (
     <div className="rec-scroll">
       <div className="rec-manage-wrap">
-        <TxSettingsPage
-          lede={t("Control post-close automatic watch runs, inspect and import verified Quant run histories, monitor job status and review original-strategy preflight gates.")}
-        >
-          {/* 1. Bindings & Verification */}
+        <TxSettingsPage lede={t("Manage your daily strategies. Run a trial, then use manual runs or turn on automatic post-close updates.")}>
           <TxSettingsGroup
-            title={t("Strategy bindings")}
-            detail={t("Enabling a binding allows automatic post-close forward watch runs. A binding must pass historical replay verification first.")}
-          >
-            {bindingRows.length === 0 ? (
-              <TxSettingsNote>{t("No strategy bindings registered in this workspace.")}</TxSettingsNote>
-            ) : (
-              bindingRows.map(({ id, title, recipe, binding }) => {
-                const busy = dashboard.jobs.some(job => job.bindingId === id && isBusy(job));
-                const displayTitle = recipe ? shortStrategyName(recipe) : title;
-                const guidance = !binding
-                  ? t("Not registered yet — run a historical replay to register and verify")
-                  : !binding.verified
-                    ? t("Run a historical replay on {date} to verify this strategy, then enable automatic post-close updates.", { date: replayDateDefault })
-                    : binding.activation === "enabled"
-                      ? t("Automatic post-close updates are enabled.")
-                      : t("Verified. Enable automatic post-close updates when ready.");
-                return (
-                  <div className="rec-binding-row" key={id}>
-                    <div className="rec-binding-copy">
-                      <div className="rec-binding-name">{displayTitle}</div>
-                      <div className="rec-binding-detail">{guidance}</div>
-                    </div>
-                    <div className="rec-action-row">
-                      <span
-                        className="rec-badge"
-                        data-tone={binding?.activation === "enabled" ? "select" : binding?.activation === "paused" ? "warn" : "muted"}
-                      >
-                        {activationLabel(binding?.activation)}
-                      </span>
-                      <span className="rec-badge" data-tone={binding?.verified ? undefined : "warn"}>
-                        {binding?.verified ? t("Verified") : t("Unverified")}
-                      </span>
-                      {binding ? (
-                        binding.activation === "enabled" ? (
-                          <TxButton
-                            size="sm"
-                            disabled={actionBusy}
-                            onClick={() => void onToggleBinding(binding, false)}
-                          >
-                            <TxIcon name="pause" />
-                            {t("Pause")}
-                          </TxButton>
-                        ) : (
-                          <TxButton
-                            size="sm"
-                            disabled={actionBusy || !binding.verified}
-                            title={binding.verified ? t("Enable post-close automatic runs") : t("Run a replay first to verify")}
-                            onClick={() => void onToggleBinding(binding, true)}
-                          >
-                            <TxIcon name="play" />
-                            {t("Enable")}
-                          </TxButton>
-                        )
-                      ) : null}
-                      {recipe && (
-                        <TxPopover
-                          open={replayTarget === recipe.recipeId}
-                          onOpenChange={open => {
-                            setReplayTarget(open ? recipe.recipeId : null);
-                            if (open) setReplayDate(replayDateDefault);
-                          }}
-                          align="end"
-                          label={t("Verify replay")}
-                          trigger={
-                            <TxButton
-                              size="sm"
-                              variant="quiet"
-                              disabled={actionBusy || busy}
-                              onClick={() => {
-                                setReplayDate(replayDateDefault);
-                                setReplayTarget(recipe.recipeId);
-                              }}
-                            >
-                              {t("Verify replay")}
-                            </TxButton>
-                          }
-                        >
-                          <div className="rec-run-pop">
-                            <TxField
-                              label={t("Session date")}
-                              hint={t("Default is the latest trading day with available data ({date}); you can enter another trading day.", { date: replayDateDefault })}
-                              error={isIsoDate(replayDate) ? undefined : t("Enter a valid YYYY-MM-DD date.")}
-                            >
-                              <TxInput
-                                type="date"
-                                value={replayDate}
-                                onChange={event => setReplayDate(event.target.value)}
-                              />
-                            </TxField>
-                            <div className="rec-run-pop-actions">
-                              <TxButton size="sm" variant="quiet" onClick={() => setReplayTarget(null)}>
-                                {t("Cancel")}
-                              </TxButton>
-                              <TxButton
-                                size="sm"
-                                variant="primary"
-                                disabled={actionBusy || !isIsoDate(replayDate)}
-                                onClick={() => {
-                                  const picked = replayDate;
-                                  setReplayTarget(null);
-                                  void onStartRun(recipe, "replay", picked);
-                                }}
-                              >
-                                {t("Start replay")}
-                              </TxButton>
-                            </div>
-                          </div>
-                        </TxPopover>
-                      )}
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </TxSettingsGroup>
-
-          {/* 2. Quant Sources: Inspect & Confirmation-gated Import */}
-          <TxSettingsGroup
-            title={t("Quant history sources")}
-            detail={t("Inspect completed Quant strategy runs before importing their verified decision and simulation history as replay snapshots.")}
+            title={t("My strategies")}
+            detail={t("Create from a template, copy, tune the stock pool, window and top count. Built-in strategies stay unchanged.")}
             action={
-              <TxButton size="sm" loading={sourcesLoading} onClick={() => void loadSources()}>
-                <TxIcon name="refresh" />
-                {t("Refresh sources")}
+              <TxButton size="sm" variant="primary" onClick={openNew}>
+                <TxIcon name="plus" />
+                {t("New strategy")}
               </TxButton>
             }
           >
-            {sourceActionError && (
-              <div className="rec-pad">
-                <TxAlert tone="failed" title={t("Source action failed")}>{sourceActionError}</TxAlert>
-              </div>
+            {dashboard.recipes.length === 0 ? (
+              <TxSettingsNote>{t("No strategies yet.")}</TxSettingsNote>
+            ) : dashboard.recipes.map(recipe => {
+              const binding = bindingById.get(recipe.bindingId);
+              const busy = dashboard.jobs.some(job => job.bindingId === recipe.bindingId && isBusy(job));
+              const enabled = binding?.activation === "enabled";
+              const verified = Boolean(binding?.verified);
+              return (
+                <div className="rec-strategy-row" key={recipe.recipeId}>
+                  <div className="rec-binding-copy">
+                    <div className="rec-binding-name">
+                      {recipe.strategyName || shortStrategyName(recipe)}
+                      <span className="rec-badge" data-tone={recipe.custom ? "select" : "muted"}>{recipe.custom ? t("Custom") : t("Built-in")}</span>
+                      {recipe.custom && <span className="rec-sub"> {recipe.customVersion ?? recipe.recipeVersion}</span>}
+                    </div>
+                    <div className="rec-binding-detail">{strategyRationaleText(recipe)}</div>
+                    <div className="rec-binding-detail">
+                      {t("Pool")}: {poolLabel(recipe.universe.indexSymbol)} · {t("Window")}: {recipe.factor.lookbackWindow} {t("days")} · {t("Top N")}: {recipe.ranking.topN}
+                      {binding ? ` · ${verified ? t("Verified") : t("Not verified")} · ${activationLabel(binding.activation)}` : ` · ${t("Not started")}`}
+                    </div>
+                  </div>
+                  <div className="rec-action-row">
+                    <label className="rec-auto-switch">
+                      <span className="rec-meta-label">{t("Auto after close")}</span>
+                      <TxSwitch
+                        label={t("Auto after close")}
+                        hideLabel
+                        checked={enabled}
+                        disabled={actionBusy || !binding || !verified}
+                        onCheckedChange={next => { if (binding) void onToggleBinding(binding, next); }}
+                      />
+                    </label>
+                    <TxButton
+                      size="sm"
+                      disabled={actionBusy || busy}
+                      title={t("Trial on the most recent complete trading day")}
+                      onClick={() => void onStartRun(recipe, "replay", "")}
+                    >
+                      <TxIcon name="history" />
+                      {t("Trial run")}
+                    </TxButton>
+                    <TxButton
+                      size="sm"
+                      variant="primary"
+                      disabled={actionBusy || busy || !verified}
+                      title={verified ? t("Run once now; the auto switch stays unchanged") : t("Run a trial first")}
+                      onClick={() => void onStartRun(recipe, "forward", "")}
+                    >
+                      <TxIcon name="play" />
+                      {t("Run once")}
+                    </TxButton>
+                    {recipe.custom && (
+                      <>
+                        <TxButton size="sm" variant="quiet" disabled={actionBusy} onClick={() => openEdit(recipe)}>
+                          {t("Edit")}
+                        </TxButton>
+                      </>
+                    )}
+                    <TxButton size="sm" variant="quiet" disabled={actionBusy} onClick={() => void handleCopy(recipe)}>
+                      {t("Copy")}
+                    </TxButton>
+                  </div>
+                </div>
+              );
+            })}
+            {editorError && !editorOpen && (
+              <div className="rec-pad"><TxAlert tone="failed" title={t("Action failed")}>{editorError}</TxAlert></div>
             )}
-            {sourcesError ? (
+          </TxSettingsGroup>
+
+          <TxSettingsGroup
+            title={t("Advanced / system diagnostics")}
+            detail={t("Engineering diagnostics for support and audits. Normal daily use does not require these details.")}
+          >
+            <TxDisclosure label={t("Quant history imports (review only)")} defaultOpen={false}>
+              <TxSettingsNote>
+                {t("Quant imports add historical decisions and simulated records for review only; they are not daily strategies.")}
+              </TxSettingsNote>
               <div className="rec-pad">
-                <TxAlert
-                  tone="failed"
-                  title={sourcesError.permission ? t("Permission denied reading sources") : t("Failed to load sources")}
-                  actions={<TxButton size="sm" onClick={() => void loadSources()}>{t("Retry")}</TxButton>}
-                >
-                  {sourcesError.message}
-                  {sourcesError.traceId ? ` (${sourcesError.code} · ${sourcesError.traceId})` : ""}
-                </TxAlert>
+                <TxButton size="sm" loading={sourcesLoading} onClick={() => void loadSources()}>
+                  <TxIcon name="refresh" />
+                  {t("Refresh sources")}
+                </TxButton>
               </div>
-            ) : sourcesLoading ? (
-              <div className="rec-pad" aria-busy="true">
-                <TxSkeleton width="50%" />
-                <TxSkeleton width="90%" />
-              </div>
-            ) : sources.length === 0 ? (
-              <TxSettingsNote>{t("No completed Quant strategy runs were found in this workspace.")}</TxSettingsNote>
-            ) : (
-              sources.map(source => {
+              {!sourcesLoaded && !sourcesLoading && !sourcesError && (
+                <TxSettingsNote>{t("Inspect completed Quant strategy runs before importing their verified decision and simulation history as replay snapshots.")}</TxSettingsNote>
+              )}
+              {sourceActionError && (
+                <div className="rec-pad"><TxAlert tone="failed" title={t("Source action failed")}>{sourceActionError}</TxAlert></div>
+              )}
+              {sourcesError ? (
+                <div className="rec-pad">
+                  <TxAlert tone="failed" title={sourcesError.permission ? t("Permission denied reading sources") : t("Failed to load sources")}
+                    actions={<TxButton size="sm" onClick={() => void loadSources()}>{t("Retry")}</TxButton>}>
+                    {sourcesError.message}
+                  </TxAlert>
+                </div>
+              ) : sourcesLoading ? (
+                <div className="rec-pad" aria-busy="true"><TxSkeleton width="50%" /><TxSkeleton width="90%" /></div>
+              ) : sourcesLoaded && sources.length === 0 ? (
+                <TxSettingsNote>{t("No completed Quant strategy runs were found in this workspace.")}</TxSettingsNote>
+              ) : sources.map(source => {
                 const key = `${source.objectId}:${source.runId}`;
                 const busyThis = inspectingKey === key;
                 const alreadyImported = bindingById.has(source.bindingId);
                 const totalsText = source.totals
-                  ? Object.entries(source.totals).map(([k, v]) => `${k}=${String(v)}`).join(" · ")
-                  : "";
+                  ? Object.entries(source.totals).map(([k, v]) => `${k}=${String(v)}`).join(" · ") : "";
                 return (
                   <div className="rec-binding-row" key={key}>
                     <div className="rec-binding-copy">
@@ -340,220 +427,137 @@ export function ManageView({
                         {t("Profile {profile} · Run {run}", { profile: source.profile, run: source.runId.slice(0, 16) })}
                         {source.channels.length > 0 ? ` · ${source.channels.map(channelLabel).join(", ")}` : ""}
                         {totalsText ? ` · ${totalsText}` : ""}
-                        {source.reason ? ` — ${source.reason}` : ""}
                       </div>
                     </div>
                     <div className="rec-action-row">
-                      <span className="rec-badge" data-tone={alreadyImported || source.verified ? "select" : source.reason ? "warn" : "muted"}>
-                        {alreadyImported ? t("Imported") : source.verified ? t("Verified") : source.capability}
-                      </span>
-                      <TxButton
-                        size="sm"
-                        loading={busyThis}
-                        disabled={actionBusy || importing}
-                        onClick={() => void handleInspect(source)}
-                      >
-                        <TxIcon name="file-search" />
-                        {t("Inspect")}
+                      <TxButton size="sm" loading={busyThis} disabled={actionBusy || importing} onClick={() => void handleInspect(source)}>
+                        <TxIcon name="file-search" />{t("Inspect")}
                       </TxButton>
-                      <TxButton
-                        size="sm"
-                        variant="primary"
-                        disabled={actionBusy || importing || busyThis || alreadyImported}
-                        onClick={() => setConfirmImport(source)}
-                      >
-                        <TxIcon name="download-box" />
-                        {alreadyImported ? t("Imported") : t("Import")}
+                      <TxButton size="sm" variant="primary" disabled={actionBusy || importing || busyThis || alreadyImported}
+                        onClick={() => setConfirmImport(source)}>
+                        <TxIcon name="download-box" />{alreadyImported ? t("Imported") : t("Import")}
                       </TxButton>
                     </div>
                   </div>
                 );
-              })
-            )}
-          </TxSettingsGroup>
+              })}
+            </TxDisclosure>
 
-          {/* 3. Jobs Queue & Cancel */}
-          <TxSettingsGroup
-            title={t("Jobs queue ({count})", { count: dashboard.jobs.length })}
-            detail={t("Tracks daily watch runs and Quant history imports. Blocked jobs publish no snapshot and never report false exits.")}
-            action={
-              <TxButton size="sm" variant="quiet" onClick={() => void onRefreshDashboard()}>
-                <TxIcon name="refresh" />
-                {t("Refresh")}
-              </TxButton>
-            }
-          >
-            {dashboard.jobs.length === 0 ? (
-              <TxSettingsNote>{t("No runs or imports recorded yet.")}</TxSettingsNote>
-            ) : (
-              <div className="rec-table-wrap">
-                <TxTable density="compact">
-                  <thead>
-                    <tr>
-                      <TxTh>{t("Strategy")}</TxTh>
-                      <TxTh>{t("Mode")}</TxTh>
-                      <TxTh>{t("Session")}</TxTh>
-                      <TxTh>{t("State")}</TxTh>
-                      <TxTh>{t("Stage")}</TxTh>
-                      <TxTh>{t("Created")}</TxTh>
-                      <TxTh>{t("Outcome / Details")}</TxTh>
-                      <TxTh align="right">{t("Action")}</TxTh>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {dashboard.jobs.map(job => {
-                      const codes = job.result?.blockingCodes ?? [];
-                      const missing = job.result?.missingSymbols ?? [];
-                      const nextStep = job.state === "blocked"
-                        ? blockingNextStep(codes, job.sessionDate, replayDateDefault)
-                        : null;
-                      return (
-                        <tr key={job.id}>
-                          <TxTd>{bindingLabel(job.bindingId)}</TxTd>
-                          <TxTd>{modeLabel(job.mode)}</TxTd>
-                          <TxTd className="tx-num">{job.sessionDate || "—"}</TxTd>
-                          <TxTd>
-                            <TxStatus tone={jobStatusTone(job.state)} label={jobStateLabel(job.state)} />
-                          </TxTd>
-                          <TxTd className="rec-sub">{jobStageLabel(job.stage)}</TxTd>
-                          <TxTd className="tx-num rec-sub">{stamp(job.createdAtMs)}</TxTd>
-                          <TxTd className="tx-cell-wrap">
-                            {job.state === "blocked" && (
-                              <div className="rec-chips">
-                                {codes.map(code => (
-                                  <span key={code} className="rec-chip" data-tone="warn">
-                                    {blockingCodeLabel(code)} ({code})
-                                  </span>
-                                ))}
-                                {missing.length > 0 && (
-                                  <span className="rec-chip" data-tone="warn">
-                                    {t("Missing {count}: {symbols}", {
-                                      count: missing.length,
-                                      symbols: missing.slice(0, 6).join(", "),
-                                    })}
-                                  </span>
-                                )}
-                                {job.result?.message ? (
-                                  <span className="rec-sub">{job.result.message}</span>
-                                ) : (!codes.length && !missing.length && (
-                                  <span className="rec-sub">{t("Blocked by data gate")}</span>
-                                ))}
-                                {nextStep && <span className="rec-sub">{nextStep}</span>}
-                              </div>
-                            )}
-                            {job.state === "failed" && (
-                              <span className="tx-error">
-                                {job.result?.message ?? job.result?.error ?? job.result?.errorCode ?? job.result?.code ?? t("Run failed")}
-                              </span>
-                            )}
-                            {job.state === "succeeded" && (
-                              <span className="rec-sub">
-                                {job.result?.reused ? t("Reused existing snapshot") : ""}
-                                {job.result?.decisionCount != null
-                                  ? t("{decisions} decisions · {simulations} simulations", {
-                                    decisions: job.result.decisionCount,
-                                    simulations: job.result.simulationCount ?? 0,
-                                  })
-                                  : job.result?.snapshotId
-                                    ? `${job.result.reused ? " · " : ""}${job.result.snapshotId.slice(0, 12)}`
-                                    : t("Completed")}
-                              </span>
-                            )}
-                            {(job.state === "queued" || job.state === "running" || job.state === "cancelled") && (
-                              <span className="rec-sub">—</span>
-                            )}
-                          </TxTd>
-                          <TxTd align="right">
-                            {job.cancellable && isBusy(job) ? (
-                              <TxButton size="sm" disabled={actionBusy} onClick={() => void onCancelJob(job.id)}>
-                                <TxIcon name="stop" />
-                                {t("Cancel")}
-                              </TxButton>
-                            ) : job.state === "succeeded" && job.result?.snapshotId ? (
-                              <TxButton
-                                size="sm"
-                                variant="quiet"
-                                onClick={() => onOpenSnapshotId(job.result!.snapshotId!)}
-                              >
-                                {t("View")}
-                              </TxButton>
-                            ) : null}
-                          </TxTd>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </TxTable>
-              </div>
-            )}
-          </TxSettingsGroup>
+            <TxDisclosure label={t("Jobs queue ({count})", { count: dashboard.jobs.length })} defaultOpen={false}>
+              {dashboard.jobs.length === 0 ? (
+                <TxSettingsNote>{t("No runs or imports recorded yet.")}</TxSettingsNote>
+              ) : (
+                <div className="rec-table-wrap">
+                  <TxTable density="compact">
+                    <thead>
+                      <tr>
+                        <TxTh>{t("Strategy")}</TxTh><TxTh>{t("Mode")}</TxTh><TxTh>{t("Session")}</TxTh>
+                        <TxTh>{t("State")}</TxTh><TxTh>{t("Stage")}</TxTh><TxTh>{t("Created")}</TxTh>
+                        <TxTh>{t("Outcome / Details")}</TxTh><TxTh align="right">{t("Action")}</TxTh>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {dashboard.jobs.map(job => {
+                        const codes = job.result?.blockingCodes ?? [];
+                        const missing = job.result?.missingSymbols ?? [];
+                        const nextStep = job.state === "blocked"
+                          ? blockingNextStep(codes, job.sessionDate, replayDateDefault) : null;
+                        return (
+                          <tr key={job.id}>
+                            <TxTd>{bindingLabel(job.bindingId)}</TxTd>
+                            <TxTd>{modeLabel(job.mode)}</TxTd>
+                            <TxTd className="tx-num">{job.sessionDate || "—"}</TxTd>
+                            <TxTd><TxStatus tone={jobStatusTone(job.state)} label={jobStateLabel(job.state)} /></TxTd>
+                            <TxTd className="rec-sub">
+                              {jobPhaseLabel(job.progress?.phase || job.stage)}
+                              {job.progress?.done != null && job.progress?.total != null ? ` ${job.progress.done}/${job.progress.total}` : ""}
+                            </TxTd>
+                            <TxTd className="tx-num rec-sub">{stamp(job.createdAtMs)}</TxTd>
+                            <TxTd className="tx-cell-wrap">
+                              {job.state === "blocked" && (
+                                <div className="rec-chips">
+                                  {codes.map(code => (
+                                    <span key={code} className="rec-chip" data-tone="warn">
+                                      {blockingCodeLabel(code)} ({code})
+                                    </span>
+                                  ))}
+                                  {missing.length > 0 && (
+                                    <span className="rec-chip" data-tone="warn">
+                                      {t("Missing {count}: {symbols}", { count: missing.length, symbols: missing.slice(0, 6).join(", ") })}
+                                    </span>
+                                  )}
+                                  {job.result?.message ? (
+                                    <span className="rec-sub">{job.result.message}</span>
+                                  ) : (!codes.length && !missing.length && <span className="rec-sub">{t("Blocked by data gate")}</span>)}
+                                  {nextStep && <span className="rec-sub">{nextStep}</span>}
+                                </div>
+                              )}
+                              {job.state === "failed" && (
+                                <span className="tx-error">{job.result?.message ?? job.result?.error ?? job.result?.errorCode ?? job.result?.code ?? t("Run failed")}</span>
+                              )}
+                              {job.state === "succeeded" && (
+                                <span className="rec-sub">
+                                  {job.result?.reused ? t("Reused existing snapshot") : ""}
+                                  {job.result?.tentative ? `${job.result?.reused ? " · " : ""}${t("Tentative")}` : ""}
+                                  {job.result?.snapshotId ? `${(job.result?.reused || job.result?.tentative) ? " · " : ""}${job.result.snapshotId.slice(0, 12)}` : t("Completed")}
+                                </span>
+                              )}
+                            </TxTd>
+                            <TxTd align="right">
+                              {job.cancellable && isBusy(job) ? (
+                                <TxButton size="sm" disabled={actionBusy} onClick={() => void onCancelJob(job.id)}>
+                                  <TxIcon name="stop" />{t("Cancel")}
+                                </TxButton>
+                              ) : job.state === "succeeded" && job.result?.snapshotId ? (
+                                <TxButton size="sm" variant="quiet" onClick={() => onOpenSnapshotId(job.result!.snapshotId!)}>{t("View")}</TxButton>
+                              ) : null}
+                            </TxTd>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </TxTable>
+                </div>
+              )}
+            </TxDisclosure>
 
-          {/* 4. Notifications & Recent Alerts */}
-          <TxSettingsGroup
-            title={t("Notifications")}
-            detail={t("Notify when a post-close forward run publishes, is blocked by missing data, or recovers.")}
-          >
-            <TxRow
-              title={t("Post-close forward notifications")}
-              detail={t("Applies only to live forward runs. Historical replay and imports never emit live alerts.")}
-            >
-              <TxSwitch
-                label={t("Post-close forward notifications")}
-                hideLabel
-                checked={dashboard.notifications}
-                disabled={notifyBusy}
-                onCheckedChange={enabled => void handleNotifyToggle(enabled)}
-              />
-            </TxRow>
-            {(dashboard.notices?.length ?? 0) > 0 && dashboard.notices!.map(notice => (
+            <TxDisclosure label={t("Notifications")} defaultOpen={false}>
               <TxRow
-                key={`${notice.id}-${notice.kind}`}
-                title={
-                  <span className="rec-action-row">
-                    <span className="rec-badge" data-tone={notice.kind === "blocked" ? "warn" : "select"}>
-                      {noticeKindLabel(notice.kind)}
-                    </span>
-                    <span className="tx-num">{notice.sessionDate}</span>
-                  </span>
-                }
-                detail={
-                  notice.blockingCodes?.length
-                    ? `${stamp(notice.createdAtMs)} · ${notice.blockingCodes.join(", ")}`
-                    : stamp(notice.createdAtMs)
-                }
+                title={t("Post-close forward notifications")}
+                detail={t("Applies only to live forward runs. Historical replay and imports never emit live alerts.")}
               >
-                {notice.snapshotId && (
-                  <TxButton size="sm" variant="quiet" onClick={() => onOpenSnapshotId(notice.snapshotId!)}>
-                    {t("View")}
-                  </TxButton>
-                )}
+                <TxSwitch label={t("Post-close forward notifications")} hideLabel checked={dashboard.notifications}
+                  disabled={notifyBusy} onCheckedChange={enabled => void handleNotifyToggle(enabled)} />
               </TxRow>
-            ))}
-          </TxSettingsGroup>
+              {(dashboard.notices?.length ?? 0) > 0 && dashboard.notices!.map(notice => (
+                <TxRow key={`${notice.id}-${notice.kind}`}
+                  title={<span className="rec-action-row">
+                    <span className="rec-badge" data-tone={notice.kind === "blocked" ? "warn" : "select"}>{noticeKindLabel(notice.kind)}</span>
+                    <span className="tx-num">{notice.sessionDate}</span>
+                  </span>}
+                  detail={notice.blockingCodes?.length ? `${stamp(notice.createdAtMs)} · ${notice.blockingCodes.join(", ")}` : stamp(notice.createdAtMs)}>
+                  {notice.snapshotId && <TxButton size="sm" variant="quiet" onClick={() => onOpenSnapshotId(notice.snapshotId!)}>{t("View")}</TxButton>}
+                </TxRow>
+              ))}
+            </TxDisclosure>
 
-          {/* 5. Advanced / System diagnostics: engineering details collapsed for ordinary users */}
-          <TxSettingsGroup
-            title={t("Advanced / system diagnostics")}
-            detail={t("Engineering diagnostics for support and audits. Normal daily use does not require these details.")}
-          >
             <TxDisclosure label={t("Strategy revision details")} defaultOpen={false}>
               {bindingRows.map(({ id, title, binding }) => (
                 <div className="rec-binding-row" key={`diag-${id}`}>
                   <div className="rec-binding-copy">
                     <div className="rec-binding-name">{title}</div>
                     <div className="rec-binding-detail">
-                      {binding
-                        ? t("Revision r{current} · Active {active} · Baseline {run}", {
-                          current: binding.currentRevision,
-                          active: binding.activeRevision != null ? `r${binding.activeRevision}` : "—",
-                          run: binding.baselineRunId.slice(0, 14),
-                        })
-                        : t("Not registered yet — run a historical replay to register and verify")}
+                      {binding ? t("Revision r{current} · Active {active} · Baseline {run}", {
+                        current: binding.currentRevision,
+                        active: binding.activeRevision != null ? `r${binding.activeRevision}` : "—",
+                        run: binding.baselineRunId.slice(0, 14),
+                      }) : t("Not registered yet — run a historical replay to register and verify")}
                     </div>
                   </div>
                 </div>
               ))}
             </TxDisclosure>
+
             <TxDisclosure label={t("Original strategy continuous execution")} defaultOpen={false}>
               <div className="rec-reason-item">
                 <div className="rec-action-row">
@@ -567,76 +571,146 @@ export function ManageView({
                 {(dashboard.continuous?.blockingCodes?.length ?? 0) > 0 && (
                   <div className="rec-chips">
                     {dashboard.continuous.blockingCodes.map(code => (
-                      <span key={code} className="rec-chip" data-tone="warn">
-                        {blockingCodeLabel(code)} ({code})
-                      </span>
+                      <span key={code} className="rec-chip" data-tone="warn">{blockingCodeLabel(code)} ({code})</span>
                     ))}
                   </div>
                 )}
               </div>
               {continuousReasons.length === 0 ? (
-                <TxEmpty
-                  title={t("No continuous blockers reported")}
-                  text={t("All preflight requirements are clear.")}
-                />
-              ) : (
-                continuousReasons.map((reason, idx) => (
-                  <div key={`${reason.code}-${idx}`} className="rec-reason-item">
-                    <div className="rec-reason-head">
-                      <span className="rec-badge" data-tone="warn">{reason.code}</span>
-                      {reason.requirement && <span className="rec-code">{reason.requirement}</span>}
-                    </div>
-                    <div className="rec-reason-msg">{reason.message}</div>
-                    {reason.nextStep && (
-                      <div className="rec-reason-next">
-                        {t("Next step: {step}", { step: reason.nextStep })}
-                      </div>
-                    )}
-                    {reason.evidence && (
-                      <div className="rec-reason-ev">
-                        {t("Evidence: {evidence}", { evidence: reason.evidence })}
-                      </div>
-                    )}
+                <TxSettingsNote>{t("All preflight requirements are clear.")}</TxSettingsNote>
+              ) : continuousReasons.map((reason, idx) => (
+                <div key={`${reason.code}-${idx}`} className="rec-reason-item">
+                  <div className="rec-reason-head">
+                    <span className="rec-badge" data-tone="warn">{reason.code}</span>
+                    {reason.requirement && <span className="rec-code">{reason.requirement}</span>}
                   </div>
-                ))
-              )}
+                  <div className="rec-reason-msg">{reason.message}</div>
+                  {reason.nextStep && <div className="rec-reason-next">{t("Next step: {step}", { step: reason.nextStep })}</div>}
+                  {reason.evidence && <div className="rec-reason-ev">{t("Evidence: {evidence}", { evidence: reason.evidence })}</div>}
+                </div>
+              ))}
             </TxDisclosure>
           </TxSettingsGroup>
         </TxSettingsPage>
       </div>
 
-      {/* Confirmation dialog required before invoking POST /import */}
+      <TxDialog
+        open={editorOpen}
+        onOpenChange={open => { if (!editorBusy) setEditorOpen(open); }}
+        title={editingRecipe ? t("Edit strategy (new version)") : t("New strategy from template")}
+        footer={
+          <>
+            <TxButton size="sm" variant="quiet" disabled={editorBusy} onClick={() => setEditorOpen(false)}>{t("Cancel")}</TxButton>
+            <TxButton size="sm" disabled={editorBusy} loading={editorBusy && preview === null} onClick={() => void handlePreview()}>
+              {t("Trial preview")}
+            </TxButton>
+            <TxButton size="sm" variant="primary" disabled={editorBusy} loading={editorBusy} onClick={() => void handleSave()}>
+              {t("Save strategy")}
+            </TxButton>
+          </>
+        }
+      >
+        <div className="rec-editor">
+          {!editingRecipe && (
+            <TxField label={t("Template")}>
+              <TxSelect value={templateId} onChange={event => {
+                setTemplateId(event.target.value);
+                const next = templates.find(item => item.templateId === event.target.value);
+                resetEditorFrom(next);
+              }}>
+                {templates.map(template => (
+                  <option key={template.templateId} value={template.templateId}>
+                    {template.name} · {templateLabel(template.templateId)}
+                  </option>
+                ))}
+              </TxSelect>
+            </TxField>
+          )}
+          <TxField label={t("Strategy name")}>
+            <TxInput value={recipeName} maxLength={80} onChange={event => setRecipeName(event.target.value)} />
+          </TxField>
+          <div className="rec-editor-grid">
+            <TxField label={t("Stock pool")}>
+              <TxSelect value={pool} onChange={event => setPool(event.target.value)}>
+                <option value="000905.SH">{t("CSI 500")}</option>
+                <option value="000300.SH">{t("CSI 300")}</option>
+              </TxSelect>
+            </TxField>
+            <TxField label={t("Lookback window (trading days)")}>
+              <TxInput type="number" min={5} max={500} value={lookback}
+                onChange={event => setLookback(Number(event.target.value) || 0)} />
+            </TxField>
+            <TxField label={t("Top N")}>
+              <TxInput type="number" min={1} max={100} value={topN}
+                onChange={event => setTopN(Number(event.target.value) || 0)} />
+            </TxField>
+            {(chosenTemplate?.factor.kind === "mean_turnover" || chosenTemplate?.factor.kind === "lowvol_lowturn_composite"
+              || editingRecipe?.factor.kind === "mean_turnover" || editingRecipe?.factor.kind === "lowvol_lowturn_composite") && (
+              <TxField label={t("Turnover window (trading days)")}>
+                <TxInput type="number" min={2} max={500} value={turnoverWindow}
+                  onChange={event => setTurnoverWindow(Number(event.target.value) || 0)} />
+              </TxField>
+            )}
+          </div>
+          <p className="rec-sub">{strategyRationaleText(previewRecipe)}</p>
+          {editorError && <TxAlert tone="failed" title={t("Cannot save strategy")}>{editorError}</TxAlert>}
+          {preview && preview.status !== "ready" && (
+            <TxAlert tone="watch" title={t("Preview unavailable")}>
+              {preview.message || (preview.blockingCodes ?? []).join(", ")}
+            </TxAlert>
+          )}
+          {preview && preview.status === "ready" && preview.payload && (
+            <div className="rec-preview">
+              <div className="rec-meta-strip">
+                <span className="rec-meta-item">
+                  <span className="rec-meta-label">{t("Trading day")}</span>
+                  <span className="rec-meta-value tx-num">{preview.sessionDate ?? preview.payload.sessionDate ?? "—"}</span>
+                </span>
+                {preview.tentative && <span className="rec-badge" data-tone="warn">{t("Tentative preview")}</span>}
+              </div>
+              <div className="rec-table-wrap">
+                <TxTable density="compact">
+                  <thead>
+                    <tr>
+                      <TxTh numeric>{t("Rank")}</TxTh><TxTh>{t("Stock")}</TxTh><TxTh numeric>{t("Match score")}</TxTh>
+                      <TxTh>{t("Why selected")}</TxTh>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {previewRows.slice(0, 10).map(row => (
+                      <tr key={row.instrumentId}>
+                        <TxTd numeric>{row.rank ?? "—"}</TxTd>
+                        <TxTd><span className="rec-code">{row.symbol ?? row.instrumentId}</span> <span className="rec-name">{row.name ?? ""}</span></TxTd>
+                        <TxTd numeric>{matchScoreLabel(row, preview.payload!)}</TxTd>
+                        <TxTd className="rec-sub">{selectionReason(previewRecipe, row)}
+                          {previewRecipe && actualMetrics(previewRecipe, row).length > 0
+                            ? ` · ${actualMetrics(previewRecipe, row).map(item => `${item.label} ${item.value}`).join(" · ")}` : ""}
+                        </TxTd>
+                      </tr>
+                    ))}
+                  </tbody>
+                </TxTable>
+              </div>
+            </div>
+          )}
+        </div>
+      </TxDialog>
+
       <TxDialog
         open={confirmImport !== null}
         onOpenChange={open => { if (!open && !importing) setConfirmImport(null); }}
         title={t("Confirm history import")}
         footer={
           <>
-            <TxButton size="sm" variant="quiet" disabled={importing} onClick={() => setConfirmImport(null)}>
-              {t("Cancel")}
-            </TxButton>
-            <TxButton size="sm" variant="primary" loading={importing} onClick={() => void handleConfirmImport()}>
-              {t("Confirm import")}
-            </TxButton>
+            <TxButton size="sm" variant="quiet" disabled={importing} onClick={() => setConfirmImport(null)}>{t("Cancel")}</TxButton>
+            <TxButton size="sm" variant="primary" loading={importing} onClick={() => void handleConfirmImport()}>{t("Confirm import")}</TxButton>
           </>
         }
       >
         {confirmImport && (
           <div className="tx-col">
-            <p>
-              {t("Import verified historical replay snapshots from Quant run {name}?", {
-                name: confirmImport.name || confirmImport.runId,
-              })}
-            </p>
-            <dl className="rec-kv">
-              <dt>{t("Object ID")}</dt><dd className="tx-num">{confirmImport.objectId}</dd>
-              <dt>{t("Run ID")}</dt><dd className="tx-num">{confirmImport.runId}</dd>
-              <dt>{t("Profile")}</dt><dd>{confirmImport.profile}</dd>
-              <dt>{t("Channels")}</dt><dd>{confirmImport.channels.map(channelLabel).join(", ") || "—"}</dd>
-            </dl>
-            <p className="rec-sub">
-              {t("Imported snapshots are marked historical replay only. They never trigger live notifications, alter daily watch lists or start automatic schedules.")}
-            </p>
+            <p>{t("Import verified historical replay snapshots from Quant run {name}?", { name: confirmImport.name || confirmImport.runId })}</p>
+            <p className="rec-sub">{t("Imported snapshots are marked historical replay only. They never trigger live notifications, alter daily watch lists or start automatic schedules.")}</p>
           </div>
         )}
       </TxDialog>

@@ -187,3 +187,80 @@ export function instrumentDayStatusLabel(status: string): string {
     default: return status;
   }
 }
+
+export function missingFieldLabel(field: string): string {
+  switch (field) {
+    case "bars": return t("Daily bars");
+    case "actions": return t("Adjustment factors");
+    case "factors": return t("Adjustment factors");
+    case "classification": return t("Industry classification");
+    case "shares": return t("Share capital");
+    case "identity": return t("Constituent identity");
+    default: return field;
+  }
+}
+
+export function jobPhaseLabel(phase?: string): string {
+  switch (phase) {
+    case "queued": return t("Waiting in queue");
+    case "reading": return t("Reading market data");
+    case "validating":
+    case "readiness": return t("Checking data readiness");
+    case "computing":
+    case "compute": return t("Computing rankings");
+    case "writing":
+    case "publishing": return t("Writing snapshot");
+    case "done":
+    case "published": return t("Published");
+    case "blocked": return t("Needs attention");
+    case "importing": return t("Importing verified run");
+    case "timeout": return t("Timed out");
+    default: return phase ?? "";
+  }
+}
+
+export function trendLabel(direction?: string): string {
+  return direction === "asc" ? t("Lower ranks higher") : t("Higher ranks higher");
+}
+
+export function matchScoreNote(): string {
+  return t("Match score only reflects the relative position inside this pool on this date; it is not a return, win rate or strategy-quality measure.");
+}
+
+export function templateLabel(templateId?: string): string {
+  switch (templateId) {
+    case "lowvol-daily-v1": return t("Low volatility");
+    case "csi500-lowvol-lowturn-v1": return t("Low volatility + low turnover");
+    case "csi300-lowvol-v1": return t("Low volatility");
+    case "csi300-low-turnover-v1": return t("Low turnover");
+    case "csi300-momentum-12-1-v1": return t("12-1 momentum");
+    default: return templateId ?? t("Custom");
+  }
+}
+
+export function poolLabel(indexSymbol?: string): string {
+  if (indexSymbol === "000905.SH") return t("CSI 500");
+  if (indexSymbol === "000300.SH") return t("CSI 300");
+  return indexSymbol ?? "—";
+}
+
+export function strategyRationaleText(recipe?: Recipe): string {
+  if (!recipe) return "";
+  const pool = recipe.universe.indexSymbol === "000905.SH" ? "中证500"
+    : recipe.universe.indexSymbol === "000300.SH" ? "沪深300"
+      : (recipe.universe.indexSymbol ?? recipe.market);
+  const top = recipe.ranking.topN;
+  const direction = recipe.ranking.direction === "asc" ? "越低越靠前" : "越高越靠前";
+  switch (recipe.factor.kind) {
+    case "rolling_return_std":
+      return `${pool} · 选取近 ${recipe.factor.lookbackWindow} 日收益波动最低的 ${top} 只（波动率${direction}）`;
+    case "mean_turnover":
+      return `${pool} · 选取近 ${recipe.factor.turnoverWindow ?? 20} 日换手率最低的 ${top} 只（换手率${direction}）`;
+    case "momentum_skip":
+      return `${pool} · 选取近 ${recipe.factor.lookbackWindow} 日（跳过近 ${recipe.factor.skipBars ?? 20} 日）涨幅居前的 ${top} 只（动量${direction}）`;
+    case "lowvol_lowturn_composite":
+      return `${pool} · 选取低波动与低换手综合最优的 ${top} 只（综合分${direction}）`;
+    default:
+      return `${pool} · 按 ${recipe.factor.formula} 选取前 ${top} 只`;
+  }
+}

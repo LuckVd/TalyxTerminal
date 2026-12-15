@@ -93,8 +93,17 @@ export async function route<T>(ctx: ModuleContext, method: RouteMethod, path: st
 export const recommendationApi = (ctx: ModuleContext) => ({
   dashboard: () => route<Dashboard>(ctx, "GET", "/dashboard"),
   snapshot: (snapshotId: string) => route<Snapshot>(ctx, "GET", at`/snapshots/${snapshotId}`),
-  startRun: (input: { recipeId: string; mode: "replay" | "forward"; sessionDate?: string; revision: number; requestId: string }) =>
+  startRun: (input: { recipeId: string; mode: "replay" | "forward"; sessionDate?: string; autoDate?: boolean; revision?: number; requestId: string }) =>
     route<Job>(ctx, "POST", "/runs", input),
+  recipes: () => route<{ templates: import("./model").Template[]; items: import("./model").Recipe[] }>(ctx, "GET", "/recipes"),
+  createRecipe: (input: { templateId: string; name: string; overrides: Record<string, unknown> }) =>
+    route<import("./model").Recipe>(ctx, "POST", "/recipes", input),
+  updateRecipe: (recipeId: string, input: { name: string; overrides: Record<string, unknown> }) =>
+    route<import("./model").Recipe>(ctx, "PUT", at`/recipes/${recipeId}`, input),
+  copyRecipe: (recipeId: string, input: { name?: string; overrides?: Record<string, unknown> }) =>
+    route<import("./model").Recipe>(ctx, "POST", at`/recipes/${recipeId}/copy`, input),
+  previewRecipe: (input: { templateId?: string; recipeId?: string; name?: string; overrides: Record<string, unknown>; sessionDate?: string }) =>
+    route<{ status: string; sessionDate?: string | null; payload?: import("./model").Payload | null; message?: string; blockingCodes?: string[]; missingStocks?: import("./model").MissingStock[]; tentative?: boolean; completeCount?: number }>(ctx, "POST", "/recipes/preview", input),
   cancelRun: (jobId: string) => route<Job>(ctx, "POST", at`/runs/${jobId}/cancel`, {}),
   enableBinding: (bindingId: string, revision: number) => route<Binding>(ctx, "POST", at`/bindings/${bindingId}/enable`, { revision }),
   pauseBinding: (bindingId: string, revision: number) => route<Binding>(ctx, "POST", at`/bindings/${bindingId}/pause`, { revision }),

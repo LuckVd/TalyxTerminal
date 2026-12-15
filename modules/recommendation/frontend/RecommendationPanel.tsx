@@ -6,7 +6,7 @@ import {
 import { errorInfo, recommendationApi } from "./api";
 import { t } from "./i18n";
 import {
-  bestSnapshot, channelBindingId, channelHistory, createRequestId, isBusy, recipeHasHistoryBinding, runRequest,
+  bestSnapshot, channelBindingId, channelHistory, createRequestId, isBusy, recipeHasHistoryBinding, runRequest, stamp,
   type Binding, type Channel, type Dashboard, type Recipe, type Snapshot, type Summary,
 } from "./model";
 import { TodayView } from "./TodayView";
@@ -66,6 +66,9 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
   const dashboardLoadedRef = useRef(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<{ code: string; message: string; traceId?: string; permission: boolean } | null>(null);
+  const [refreshError, setRefreshError] = useState<{ code: string; message: string; atMs: number } | null>(null);
+  const lastOkAtRef = useRef<number>(0);
+  const lastRefreshAtRef = useRef<number>(0);
   const [actionError, setActionError] = useState<{ code: string; message: string; traceId?: string } | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
 
@@ -104,10 +107,18 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
       dashboardLoadedRef.current = true;
       setDashboard(next);
       setLoadError(null);
+      setRefreshError(null);
+      lastOkAtRef.current = Date.now();
+      lastRefreshAtRef.current = Date.now();
       hasBusyJobs.current = next.jobs.some(isBusy);
       setRecipeId(prev => (prev && next.recipes.some(r => r.recipeId === prev)) ? prev : (next.recipes[0]?.recipeId ?? ""));
     } catch (error) {
-      setLoadError(errorInfo(error));
+      const info = errorInfo(error);
+      if (dashboardLoadedRef.current) {
+        setRefreshError({ code: info.code, message: info.message, atMs: lastOkAtRef.current });
+      } else {
+        setLoadError(info);
+      }
     } finally {
       setLoading(false);
     }
@@ -116,8 +127,11 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
   useEffect(() => {
     void refreshDashboard();
     let hidden = !ctx.visible.get();
+    const IDLE_POLL_MS = 30000;
     const stopPoll = ctx.setInterval(() => {
-      if (hidden || !hasBusyJobs.current) return;
+      if (hidden) return;
+      const idle = !hasBusyJobs.current;
+      if (idle && Date.now() - lastRefreshAtRef.current < IDLE_POLL_MS) return;
       void refreshDashboard(true);
     }, 2500);
     const stopVisible = ctx.visible.watch(visible => {
@@ -283,7 +297,7 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
   };
 
   const busyCount = dashboard?.jobs.filter(isBusy).length ?? 0;
-  const blockedCount = dashboard?.jobs.filter(j => j.state === "blocked").length ?? 0;
+  const blockedCount = dashboard?.unresolvedCount ?? dashboard?.jobs.filter(j => j.state === "blocked" || j.state === "failed").length ?? 0;
 
   return (
     <div ref={rootRef} className="rec-root">
@@ -293,13 +307,13 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
           onChange={setTab}
           label={t("Daily picks")}
           options={[
-            { value: "today", label: t("Today") },
-            { value: "history", label: t("History & strategies") },
+            { value: "today", label: t("Picks") },
             {
               value: "manage",
-              label: t("Manage"),
-              marked: blockedCount > 0 ? t("{count} blocked jobs", { count: blockedCount }) : undefined,
+              label: t("My strategies"),
+              marked: blockedCount > 0 ? t("{count} items need attention", { count: blockedCount }) : undefined,
             },
+            { value: "history", label: t("History") },
           ]}
         />
         <div className="rec-nav-end">
@@ -314,6 +328,17 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
         </div>
       </div>
 
+      {refreshError && (
+        <div className="rec-banner">
+          <TxAlert
+            tone="failed"
+            title={t("Refresh failed — showing data from {time}", { time: refreshError.atMs ? stamp(refreshError.atMs) : "—" })}
+            actions={<TxButton size="sm" variant="quiet" onClick={() => void refreshDashboard(true)}>{t("Retry")}</TxButton>}
+          >
+            {refreshError.message} ({refreshError.code})
+          </TxAlert>
+        </div>
+      )}
       {actionError && (
         <div className="rec-banner">
           <TxAlert
