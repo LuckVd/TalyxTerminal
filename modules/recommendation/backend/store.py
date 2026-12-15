@@ -771,7 +771,7 @@ class Store:
         assert_run_allowed(Activation(binding["activation"]), Mode(slot["mode"]),
                            explicit_validation=explicit_validation)
         mode = Mode(slot["mode"])
-        if mode is Mode.FORWARD:
+        if mode is Mode.FORWARD and not explicit_validation:
             active = binding["active_revision"]
             if active is None or int(active) != int(slot["revision"]):
                 raise DomainError(code="revision_not_active",
@@ -790,6 +790,11 @@ class Store:
                               details={"channel": slot["channel"]})
         if mode is Mode.FORWARD and not _validation_passed(revision_row["validation_json"],
                                                            revision_row["verified_at_ms"]):
+            if explicit_validation and binding["activation"] != Activation.ENABLED.value:
+                code = ("binding_not_enabled" if binding["activation"] == Activation.DISABLED.value
+                        else "revision_unverified")
+                raise DomainError(code=code,
+                                  message="an unverified revision has no one-off manual forward permission")
             raise DomainError(code="revision_unverified",
                               message="the live revision's technical validation is not recorded as passed;"
                                       " forward runs are suspended until it is re-validated and explicitly"
@@ -1751,6 +1756,7 @@ class Store:
                 " AND json_extract(s.payload_json,'$.recipeId')=?"
                 " AND json_extract(s.payload_json,'$.recipeDigest')=?"
                 " AND json_extract(s.payload_json,'$.outcome') IN ('selected','empty')"
+                " AND COALESCE(json_extract(s.payload_json,'$.tentative'), 0)=0"
                 " ORDER BY d.session_date DESC, s.revision_no DESC, s.published_at_ms DESC LIMIT 1",
                 (workspace_id, binding_id, int(revision), market, channel.value, mode.value,
                  before_date.isoformat(), expected_validity, recipe_id, recipe_digest),
@@ -1766,6 +1772,67 @@ class Store:
             "validity": row["validity"], "publishedAtMs": row["published_at_ms"],
             "previousSnapshotId": row["previous_snapshot_id"], "sessionDate": row["session_date"],
             "payload": payload,
+        }
+
+    def latest_watch_snapshot_on_day(
+        self, workspace_id: str, *, binding_id: str, revision: int, market: str, channel: Channel, mode: Mode,
+        session_date: date, recipe_id: str, recipe_digest: str,
+    ) -> dict | None:
+        """Latest published watch snapshot for the exact same trading day (previous revision), if any."""
+        expected_validity = Validity.CURRENT.value if mode is Mode.FORWARD else Validity.HISTORICAL.value
+        with self._lock:
+            row = self._conn().execute(
+                "SELECT s.snapshot_id, s.slot_id, s.revision_no, s.request_key, s.manifest_id, s.content_digest,"
+                " s.payload_json, s.validity, s.published_at_ms, s.previous_snapshot_id, d.session_date"
+                " FROM snapshots s JOIN day_slots d ON d.workspace_id = s.workspace_id AND d.slot_id = s.slot_id"
+                " WHERE s.workspace_id=? AND d.binding_id=? AND d.revision=? AND d.market=?"
+                " AND d.channel=? AND d.mode=? AND d.session_date=?"
+                " AND s.validity=?"
+                " AND json_extract(s.payload_json,'$.recipeId')=?"
+                " AND json_extract(s.payload_json,'$.recipeDigest')=?"
+                " AND json_extract(s.payload_json,'$.outcome') IN ('selected','empty')"
+                " ORDER BY s.revision_no DESC, s.published_at_ms DESC LIMIT 1",
+                (workspace_id, binding_id, int(revision), market, channel.value, mode.value,
+                 session_date.isoformat(), expected_validity, recipe_id, recipe_digest),
+            ).fetchone()
+        if row is None:
+            return None
+        payload = json.loads(row["payload_json"])
+        business = {key: value for key, value in payload.items() if key != "snapshotId"}
+        return {
+            "snapshotId": row["snapshot_id"], "slotId": row["slot_id"], "revisionNo": row["revision_no"],
+            "requestKey": row["request_key"], "manifestId": row["manifest_id"],
+            "contentDigest": row["content_digest"], "resultDigest": result_digest(business),
+            "validity": row["validity"], "publishedAtMs": row["published_at_ms"],
+            "previousSnapshotId": row["previous_snapshot_id"], "sessionDate": row["session_date"],
+            "payload": payload,
+        }
+
+    def latest_watch_snapshot_on_day_any_mode(
+        self, workspace_id: str, *, binding_id: str, revision: int, market: str,
+        session_date: date, recipe_id: str, recipe_digest: str,
+    ) -> dict | None:
+        """Latest published watch snapshot of the same day across modes (for same-day revision diff)."""
+        with self._lock:
+            row = self._conn().execute(
+                "SELECT s.snapshot_id, s.slot_id, s.revision_no, s.request_key, s.manifest_id, s.content_digest,"
+                " s.payload_json, s.validity, s.published_at_ms, s.previous_snapshot_id, d.session_date, d.mode"
+                " FROM snapshots s JOIN day_slots d ON d.workspace_id = s.workspace_id AND d.slot_id = s.slot_id"
+                " WHERE s.workspace_id=? AND d.binding_id=? AND d.revision=? AND d.market=?"
+                " AND d.channel='watch' AND d.session_date=?"
+                " AND json_extract(s.payload_json,'$.recipeId')=?"
+                " AND json_extract(s.payload_json,'$.recipeDigest')=?"
+                " AND json_extract(s.payload_json,'$.outcome') IN ('selected','empty')"
+                " ORDER BY s.published_at_ms DESC, s.revision_no DESC LIMIT 1",
+                (workspace_id, binding_id, int(revision), market, session_date.isoformat(),
+                 recipe_id, recipe_digest),
+            ).fetchone()
+        if row is None:
+            return None
+        payload = json.loads(row["payload_json"])
+        return {
+            "snapshotId": row["snapshot_id"], "revisionNo": row["revision_no"], "requestKey": row["request_key"],
+            "mode": row["mode"], "payload": payload,
         }
 
     def list_slot_attempts(self, workspace_id: str, slot_id: int) -> list[dict]:

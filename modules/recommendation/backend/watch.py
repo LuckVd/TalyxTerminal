@@ -24,7 +24,6 @@ from .domain import (
     Outcome,
     Validity,
     request_key,
-    result_digest,
     slot_identity,
     utc_ms_to_iso,
 )
@@ -37,6 +36,7 @@ from .watch_engine import (
     WatchComputation,
     WatchInputBundle,
     build_watch_payload,
+    compare_same_day_revisions,
     compare_watch_snapshots,
     compute_daily_watch,
     evaluate_watch_readiness,
@@ -157,6 +157,9 @@ def _record_blocked_attempt(
         "blockingCodes": list(verdict.blocking_codes),
         "blockingReasons": list(verdict.blocking_reasons),
         "dataQuality": verdict.data_quality,
+        "tentative": bool(verdict.tentative),
+        "missingStocks": list(verdict.missing_stocks),
+        "missingLimit": verdict.missing_limit,
         "exclusions": [
             {"instrumentId": r.instrument_id, "symbol": r.symbol, "name": r.name,
              "coverageClass": r.coverage_class.value, "exclusionCode": r.exclusion_code,
@@ -177,8 +180,9 @@ def _persist_watch_bundle(
     strict_fact_coverage: bool, gap_days_override: list[str] | None = None,
     observed_at: str | None = None, held_lease: Lease | None = None, prepared: WatchComputation | None = None,
     forward_evidence: dict[str, Any] | None = None, valid_until_ms: int | None = None,
+    allow_tentative: bool = False, next_backfill_at: str | None = None, realtime: bool = True,
 ) -> dict[str, Any]:
-    if mode is Mode.FORWARD and (held_lease is None or prepared is None or not forward_evidence or not valid_until_ms):
+    if mode is Mode.FORWARD and (held_lease is None or prepared is None or not forward_evidence):
         raise DomainError(code="forward_evidence_required", message="use run_forward_watch for live observations")
     config = stored_revision_config(store, workspace_id, binding_id, revision)
     if Channel.WATCH not in config.channels:
@@ -195,6 +199,7 @@ def _persist_watch_bundle(
         bundle, recipe,
         trusted_suspension_sources=trusted_suspension_sources,
         strict_fact_coverage=strict_fact_coverage,
+        allow_tentative=allow_tentative,
     )
     if not verdict.ready:
         return _record_blocked_attempt(
@@ -208,6 +213,7 @@ def _persist_watch_bundle(
         bundle, recipe, readiness=verdict,
         trusted_suspension_sources=trusted_suspension_sources,
         strict_fact_coverage=strict_fact_coverage,
+        allow_tentative=allow_tentative,
     )
     previous_record = store.latest_watch_snapshot_before(
         workspace_id, binding_id=binding_id, revision=revision, market=config.market,
@@ -235,13 +241,14 @@ def _persist_watch_bundle(
         "targets": list(computation.top_list),
         "ranking": list(computation.ranking),
         "exclusions": list(computation.exclusions),
+        "tentative": bool(verdict.tentative),
+        "missingStocks": list(verdict.missing_stocks) if verdict.tentative else [],
     }
     comparison = compare_watch_snapshots(prev_payload, prelim_stub, gap_trading_days=gap_days)
 
     full_fp = sealed_watch_input_fingerprint(bundle, recipe, verdict)
     semantic_fp = {k: v for k, v in full_fp.items() if k != "revisionsAudit"}
-    if forward_evidence:
-        semantic_fp["forwardEvidenceDigest"] = result_digest(forward_evidence)
+    # Download receipts are clues, never part of the input version: the point-in-time digests above are the input.
     key = request_key(
         slot_identity(workspace_id, config, revision, session_date, Channel.WATCH, mode),
         recipe.identity(),
@@ -249,6 +256,19 @@ def _persist_watch_bundle(
         {"previousSnapshotId": previous_record["snapshotId"] if previous_record is not None else None,
          "gapTradingDays": gap_days},
     )
+    previous_same_day = None
+    if hasattr(store, "latest_watch_snapshot_on_day_any_mode"):
+        previous_same_day = store.latest_watch_snapshot_on_day_any_mode(
+            workspace_id, binding_id=binding_id, revision=revision, market=config.market,
+            session_date=session_date, recipe_id=recipe.recipe_id, recipe_digest=recipe.digest(),
+        )
+    revision_delta = None
+    if previous_same_day is not None:
+        if previous_same_day.get("requestKey") == key:
+            revision_delta = previous_same_day.get("payload", {}).get("revisionDelta")
+        else:
+            current_stub = {"targets": list(computation.top_list), "ranking": list(computation.ranking)}
+            revision_delta = compare_same_day_revisions(previous_same_day.get("payload"), current_stub)
     manifest_content = {
         "kind": "daily-watch-input-manifest",
         "mode": mode.value,
@@ -262,6 +282,7 @@ def _persist_watch_bundle(
             "gapTradingDays": gap_days,
         },
         "exclusionsCount": computation.excluded_count,
+        "tentative": bool(verdict.tentative),
     }
 
     if forward_evidence:
@@ -280,6 +301,9 @@ def _persist_watch_bundle(
             workspace_id=workspace_id, binding_id=binding_id, binding_revision=revision,
             recipe=recipe, computation=computation, comparison=comparison,
             mode=mode, observed_at=now_iso, input_manifest_id=manifest_id,
+            next_backfill_at=next_backfill_at if verdict.tentative else None,
+            revision_delta=revision_delta if revision_delta and revision_delta.get("changed") else None,
+            realtime=realtime,
         )
         store.update_attempt(workspace_id, attempt_id, job_state=JobState.VALIDATING, stage="publish")
         # Check if already published before calling publish_snapshot to accurately report ``reused``.
@@ -308,6 +332,14 @@ def _persist_watch_bundle(
         "reused": was_present,
         "jobState": JobState.SUCCEEDED.value,
         "evidenceStatus": verdict.evidence_status,
+        "tentative": bool(verdict.tentative),
+        "missingStocks": list(verdict.missing_stocks) if verdict.tentative else [],
+        "missingLimit": verdict.missing_limit,
+        "completeCount": verdict.complete_count if verdict.tentative else verdict.universe_count,
+        "nextBackfillAt": next_backfill_at if verdict.tentative else None,
+        "revisionKind": (stored["payload"].get("revisionKind") if isinstance(stored["payload"], dict) else None),
+        "revisedFromSnapshotId": previous_same_day["snapshotId"] if previous_same_day and revision_delta and revision_delta.get("changed") else None,
+        "dataQuality": verdict.data_quality,
         "slotId": slot_id,
         "attemptId": attempt_id,
         "snapshotId": snapshot_id,
@@ -391,14 +423,60 @@ async def run_watch_day_async(
     trusted_suspension_sources: frozenset[str] = SUSPENSION_EVIDENCE_SOURCES,
     strict_fact_coverage: bool = True,
     observed_at: str | None = None,
+    progress=None,
+    should_cancel=None,
 ) -> dict[str, Any]:
     """Async formal daily watch runner over ``MarketWatchSource`` (public ``MarketClient``, ``fill="none"``)."""
+    import inspect
+
+    async def emit(update: dict[str, Any]) -> None:
+        if progress is None:
+            return
+        try:
+            outcome = progress(update)
+            if inspect.isawaitable(outcome):
+                await outcome
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def check_cancel() -> None:
+        if should_cancel is None:
+            return
+        try:
+            outcome = should_cancel()
+            cancelled = bool(await outcome) if inspect.isawaitable(outcome) else bool(outcome)
+        except Exception:  # noqa: BLE001
+            cancelled = False
+        if cancelled:
+            raise DomainError(code="attempt_cancelled", message="the job was cancelled by the user")
+        if actor.startswith("desk:"):
+            try:
+                if store.job(workspace_id, actor[5:]).get("state") == "cancelled":
+                    raise DomainError(code="attempt_cancelled", message="the job was cancelled by the user")
+            except DomainError:
+                raise
+            except Exception:  # noqa: BLE001
+                pass
+
     if getattr(source, "workspace", None) != workspace_id:
         raise DomainError(code="workspace_context_mismatch",
                           message="the Market source's trusted workspace does not match this watch run")
     resolved = _resolve_recipe(recipe_id, recipe)
     allow_validation = (mode is not Mode.FORWARD) if explicit_validation is None else explicit_validation
-    bundle = await source.collect(resolved, session_date)
+    await check_cancel()
+    await emit({"phase": "reading", "done": 0, "total": None, "message": "读取行情数据准备中"})
+    kwargs: dict[str, Any] = {}
+    try:
+        names = set(inspect.signature(source.collect).parameters)
+        if "progress" in names:
+            kwargs["progress"] = progress
+        if "should_cancel" in names:
+            kwargs["should_cancel"] = should_cancel
+    except (TypeError, ValueError):
+        pass
+    bundle = await source.collect(resolved, session_date, **kwargs)
+    await check_cancel()
+    await emit({"phase": "validating", "message": "校验股票池与数据完整性"})
 
     # Check if there is an earlier valid watch snapshot and compute exact trading-day gaps from the exchange calendar.
     previous = await asyncio.to_thread(
@@ -412,7 +490,8 @@ async def run_watch_day_async(
         prev_day = date.fromisoformat(previous["sessionDate"])
         gap_days = await source.trading_days_between(resolved.calendar_id, prev_day, session_date)
 
-    return await asyncio.to_thread(
+    await emit({"phase": "computing", "message": "计算全榜排名与匹配分"})
+    result = await asyncio.to_thread(
         _persist_watch_bundle,
         store, workspace_id=workspace_id, binding_id=binding_id, revision=revision,
         session_date=session_date, recipe=resolved, bundle=bundle, mode=mode, actor=actor,
@@ -421,6 +500,8 @@ async def run_watch_day_async(
         strict_fact_coverage=strict_fact_coverage, gap_days_override=gap_days,
         observed_at=observed_at,
     )
+    await emit({"phase": "done", "message": "榜单已写入", "snapshotId": result.get("snapshotId")})
+    return result
 
 
 def watch_detail(store: Store, workspace_id: str, snapshot_id: str) -> dict[str, Any]:

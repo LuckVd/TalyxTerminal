@@ -97,11 +97,15 @@ class ReadinessVerdict:
     blocking_codes: tuple[str, ...]
     records: tuple[InstrumentGateRecord, ...]
     coverage_summary: dict[str, int]
-    evidence_status: str           # "verified" | "blocked"
+    evidence_status: str           # "verified" | "tentative" | "blocked"
     data_quality: dict[str, Any]
     window_dates: tuple[str, ...]  # exchange trading days up to D used for rolling computation
     validated_window_bars: dict[str, tuple[tuple[str, float, float], ...]] = field(default_factory=dict, repr=False)
     validated_adjusted_closes: dict[str, tuple[float, ...]] = field(default_factory=dict, repr=False)
+    tentative: bool = False
+    missing_stocks: tuple[dict[str, Any], ...] = ()
+    missing_limit: int = 0
+    complete_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -893,12 +897,35 @@ def _validate_factor_evidence_and_adjustment(
     return adjusted, None
 
 
+def _missing_field_for_code(code: str | None) -> str:
+    text = str(code or "")
+    if text in {"missing_bar_series", "missing_bar_on_session", "zero_volume_unconfirmed"} or text.startswith("bar_gap"):
+        return "bars"
+    if text in {"missing_adjustment_factors", "factors_error", "factors_pagination_incomplete",
+                "factors_total_mismatch", "factors_coverage_unknown", "factors_source_unknown",
+                "factors_coverage_incomplete", "factors_unverified", "invalid_factors_payload",
+                "invalid_factors_coverage_date"}:
+        return "actions"
+    if text in {"missing_industry_classification", "classification_error", "invalid_classification_row"}:
+        return "classification"
+    if text in {"missing_outstanding_shares", "missing_float_shares", "shares_error",
+                "invalid_shares_row"}:
+        return "shares"
+    if text in {"unmapped_constituent"}:
+        return "identity"
+    if text.startswith("invalid_bar") or text.startswith("duplicate_conflicting") or text in {
+            "invalid_bar_values", "invalid_instrument_date", "listed_after_session"}:
+        return "bars"
+    return text or "data"
+
+
 def evaluate_watch_readiness(
     bundle: WatchInputBundle,
     recipe: DailyWatchRecipe,
     *,
     trusted_suspension_sources: frozenset[str] = SUSPENSION_EVIDENCE_SOURCES,
     strict_fact_coverage: bool = True,
+    allow_tentative: bool = False,
 ) -> ReadinessVerdict:
     """Strictly verify calendar, Market tasks, point-in-time constituents and per-instrument coverage (G08).
 
@@ -1234,7 +1261,7 @@ def evaluate_watch_readiness(
         gap_bounds = [
             (_gap_bounds_ns(g), str(g.get("reason") or ""))
             for g in raw_gaps
-            if str(g.get("reason") or "") in {"not_fetched", "unavailable"}
+            if str(g.get("reason") or "") in {"not_fetched", "unavailable", "timeout"}
         ]
         hit_gap: dict[str, Any] | None = None
         if gap_bounds:
@@ -1545,21 +1572,85 @@ def evaluate_watch_readiness(
     summary = {cls.value: int(counts.get(cls.value, 0)) for cls in CoverageClass}
     unknown_count = summary[CoverageClass.UNKNOWN_MISSING.value]
     invalid_count = summary[CoverageClass.INVALID.value]
-    if stale_instruments:
+    structural_blocking = list(blocking)  # calendar, members identity, counts, etc.
+
+    # Aggregate isolated per-stock gaps by stock identity (one stock missing several fields counts once).
+    missing_by_stock: dict[str, dict[str, Any]] = {}
+    for r in records:
+        if r.coverage_class not in {CoverageClass.UNKNOWN_MISSING, CoverageClass.INVALID}:
+            continue
+        key = r.instrument_id or r.symbol
+        item = missing_by_stock.get(key)
+        field_name = _missing_field_for_code(r.exclusion_code)
+        if item is None:
+            item = {
+                "instrumentId": r.instrument_id,
+                "symbol": r.symbol,
+                "name": r.name,
+                "fields": [],
+                "reasons": [],
+                "coverageClass": r.coverage_class.value,
+            }
+            missing_by_stock[key] = item
+            # A single stock can be short on several independent inputs; report all of them once for this stock.
+            iid = r.instrument_id
+            if iid:
+                bar_doc = bundle.bars.get(iid)
+                if not bar_doc:
+                    item["fields"].append("bars")
+                if recipe.adjustment != "raw":
+                    fac_doc = bundle.factors.get(iid)
+                    if not fac_doc or fac_doc.get("problem") or (
+                            "rows" in fac_doc and not fac_doc.get("rows") and not fac_doc.get("revision")):
+                        item["fields"].append("actions")
+                if recipe.neutralize in {"industry", "industry+size"}:
+                    cls_doc = bundle.classifications.get(iid)
+                    if not cls_doc or cls_doc.get("problem") or not (cls_doc.get("rows") or []):
+                        item["fields"].append("classification")
+                if recipe.neutralize == "industry+size" or recipe.factor_kind in {"mean_turnover", "lowvol_lowturn_composite"}:
+                    sh_doc = bundle.shares.get(iid)
+                    if not sh_doc or sh_doc.get("problem") or not (sh_doc.get("rows") or []):
+                        item["fields"].append("shares")
+        if field_name not in item["fields"]:
+            item["fields"].append(field_name)
+        reason = {"code": r.exclusion_code, "field": field_name, "message": r.reason}
+        if reason not in item["reasons"]:
+            item["reasons"].append(reason)
+    missing_stocks = sorted(missing_by_stock.values(), key=lambda x: (str(x.get("symbol") or ""), str(x.get("instrumentId") or "")))
+    for item in missing_stocks:
+        item["fields"] = sorted(set(item["fields"]))
+
+    # M = actual confirmed constituent total (deduplicated by stock), missing cap = min(5, floor(M*1%)).
+    confirmed_keys = {
+        (row.get("instrumentId") or row.get("symbol") or row.get("code") or f"row-{idx}")
+        for idx, row in enumerate(active_members)
+    }
+    missing_limit = min(5, (len(confirmed_keys) * 1) // 100)
+    missing_count = len(missing_stocks)
+    structural_ok = not structural_blocking
+    tentative = bool(
+        allow_tentative and structural_ok and 0 < missing_count <= missing_limit
+    )
+
+    if stale_instruments and not tentative:
         blocking.append({
             "code": ReasonCode.SIGNAL_STALE.value,
             "message": f"有 {len(stale_instruments)} 只成分股最新本地行情早于观测日 {day_iso}",  # i18n: ignore
             "evidence": {"staleCount": len(stale_instruments), "sample": sorted(stale_instruments)[:20]},
         })
-    if unknown_count > 0 or invalid_count > 0:
-        bad = [r for r in records if r.coverage_class in {CoverageClass.UNKNOWN_MISSING, CoverageClass.INVALID}]
+    if (unknown_count > 0 or invalid_count > 0) and not tentative:
         blocking.append({
             "code": ReasonCode.COVERAGE_UNEXPLAINED.value,
-            "message": f"股票池存在未解释数据缺口或非法数据（unknown_missing={unknown_count}, invalid={invalid_count}），按 G08 规则阻断发布",  # i18n: ignore
+            "message": (f"股票池存在未解释数据缺口或非法数据（unknown_missing={unknown_count}, "  # i18n: ignore
+                        f"invalid={invalid_count}，按股票去重缺失 {missing_count} 只，允许上限 {missing_limit} 只），按 G08 规则阻断发布"),  # i18n: ignore
             "evidence": {"unknownMissing": unknown_count, "invalid": invalid_count,
+                         "missingStockCount": missing_count, "missingLimit": missing_limit,
+                         "missingStocks": missing_stocks[:50],
                          "sample": [{"instrumentId": r.instrument_id, "symbol": r.symbol,
                                      "class": r.coverage_class.value, "code": r.exclusion_code,
-                                     "reason": r.reason} for r in bad[:20]]},
+                                     "reason": r.reason}
+                                    for r in records
+                                    if r.coverage_class in {CoverageClass.UNKNOWN_MISSING, CoverageClass.INVALID}][:20]},
         })
 
     ready = not blocking
@@ -1570,8 +1661,12 @@ def evaluate_watch_readiness(
         + summary[CoverageClass.INSUFFICIENT_HISTORY.value]
         + summary[CoverageClass.NOT_APPLICABLE.value]
     )
+    status = "tentative" if tentative else ("passed" if ready else "blocked")
+    evidence_status = "tentative" if tentative else ("verified" if ready else "blocked")
+    complete_count = max(0, len(confirmed_keys) - missing_count)
     data_quality = {
-        "status": "passed" if ready else "blocked",
+        "status": status,
+        "tentative": tentative,
         "expectedConstituentCount": expected_constituent_count,
         "declaredMemberTotal": declared_total,
         "receivedMemberCount": len(bundle.members),
@@ -1582,6 +1677,10 @@ def evaluate_watch_readiness(
         "barCoveredCount": bar_covered_count,
         "universeCount": len(active_members),
         "validInputCount": summary[CoverageClass.VALID.value],
+        "completeCount": complete_count,
+        "missingStockCount": missing_count,
+        "missingLimit": missing_limit,
+        "missingStocks": missing_stocks,
         "explainableExcludedCount": explainable_count,
         "unknownMissingCount": unknown_count,
         "invalidCount": invalid_count,
@@ -1607,11 +1706,15 @@ def evaluate_watch_readiness(
         blocking_codes=blocking_codes,
         records=tuple(records),
         coverage_summary=summary,
-        evidence_status="verified" if ready else "blocked",
+        evidence_status=evidence_status,
         data_quality=data_quality,
         window_dates=window_dates,
         validated_window_bars=validated_window_bars,
         validated_adjusted_closes=validated_adjusted_closes,
+        tentative=tentative,
+        missing_stocks=tuple(missing_stocks),
+        missing_limit=missing_limit,
+        complete_count=complete_count,
     )
 
 
@@ -1772,6 +1875,7 @@ def compute_daily_watch(
     readiness: ReadinessVerdict | None = None,
     trusted_suspension_sources: frozenset[str] = SUSPENSION_EVIDENCE_SOURCES,
     strict_fact_coverage: bool = True,
+    allow_tentative: bool = False,
 ) -> WatchComputation:
     """Run readiness gate + daily factor calculation + cross-sectional preprocessing + deterministic ranking.
 
@@ -1781,6 +1885,7 @@ def compute_daily_watch(
         bundle, recipe,
         trusted_suspension_sources=trusted_suspension_sources,
         strict_fact_coverage=strict_fact_coverage,
+        allow_tentative=allow_tentative,
     )
     if not verdict.ready:
         raise DomainError(
@@ -1903,6 +2008,8 @@ def compute_daily_watch(
             raw_value = _compute_raw_factor(
                 close_series, recipe, aligned_volume=volume_series, aligned_shares=shares_series,
             )
+            if recipe.factor_kind == "mean_turnover" and math.isfinite(raw_value):
+                raw_turn = raw_value
             if not math.isfinite(raw_value):
                 excl_code = (
                     "insufficient_turnover_observations"
@@ -2007,6 +2114,7 @@ def compute_daily_watch(
             "score": score,
             "rawValue": cand["rawValue"],
             "rawVol": cand["rawVol"],
+            "rawTurn": cand["rawTurn"],
             "clippedValue": float(clipped_arr[idx]),
             "scaledValue": float(scaled_arr[idx]),
             "industry": cand["industry"],
@@ -2062,6 +2170,10 @@ def compute_daily_watch(
         # non-volatility / composite factors so UI and reports show the true raw factor value.
         if not is_pure_vol:
             entry["rawValue"] = row["rawValue"]
+        if row.get("rawTurn") is not None:
+            entry["rawTurn"] = row["rawTurn"]
+            if recipe.turnover_log:
+                entry["rawTurnover"] = math.exp(row["rawTurn"])
         full_ranking.append(entry)
 
     top_list = full_ranking[: recipe.top_n]
@@ -2141,15 +2253,43 @@ def compare_watch_snapshots(
     if prev_validity is not expected_validity or prev_outcome not in {Outcome.SELECTED, Outcome.EMPTY}:
         raise DomainError(code="not_comparable", message="previous watch snapshot is not a valid comparison base",
                           details={"outcome": prev_outcome.value, "validity": prev_validity.value})
+    if previous.get("tentative"):
+        raise DomainError(code="not_comparable", message="a tentative watch snapshot is never a formal comparison base")
 
     prev_top = {row["instrumentId"]: row for row in (previous.get("targets") or [])}
     curr_top = {row["instrumentId"]: row for row in (current.get("targets") or [])}
     prev_full = {row["instrumentId"]: row for row in (previous.get("ranking") or previous.get("targets") or [])}
     curr_full = {row["instrumentId"]: row for row in (current.get("ranking") or current.get("targets") or [])}
     curr_excl = {row["instrumentId"]: row for row in (current.get("exclusions") or []) if row.get("instrumentId")}
+    current_tentative = bool(current.get("tentative"))
+    missing_ids = {
+        row.get("instrumentId") for row in (current.get("missingStocks") or [])
+        if isinstance(row, dict) and row.get("instrumentId")
+    }
+    missing_symbols = {
+        row.get("symbol") for row in (current.get("missingStocks") or [])
+        if isinstance(row, dict) and row.get("symbol")
+    }
+    # A tentative list excludes isolated missing stocks from ranking only; it must never turn those gaps into false
+    # exits or false entered signals.
+    suppressed_exits = []
+    if current_tentative:
+        for iid in list(prev_top.keys() - curr_top.keys()):
+            row = prev_top[iid]
+            if iid in missing_ids or row.get("symbol") in missing_symbols:
+                suppressed_exits.append(iid)
+        for iid in list(curr_top.keys() - prev_top.keys()):
+            row = curr_top[iid]
+            if iid in missing_ids or row.get("symbol") in missing_symbols:
+                # A missing stock cannot newly enter the list either.
+                curr_top.pop(iid, None)
+        for iid in suppressed_exits:
+            curr_top.pop(iid, None)
 
     entered_ids = sorted(curr_top.keys() - prev_top.keys(), key=lambda iid: (curr_top[iid]["rank"], iid))
-    exited_ids = sorted(prev_top.keys() - curr_top.keys(), key=lambda iid: (prev_top[iid]["rank"], iid))
+    suppressed_set = set(suppressed_exits)
+    exited_ids = sorted((prev_top.keys() - curr_top.keys()) - suppressed_set,
+                        key=lambda iid: (prev_top[iid]["rank"], iid))
     retained_ids = sorted(curr_top.keys() & prev_top.keys(), key=lambda iid: (curr_top[iid]["rank"], iid))
 
     rank_changes: dict[str, int | None] = {}
@@ -2203,6 +2343,8 @@ def compare_watch_snapshots(
     return {
         "comparisonState": state,
         "first": False,
+        "tentative": current_tentative,
+        "suppressedMissingExits": suppressed_exits,
         "previousSnapshotId": previous.get("snapshotId"),
         "previousSessionDate": previous.get("sessionDate"),
         "historyGap": bool(gaps),
@@ -2219,6 +2361,87 @@ def compare_watch_snapshots(
     }
 
 
+def compute_match_scores(ranking: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> list[float | None]:
+    """Unified 0-100 "match score" from one snapshot's full ranking order.
+
+    N is the number of actually ranked stocks in this snapshot; r is the average 1-based rank of rows sharing the
+    exact unrounded raw score. For N >= 2 the score is 100 * (N - r) / (N - 1), rounded to one decimal for display;
+    N == 1 has no comparable spread (None); N == 0 returns an empty list. Ties keep the engine's deterministic order.
+    """
+    rows = list(ranking or [])
+    n = len(rows)
+    if n <= 1:
+        return [None] * n
+    by_score: dict[float, list[int]] = {}
+    for idx, row in enumerate(rows):
+        score = row.get("score")
+        if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(float(score)):
+            continue
+        by_score.setdefault(float(score), []).append(idx)
+    average_rank: list[float] = [0.0] * n
+    for indices in by_score.values():
+        avg = sum(pos + 1 for pos in indices) / len(indices)
+        for pos in indices:
+            average_rank[pos] = avg
+    out: list[float | None] = []
+    for idx, row in enumerate(rows):
+        score = row.get("score")
+        if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(float(score)):
+            out.append(None)
+            continue
+        r = average_rank[idx]
+        value = 100.0 * (n - r) / (n - 1)
+        # Display uses one decimal; keep the rounded value stable across clients and snapshots.
+        out.append(round(value, 1))
+    return out
+
+
+def selection_reason_text(recipe: DailyWatchRecipe, rank: int, top_n: int | None = None) -> str:
+    limit = top_n if top_n is not None else recipe.top_n
+    if recipe.factor_kind == "rolling_return_std":
+        return f"波动率较低，进入前 {limit}（第 {rank} 名）"
+    if recipe.factor_kind == "mean_turnover":
+        return f"换手率较低，进入前 {limit}（第 {rank} 名）"
+    if recipe.factor_kind == "momentum_skip":
+        return f"12–1 动量居前，进入前 {limit}（第 {rank} 名）"
+    if recipe.factor_kind == "lowvol_lowturn_composite":
+        return f"低波与低换手综合居前，进入前 {limit}（第 {rank} 名）"
+    return f"排名进入前 {limit}（第 {rank} 名）"
+
+
+def compare_same_day_revisions(previous: dict[str, Any] | None, current: dict[str, Any]) -> dict[str, Any] | None:
+    """Difference between two revisions of the same trading day's list (a data revision, not a cross-day move)."""
+    if not previous:
+        return None
+    prev_top = {row["instrumentId"]: row for row in (previous.get("targets") or [])}
+    curr_top = {row["instrumentId"]: row for row in (current.get("targets") or [])}
+    prev_full = {row["instrumentId"]: row for row in (previous.get("ranking") or previous.get("targets") or [])}
+    curr_full = {row["instrumentId"]: row for row in (current.get("ranking") or current.get("targets") or [])}
+    added = sorted(curr_top.keys() - prev_top.keys(), key=lambda iid: curr_top[iid]["rank"])
+    removed = sorted(prev_top.keys() - curr_top.keys(), key=lambda iid: prev_top[iid]["rank"])
+    rank_moves = []
+    for iid in sorted(curr_top.keys() & prev_top.keys(), key=lambda i: curr_top[i]["rank"]):
+        before = prev_full.get(iid, {}).get("rank")
+        after = curr_top[iid]["rank"]
+        if before != after:
+            rank_moves.append({"instrumentId": iid, "symbol": curr_top[iid].get("symbol"),
+                               "previousRank": before, "currentRank": after,
+                               "rankChange": (before - after) if before is not None else None})
+    return {
+        "kind": "data_revision",
+        "previousSnapshotId": previous.get("snapshotId"),
+        "previousRevisionNo": previous.get("revisionNo"),
+        "added": added,
+        "removed": removed,
+        "addedCount": len(added),
+        "removedCount": len(removed),
+        "rankChanges": rank_moves,
+        "changed": bool(added or removed or rank_moves),
+        "previousRankedCount": len(prev_full),
+        "currentRankedCount": len(curr_full),
+    }
+
+
 def build_watch_payload(
     *,
     workspace_id: str,
@@ -2230,10 +2453,19 @@ def build_watch_payload(
     mode: Mode,
     observed_at: str,
     input_manifest_id: str | None = None,
+    next_backfill_at: str | None = None,
+    revision_delta: dict[str, Any] | None = None,
+    realtime: bool = True,
 ) -> dict[str, Any]:
     """Build a schemaVersion=2 ``channel=watch`` payload with zero invented weights/positions/returns."""
     validity = Validity.CURRENT if mode is Mode.FORWARD else Validity.HISTORICAL
     delta_by_id = {row["instrumentId"]: row for row in comparison.get("topListDelta") or []}
+    ranking_rows = [dict(row) for row in computation.ranking]
+    scores = compute_match_scores(ranking_rows)
+    for row, match in zip(ranking_rows, scores, strict=True):
+        row["matchScore"] = match
+        row["matchReason"] = selection_reason_text(recipe, int(row.get("rank") or 1))
+    match_by_id = {row["instrumentId"]: row["matchScore"] for row in ranking_rows}
     targets = []
     for row in computation.top_list:
         delta = delta_by_id.get(row["instrumentId"])
@@ -2243,6 +2475,8 @@ def build_watch_payload(
             "name": row["name"],
             "rank": row["rank"],
             "score": row["score"],
+            "matchScore": match_by_id.get(row["instrumentId"]),
+            "matchReason": selection_reason_text(recipe, int(row["rank"])),
             "rawVolatility": row["rawVolatility"],
             "industry": row["industry"],
             "weight": None,
@@ -2255,8 +2489,15 @@ def build_watch_payload(
         }
         if "rawValue" in row:
             target_row["rawValue"] = row["rawValue"]
+        if "rawTurn" in row:
+            target_row["rawTurn"] = row["rawTurn"]
+        if "rawTurnover" in row:
+            target_row["rawTurnover"] = row["rawTurnover"]
         targets.append(target_row)
-    return {
+    readiness = computation.readiness
+    tentative = bool(readiness.tentative)
+    missing_stocks = list(readiness.missing_stocks) if tentative else []
+    payload = {
         "schemaVersion": SCHEMA_VERSION,
         "workspaceId": workspace_id,
         "bindingId": binding_id,
@@ -2290,14 +2531,25 @@ def build_watch_payload(
         "historyGap": bool(comparison.get("historyGap")),
         "reasonCodes": [],
         "targets": targets,
-        "ranking": list(computation.ranking),
+        "ranking": ranking_rows,
         "exclusions": list(computation.exclusions),
         "diff": comparison,
         "dataQuality": computation.readiness.data_quality,
         "evidenceStatus": computation.readiness.evidence_status,
         "preprocessingStats": computation.preprocessing_stats,
         "events": [],
+        "tentative": tentative,
+        "completeCount": readiness.complete_count if tentative else computation.readiness.universe_count,
+        "missingStocks": missing_stocks,
+        "missingLimit": readiness.missing_limit,
+        "realtime": bool(realtime),
     }
+    if next_backfill_at:
+        payload["nextBackfillAt"] = next_backfill_at
+    if revision_delta is not None:
+        payload["revisionDelta"] = revision_delta
+        payload["revisionKind"] = "data_revision"
+    return payload
 
 
 def sealed_watch_input_fingerprint(bundle: WatchInputBundle, recipe: DailyWatchRecipe,

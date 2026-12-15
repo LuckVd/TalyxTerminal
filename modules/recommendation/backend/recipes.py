@@ -527,3 +527,269 @@ def get_recipe(recipe_id: str) -> DailyWatchRecipe:
 
 def list_recipes() -> list[dict[str, Any]]:
     return [recipe.specification() for recipe in RECIPES.values()]
+
+
+# ── Workspace custom strategies (visual builder) ─────────────────────────────────────────────────────────────────────
+# Custom strategies are persisted per workspace by DeskStore as canonical specifications built from one of the five
+# implemented templates. Only parameter combinations the pure engine already supports are allowed; this phase does not
+# accept arbitrary code or new factor operators.
+
+ALLOWED_POOLS: dict[str, dict[str, Any]] = {
+    "000905.SH": {"name": "中证500", "expectedConstituentCount": 500},
+    "000300.SH": {"name": "沪深300", "expectedConstituentCount": 300},
+}
+MIN_LOOKBACK_WINDOW = 5
+MAX_LOOKBACK_WINDOW = 500
+MAX_TOP_N = 100
+MIN_TURNOVER_WINDOW = 2
+
+
+def _bump_custom_version(version: str) -> str:
+    parts = str(version or "1.0.0").split(".")
+    try:
+        major = int(parts[0])
+        minor = int(parts[1]) if len(parts) > 1 else 0
+        _patch = int(parts[2]) if len(parts) > 2 else 0
+    except ValueError:
+        return "1.1.0"
+    return f"{major}.{minor + 1}.0"
+
+
+def template_catalog() -> list[dict[str, Any]]:
+    """Available templates for creating/copying a strategy: the five built-in recipes plus editable knobs."""
+    catalog: list[dict[str, Any]] = []
+    for recipe in RECIPES.values():
+        catalog.append({
+            "templateId": recipe.recipe_id,
+            "name": recipe.strategy_name,
+            **recipe.specification(),
+            "editable": {
+                "pools": list(ALLOWED_POOLS),
+                "lookbackWindow": {"min": MIN_LOOKBACK_WINDOW, "max": MAX_LOOKBACK_WINDOW},
+                "topN": {"min": 1, "max": MAX_TOP_N},
+                "turnoverWindow": ({"min": MIN_TURNOVER_WINDOW, "max": MAX_LOOKBACK_WINDOW}
+                                   if recipe.factor_kind in {"mean_turnover", "lowvol_lowturn_composite"} else None),
+            },
+        })
+    return catalog
+
+
+def _validate_custom_overrides(template: DailyWatchRecipe, overrides: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(overrides, dict):
+        raise DomainError(code="invalid_input", message="overrides must be an object")
+    allowed_keys = {"indexSymbol", "lookbackWindow", "topN", "turnoverWindow", "skipBars"}
+    unknown = set(overrides) - allowed_keys
+    if unknown:
+        raise DomainError(code="invalid_input", message="unsupported strategy parameter",
+                          details={"fields": sorted(unknown), "allowed": sorted(allowed_keys)})
+
+    index_symbol = overrides.get("indexSymbol", template.index_symbol)
+    if index_symbol not in ALLOWED_POOLS:
+        raise DomainError(code="invalid_input", message="unsupported stock pool",
+                          details={"indexSymbol": index_symbol, "allowed": list(ALLOWED_POOLS)})
+    expected_count = int(ALLOWED_POOLS[index_symbol]["expectedConstituentCount"])
+
+    raw_lookback = overrides.get("lookbackWindow", template.lookback_window)
+    if isinstance(raw_lookback, bool) or not isinstance(raw_lookback, int) \
+            or not (MIN_LOOKBACK_WINDOW <= raw_lookback <= MAX_LOOKBACK_WINDOW):
+        raise DomainError(code="invalid_input", message="lookbackWindow must be an integer between 5 and 500",
+                          details={"lookbackWindow": raw_lookback})
+    lookback = raw_lookback
+
+    raw_top_n = overrides.get("topN", template.top_n)
+    if isinstance(raw_top_n, bool) or not isinstance(raw_top_n, int) or not (1 <= raw_top_n <= MAX_TOP_N):
+        raise DomainError(code="invalid_input", message="topN must be an integer between 1 and 100",
+                          details={"topN": raw_top_n})
+    if raw_top_n > expected_count:
+        raise DomainError(code="invalid_input", message="topN cannot exceed the stock pool size",
+                          details={"topN": raw_top_n, "poolSize": expected_count})
+    top_n = raw_top_n
+
+    factor_kind = template.factor_kind
+    skip_bars = template.factor_skip_bars
+    if factor_kind == "momentum_skip":
+        skip_bars = overrides.get("skipBars", template.factor_skip_bars)
+        if isinstance(skip_bars, bool) or not isinstance(skip_bars, int) or not (1 <= skip_bars < lookback):
+            raise DomainError(code="invalid_input", message="skipBars must be between 1 and lookbackWindow - 1",
+                              details={"skipBars": skip_bars, "lookbackWindow": lookback})
+    elif "skipBars" in overrides:
+        raise DomainError(code="invalid_input", message="this template does not use skipBars")
+
+    turnover_window = template.turnover_window
+    if factor_kind in {"mean_turnover", "lowvol_lowturn_composite"}:
+        turnover_window = overrides.get("turnoverWindow", template.turnover_window or 20)
+        if isinstance(turnover_window, bool) or not isinstance(turnover_window, int) \
+                or not (MIN_TURNOVER_WINDOW <= turnover_window <= MAX_LOOKBACK_WINDOW):
+            raise DomainError(code="invalid_input", message="turnoverWindow must be an integer between 2 and 500",
+                              details={"turnoverWindow": turnover_window})
+    elif "turnoverWindow" in overrides:
+        raise DomainError(code="invalid_input", message="this template does not use turnoverWindow")
+
+    return {
+        "indexSymbol": index_symbol,
+        "expectedConstituentCount": expected_count,
+        "lookbackWindow": lookback,
+        "topN": top_n,
+        "skipBars": skip_bars,
+        "turnoverWindow": turnover_window,
+    }
+
+
+def _custom_formula(template: DailyWatchRecipe, *, lookback: int, skip_bars: int,
+                    turnover_window: int | None) -> str:
+    if template.factor_kind == "rolling_return_std":
+        return f"Std($close/Ref($close,1)-1, {lookback})"
+    if template.factor_kind == "momentum_skip":
+        return f"Ref($close,{skip_bars})/Ref($close,{lookback})-1"
+    if template.factor_kind == "mean_turnover":
+        shares = "shares_float" if template.shares_kind == "float" else "shares_out"
+        return f"Log(Mean($volume/${shares}, {turnover_window or 20}))"
+    if template.factor_kind == "lowvol_lowturn_composite":
+        return (f"0.5*(-Z(Std($close/Ref($close,1)-1, {lookback}))) + "
+                f"0.5*(-Z(Log(Mean($volume/$shares_out, {turnover_window or 20}))))")
+    return template.formula
+
+
+def build_custom_recipe(template_id: str, *, recipe_id: str, recipe_version: str, name: str,
+                        overrides: dict[str, Any] | None = None,
+                        source: DailyWatchRecipe | None = None) -> DailyWatchRecipe:
+    """Build one validated custom recipe from an implemented template.
+
+    The template must be a built-in recipe (or an existing custom recipe when copying); only the stock pool,
+    lookback window, skip window (momentum), turnover window (turnover/composite) and top-N are adjustable.
+    """
+    template = source if source is not None else RECIPES.get(template_id)
+    if template is None:
+        raise DomainError(code="unknown_recipe", message="unknown strategy template",
+                          details={"templateId": template_id, "available": sorted(RECIPES)})
+    clean_name = str(name or "").strip()
+    if not clean_name or len(clean_name) > 80:
+        raise DomainError(code="invalid_input", message="strategy name must be 1-80 characters")
+    values = _validate_custom_overrides(template, overrides or {})
+    lookback = values["lookbackWindow"]
+    turnover_window = values["turnoverWindow"]
+    skip_bars = values["skipBars"]
+    pool = ALLOWED_POOLS[values["indexSymbol"]]
+    derived_from = {
+        **template.derived_from,
+        "strategyObjectId": f"recipe:{recipe_id}",
+        "baselineRunId": f"custom-{recipe_id}",
+        "templateRecipeId": template.recipe_id,
+        "originalCadence": "daily",
+        "derivedCadence": "daily",
+    }
+    derived_changes = tuple(template.derived_changes) + (
+        {"item": "customTemplate", "detail": f"由模板 {template.strategy_name} 复制并自定义参数：股票池 {pool['name']}、窗口 {lookback} 日、入选 {values['topN']} 只"},
+    )
+    min_periods = template.turnover_min_periods
+    if turnover_window is not None and min_periods is not None:
+        min_periods = min(min_periods, turnover_window)
+    recipe = DailyWatchRecipe(
+        recipe_id=recipe_id,
+        recipe_version=recipe_version,
+        strategy_name=clean_name,
+        display_name=f"{clean_name} · 自建日频观察榜 ({recipe_id})",
+        derived_from=derived_from,
+        market=template.market,
+        timezone=template.timezone,
+        calendar_id=template.calendar_id,
+        universe_kind="index",
+        index_symbol=values["indexSymbol"],
+        factor_kind=template.factor_kind,
+        formula=_custom_formula(template, lookback=lookback, skip_bars=skip_bars,
+                                turnover_window=turnover_window),
+        lookback_window=lookback,
+        warmup_bars=lookback,
+        adjustment=template.adjustment,
+        adjustment_anchor=template.adjustment_anchor,
+        leave_out_halted=template.leave_out_halted,
+        leave_out_new_listings=template.leave_out_new_listings,
+        leave_out_illiquid=template.leave_out_illiquid,
+        new_listing_days=template.new_listing_days,
+        extremes=template.extremes,
+        mad_scale=template.mad_scale,
+        mad_k=template.mad_k,
+        scale=template.scale,
+        zscore_ddof=template.zscore_ddof,
+        neutralize=template.neutralize,
+        size_basis=template.size_basis,
+        rank_direction=template.rank_direction,
+        top_n=values["topN"],
+        tie_break=template.tie_break,
+        signal_edge=template.signal_edge,
+        reused_from_original=template.reused_from_original,
+        derived_changes=derived_changes,
+        original_only_omitted=template.original_only_omitted,
+        expected_constituent_count=values["expectedConstituentCount"],
+        factor_skip_bars=skip_bars,
+        turnover_window=turnover_window,
+        turnover_min_periods=min_periods,
+        turnover_log=template.turnover_log,
+        shares_kind=template.shares_kind,
+        split_adjust_shares=template.split_adjust_shares,
+    )
+    return recipe
+
+
+def new_custom_recipe_id() -> str:
+    import uuid
+    return f"custom-{uuid.uuid4().hex[:12]}"
+
+
+def next_custom_version(version: str) -> str:
+    return _bump_custom_version(version)
+
+
+def recipe_from_specification(spec: dict[str, Any]) -> DailyWatchRecipe:
+    """Reconstruct a persisted custom recipe from its canonical specification JSON."""
+    if not isinstance(spec, dict):
+        raise DomainError(code="invalid_recipe", message="recipe specification must be an object")
+    universe = spec.get("universe") or {}
+    factor = spec.get("factor") or {}
+    pre = spec.get("preprocessing") or {}
+    leave_out = pre.get("leaveOut") or {}
+    ranking = spec.get("ranking") or {}
+    availability = spec.get("availability") or {}
+    return DailyWatchRecipe(
+        recipe_id=str(spec["recipeId"]),
+        recipe_version=str(spec["recipeVersion"]),
+        strategy_name=str(spec.get("strategyName") or spec.get("displayName") or spec["recipeId"]),
+        display_name=str(spec.get("displayName") or spec.get("strategyName") or spec["recipeId"]),
+        derived_from=dict(spec.get("derivedFrom") or {}),
+        market=str(spec.get("market") or "CN"),
+        timezone=str(spec.get("timezone") or "Asia/Shanghai"),
+        calendar_id=str(spec.get("calendarId") or "XSHG"),
+        universe_kind=str(universe.get("kind") or "index"),
+        index_symbol=universe.get("indexSymbol"),
+        factor_kind=str(factor["kind"]),
+        formula=str(factor.get("formula") or ""),
+        lookback_window=int(factor["lookbackWindow"]),
+        warmup_bars=int(factor["warmupBars"]),
+        adjustment=str(factor.get("adjustment") or "split_dividend"),
+        adjustment_anchor=str(factor.get("adjustmentAnchor") or "session_date"),
+        leave_out_halted=bool(leave_out.get("halted", True)),
+        leave_out_new_listings=bool(leave_out.get("newListings", True)),
+        leave_out_illiquid=bool(leave_out.get("illiquid", False)),
+        new_listing_days=int(pre.get("newListingDays", 60)),
+        extremes=str(pre.get("extremes") or "mad3"),
+        mad_scale=float(pre.get("madScale", 1.4826)),
+        mad_k=float(pre.get("madK", 3.0)),
+        scale=str(pre.get("scale") or "zscore"),
+        zscore_ddof=int(pre.get("zscoreDdof", 1)),
+        neutralize=str(pre.get("neutralize") or "industry+size"),
+        size_basis=str(pre.get("sizeBasis") or "raw_close_x_outstanding_shares"),
+        rank_direction=str(ranking.get("direction") or "asc"),
+        top_n=int(ranking.get("topN", 20)),
+        tie_break=tuple(ranking.get("tieBreak") or ("symbol", "instrumentId")),
+        signal_edge=str(availability.get("signalEdge") or "close"),
+        reused_from_original=tuple(spec.get("reusedFromOriginal") or ()),
+        derived_changes=tuple(spec.get("derivedChanges") or ()),
+        original_only_omitted=tuple(spec.get("originalOnlyOmitted") or ()),
+        expected_constituent_count=universe.get("expectedConstituentCount"),
+        factor_skip_bars=int(factor.get("skipBars", 0)),
+        turnover_window=factor.get("turnoverWindow"),
+        turnover_min_periods=factor.get("turnoverMinPeriods"),
+        turnover_log=bool(factor.get("turnoverLog", False)),
+        shares_kind=str(factor.get("sharesKind") or "outstanding"),
+        split_adjust_shares=bool(factor.get("splitAdjustShares", False)),
+    )

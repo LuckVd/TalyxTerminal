@@ -38,6 +38,9 @@ WEIGHT_TOLERANCE = 1e-8
 # requestKey because keys are computed before submission).
 NON_SEMANTIC_KEYS = frozenset({
     "observedAt", "receivedAt", "generatedAt", "tookMs", "tempPath", "attemptId", "jobId",
+    # Clue/derived runtime metadata: receipts are clues (never the input version), and the display hint of
+    # realtime/next backfill must not turn a same-input retry into a second snapshot.
+    "realtime", "nextBackfillAt", "receipt", "receiptHint",
 })
 
 
@@ -431,13 +434,15 @@ def assert_task_allowed(activation: Activation) -> None:
 
 
 def assert_run_allowed(activation: Activation, mode: Mode, *, explicit_validation: bool = False) -> None:
-    """The per-run-kind gate. A live forward run needs an enabled binding. A replay or backfill runs on an enabled
-    binding as usual, and on a disabled one only as an explicit, manually authorized historical validation — the
-    register-first flow (validate a fresh binding before anything is live). A paused binding stops everything,
-    validation included. The flag is authorization, not a mode: an automatic scheduler never passes it."""
+    """The per-run-kind gate. Automatic live forward runs need an enabled binding. An explicit manual
+    authorization (``explicit_validation=True``) allows one-off forward runs on a paused/disabled binding with the
+    auto toggle unchanged, and historical replay/backfill validation on a disabled binding. Automatic schedulers
+    never pass the flag."""
     if activation is Activation.ENABLED:
         return
     if mode is Mode.FORWARD:
+        if explicit_validation:
+            return  # one-off manual run on a verified revision; the auto toggle stays unchanged
         assert_task_allowed(activation)
         return
     if activation is Activation.PAUSED:
