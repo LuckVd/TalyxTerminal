@@ -352,7 +352,7 @@ def test_backfill_schedule_times_and_fetch_request_only_missing():
     assert bars_req["symbols"] == ["600000.SH", "600001.SH"]
     assert bars_req["start"] == bars_req["end"] == "2026-12-11"
     assert shares_req["symbols"] == ["600001.SH"]
-    assert shares_req["end"] == "2026-12-11" and shares_req["start"] == "2025-11-06"
+    assert shares_req["end"] == "2026-12-31" and shares_req["start"] == "2024-01-01"
     assert all(r["billing"] == "free" for r in reqs)
     # A missing bars only, B missing shares only: groups never mix symbols or field ranges.
     split = build_fetch_request(LOWVOL_DAILY_V1, fri, [
@@ -363,7 +363,8 @@ def test_backfill_schedule_times_and_fetch_request_only_missing():
     s_bars = next(r for r in split if r["data"][0]["kind"] == "bars")
     s_shares = next(r for r in split if r["data"][0]["kind"] == "shares")
     assert s_bars["symbols"] == ["600000.SH"] and s_bars["start"] == "2026-12-11"
-    assert s_shares["symbols"] == ["600002.SH"] and s_shares["start"] == "2025-11-06"
+    assert s_shares["symbols"] == ["600002.SH"] and s_shares["start"] == "2024-01-01"
+    assert s_shares["end"] == "2026-12-31"
 
 
 class _BackfillSource:
@@ -1151,6 +1152,15 @@ class _ClosedSource:
     workspace = WORKSPACE
     def __init__(self, sessions):
         self._sessions = sessions
+        self._downloads = (
+            _make_download_job(
+                job_id="job-ready-500", created_at_ns=_sh_ns(2026, 12, 1, 16, 0),
+                start="2020-01-01", end="2030-12-31"),
+            _make_download_job(
+                job_id="job-ready-300", created_at_ns=_sh_ns(2026, 12, 1, 16, 0),
+                target={"index": {"symbol": "000300.SH", "venueId": "CN"}},
+                start="2020-01-01", end="2030-12-31"),
+        )
     async def _calendar_sessions(self, calendar_id, start_date, end_date):
         return {"calendarId": calendar_id, "timezone": "Asia/Shanghai", "evidence": "verified",
                 "coveredFrom": "2020-01-01", "coveredUntil": "2027-12-31",
@@ -1158,7 +1168,7 @@ class _ClosedSource:
     async def trading_days_between(self, calendar_id, after_date, before_date):
         return sorted(str(s["date"]) for s in self._sessions if after_date.isoformat() < s["date"] < before_date.isoformat())
     async def _read_downloads(self, *, complete=False):
-        return ()
+        return self._downloads
     async def fetch_gap(self, request):  # pragma: no cover - not due in these scenarios
         raise AssertionError("unexpected fetch")
 
