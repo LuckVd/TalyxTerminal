@@ -96,6 +96,10 @@ class DeskStore(Store):
                 last_attempt_ms INTEGER, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
                 PRIMARY KEY(ws, binding, revision, day))""")
             tx.execute("CREATE INDEX IF NOT EXISTS desk_retry_due ON desk_retry(state, next_at_ms)")
+            tx.execute("""CREATE TABLE IF NOT EXISTS desk_receipts (
+                ws TEXT NOT NULL, binding TEXT NOT NULL, revision INTEGER NOT NULL, day TEXT NOT NULL,
+                receipt_job_id TEXT NOT NULL, consumed_ms INTEGER NOT NULL,
+                PRIMARY KEY (ws, binding, revision, day))""")
             # No remote submissions: these jobs only read providers and commit locally. The audit
             # receipt is in the exact same transaction as publication, including on reuse.
             for row in tx.execute("SELECT * FROM desk_jobs WHERE state='running'").fetchall():
@@ -324,8 +328,8 @@ class DeskStore(Store):
                    (state, stage, json.dumps(result), now, now, ws, row['id']))
         if row['mode'] != 'forward':
             return
-        # Historical backfills and tentative lists never generate real-time enter/exit alerts or notices.
-        if result.get('realtime') is False or result.get('tentative'):
+        # Historical backfills, tentative lists and post-close waiting-for-market blocks never generate real-time alerts.
+        if result.get('realtime') is False or result.get('tentative') or result.get('waitingMarket'):
             if state == 'succeeded':
                 tx.execute("DELETE FROM desk_alerts WHERE ws=? AND binding=? AND day=? AND kind='blocked'",
                            (ws, binding, day))
@@ -504,6 +508,23 @@ class DeskStore(Store):
         with self._tx() as tx:
             tx.execute("DELETE FROM desk_retry WHERE ws=? AND binding=? AND revision=? AND day=?",
                        (ws, binding, revision, day))
+
+    # ── consumed forward download receipts per strategy revision/day ─────────────────────────────────────────────
+
+    def consumed_receipt(self, ws, binding, revision, day):
+        with self._lock:
+            row = self._conn().execute(
+                "SELECT receipt_job_id FROM desk_receipts WHERE ws=? AND binding=? AND revision=? AND day=?",
+                (ws, binding, revision, day)).fetchone()
+            return row["receipt_job_id"] if row is not None else None
+
+    def mark_receipt_consumed(self, ws, binding, revision, day, receipt_job_id):
+        with self._tx() as tx:
+            tx.execute(
+                "INSERT INTO desk_receipts (ws,binding,revision,day,receipt_job_id,consumed_ms)"
+                " VALUES (?,?,?,?,?,?) ON CONFLICT(ws,binding,revision,day) DO UPDATE SET"
+                " receipt_job_id=excluded.receipt_job_id, consumed_ms=excluded.consumed_ms",
+                (ws, binding, revision, day, str(receipt_job_id), self._now()))
 
     # ── workspace custom strategies ───────────────────────────────────────────────────────────────────────────────
 

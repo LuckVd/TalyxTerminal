@@ -3,13 +3,14 @@
 
 daily  : active pool — CSI500 + CSI300 members and the ETF list — bars 1d + actions,
          last 15 days (Market only fetches what is missing, so the window is a buffer).
+shares : active pool — CSI500 + CSI300 members' missing total shares documents.
 weekly : whole A-share universe (ALL.SH members) bars 1d + actions from 2018-01-01.
 us     : every instrument that already has stored series locally on the US venue,
          bars 1d + actions, last 15 days (Yahoo has no request budget to stay under).
 
 Calls the running Host over its MCP endpoint; never parallel (Baostock forbids
 concurrency). Progress and outcomes land in output/logs/market-update.log.
-Usage: market_daily_update.py daily|weekly|us|smoke
+Usage: market_daily_update.py daily|shares|weekly|us|smoke
 """
 import asyncio
 import fcntl
@@ -57,7 +58,8 @@ async def run_call(session, tool: str, args: dict):
         return {"raw": text}
 
 
-async def fetch_and_wait(session, name: str, request: dict, deadline_seconds: int) -> bool:
+async def fetch_and_wait(session, name: str, request: dict, deadline_seconds: int,
+                         state: dict | None = None) -> bool:
     """Start one fetch and poll its task to completion. Returns True when completed."""
     started = time.monotonic()
     task = await run_call(session, "market_fetch", request)
@@ -67,8 +69,8 @@ async def fetch_and_wait(session, name: str, request: dict, deadline_seconds: in
         return False
     while True:
         status = await run_call(session, "platform_tasks_get", {"taskId": task_id})
-        state = status.get("state")
-        if state == "completed":
+        state_name = status.get("state")
+        if state_name == "completed":
             body = status.get("result") or {}
             took = round(time.monotonic() - started)
             failures = body.get("failureCount")
@@ -78,14 +80,31 @@ async def fetch_and_wait(session, name: str, request: dict, deadline_seconds: in
                 counts = body.get("failureCounts") or {}
                 log(f"{name} failure detail: {json.dumps(counts, ensure_ascii=False)[:300]}")
             return True
-        if state in ("failed", "cancelled") or status.get("error"):
-            log(f"{name} {state}: {json.dumps(status.get('error') or status, ensure_ascii=False)[:300]}")
+        if state_name in ("failed", "cancelled") or status.get("error"):
+            log(f"{name} {state_name}: {json.dumps(status.get('error') or status, ensure_ascii=False)[:300]}")
             return False
         if time.monotonic() - started > deadline_seconds:
-            log(f"{name} TIMEOUT after {deadline_seconds}s in state={state}; "
+            log(f"{name} TIMEOUT after {deadline_seconds}s in state={state_name}; "
                 f"task {task_id} keeps running server-side")
+            if state is not None:
+                state["timed_out"] = True
             return False
         await asyncio.sleep(POLL_SECONDS)
+
+
+async def run_batch(session, requests: list[tuple[str, dict]], deadline_seconds: int) -> bool:
+    """Run requests strictly serially; a deadline timeout aborts all later same-source requests."""
+    ok = True
+    for position, (name, request) in enumerate(requests):
+        state: dict = {}
+        done = await fetch_and_wait(session, name, request, deadline_seconds, state)
+        if not done:
+            ok = False
+            if state.get("timed_out"):
+                remaining = len(requests) - position - 1
+                log(f"{name} timed out; aborting {remaining} remaining request(s) to avoid overlapping the server task")
+                break
+    return ok
 
 
 async def stored_us_instruments(session) -> list[str]:
@@ -109,20 +128,20 @@ async def stored_us_instruments(session) -> list[str]:
     return us
 
 
-async def main() -> int:
-    mode = sys.argv[1] if len(sys.argv) > 1 else "daily"
-    today = datetime.now(TZ)
-    if mode == "daily" and today.weekday() >= 5:
-        log("daily skipped: weekend")
-        return 0
-
-    requests = []
+def build_requests(mode: str, today: datetime) -> list[tuple[str, dict]]:
+    """Requests for one script mode; ``shares`` fills missing share-count documents per index."""
+    requests: list[tuple[str, dict]] = []
     if mode == "daily":
         start = (today - timedelta(days=15)).strftime("%Y-%m-%d")
         for symbol in DAILY_INDEX:
             requests.append((f"daily[{symbol}] members", {"index": {"symbol": symbol}, "data": DATA, "start": start}))
         requests.append((f"daily[{'+'.join(DAILY_SYMBOLS)}] symbols",
                          {"symbols": DAILY_SYMBOLS, "data": DATA, "start": start}))
+    elif mode == "shares":
+        shares_start = f"{today.year - 2}-01-01"
+        for symbol in DAILY_INDEX:
+            requests.append((f"shares[{symbol}] members",
+                             {"index": {"symbol": symbol}, "data": [{"kind": "shares"}], "start": shares_start}))
     elif mode == "weekly":
         requests.append(("weekly[ALL.SH] members",
                          {"index": {"symbol": WEEKLY_INDEX}, "data": DATA, "start": "2018-01-01"}))
@@ -130,7 +149,20 @@ async def main() -> int:
         pass  # targets come from the locally stored series once the session is up
     elif mode == "smoke":
         requests.append(("smoke[510300.SH]", {"symbols": ["510300.SH"], "data": DATA, "start": "2026-12-01"}))
-    else:
+    return requests
+
+
+async def main() -> int:
+    mode = sys.argv[1] if len(sys.argv) > 1 else "daily"
+    if mode == "--shares":
+        mode = "shares"
+    today = datetime.now(TZ)
+    if mode == "daily" and today.weekday() >= 5:
+        log("daily skipped: weekend")
+        return 0
+
+    requests = build_requests(mode, today)
+    if mode not in {"daily", "shares", "weekly", "us", "smoke"}:
         log(f"unknown mode {mode!r}")
         return 2
 
@@ -151,12 +183,8 @@ async def main() -> int:
                     {"symbols": us, "data": DATA,
                      "start": (today - timedelta(days=15)).strftime("%Y-%m-%d")},
                     US_DEADLINE) else 1
-            ok = True
-            for name, request in requests:
-                # sequential by design: Baostock refuses concurrent connections
-                if not await fetch_and_wait(session, name, request,
-                                            WEEKLY_DEADLINE if mode == "weekly" else DAILY_DEADLINE):
-                    ok = False
+            deadline = WEEKLY_DEADLINE if mode == "weekly" else DAILY_DEADLINE
+            ok = await run_batch(session, requests, deadline)
     return 0 if ok else 1
 
 

@@ -313,7 +313,28 @@ class Desk:
         if latest.get("state") == "blocked" and (
                 "market_incomplete" in codes or "signal_stale" in codes
                 or ("coverage_unexplained" in codes and bool(missing))):
-            # Owned by the persisted backfill target (created when the job ended); never spin a forward loop here.
+            # Owned by the persisted backfill target; an orphan block without a pending target (legacy or dropped
+            # rows, e.g. 2026-12-16) rebuilds one due target instead of staying stuck forever.
+            if pending is None or pending.get("state") != "pending":
+                missing_stocks = result.get("missingStocks") or []
+                missing_symbols = result.get("missingSymbols") or []
+                if not missing_stocks and isinstance(missing_symbols, list):
+                    missing_stocks = [{"symbol": symbol, "fields": ["bars"]}
+                                      for symbol in missing_symbols if isinstance(symbol, str)]
+                fields: dict[str, list[str]] = {}
+                for item in missing_stocks:
+                    if not isinstance(item, dict):
+                        continue
+                    for fname in item.get("fields") or []:
+                        if isinstance(fname, str) and item.get("symbol"):
+                            fields.setdefault(fname, []).append(str(item["symbol"]))
+                now_local = _now_utc().astimezone(ZoneInfo("Asia/Shanghai"))
+                next_ms = due_ms_on_discovery(day, now_local)
+                await asyncio.to_thread(
+                    self.store.upsert_backfill, ws, binding, revision, recipe.recipe_id, day_iso,
+                    missing_stocks=missing_stocks, fields=fields, next_at_ms=next_ms,
+                    last_error=result.get("message") or "recovered blocked session without backfill target",
+                    last_error_code="orphan_recovered")
             return False
         transient = bool(codes & _RETRY_TRANSIENT_BLOCK_CODES) or (
             latest.get("state") == "failed"
@@ -422,6 +443,9 @@ class Desk:
                             or ("signal_stale" in codes and bool(missing_stocks))
                         )
                         if needs_backfill:
+                            if request.get("postClose"):
+                                # Post-close waiting for market data is normal, not a user-facing error alert.
+                                result["waitingMarket"] = True
                             existing_target = await asyncio.to_thread(
                                 self.store.get_backfill, ws, job["bindingId"], revision, target_day.isoformat())
                             next_ms = due_ms_on_discovery(
@@ -644,7 +668,8 @@ class Desk:
         if latest_job and latest_job["state"] in {"queued", "running"}:
             return
         try:
-            active_download = await self._has_related_active_download(source, recipe, day)
+            active_download = await self._has_related_active_download(
+                source, recipe, day, missing_stocks=target.get("missingStocks") or [])
         except Exception:  # noqa: BLE001
             active_download = False
         if active_download:
@@ -656,6 +681,27 @@ class Desk:
             return
         request_preview = build_fetch_requests(recipe, day, target.get("missingStocks") or [])
         download_key = content_digest(request_preview)
+        if latest_job is None and download_key in (target.get("downloadKeys") or []):
+            # A previous run already recorded this exact successful download but died before enqueueing the
+            # verification forward job: reuse the download receipt instead of issuing the same fetch again.
+            next_ms = schedule_ms(day, now_dt)
+            await asyncio.to_thread(
+                self.store.upsert_backfill, ws, target["bindingId"], target["revision"], recipe.recipe_id,
+                target["sessionDate"], missing_stocks=target.get("missingStocks") or [],
+                fields=target.get("fields") or {}, next_at_ms=next_ms, last_error=None,
+                last_error_code=None, download_key=download_key)
+            try:
+                await asyncio.to_thread(self.store.clear_retry, ws, target["bindingId"], target["revision"],
+                                        target["sessionDate"])
+                await asyncio.to_thread(
+                    self.store.enqueue, ws, uuid.uuid4().hex, target["bindingId"], target["revision"],
+                    "forward", target["sessionDate"],
+                    {"recipeId": recipe.recipe_id, "manual": True, "backfill": True})
+                self.wake()
+            except DomainError as error:
+                if error.code not in {"job_busy", "conflict"}:
+                    raise
+            return
         fetch_result = await fetch_missing(source, recipe, day, target.get("missingStocks") or [])
         if fetch_result.get("ok"):
             next_ms = schedule_ms(day, now_dt)
@@ -683,7 +729,7 @@ class Desk:
                 target["sessionDate"], missing_stocks=target.get("missingStocks") or [],
                 fields=target.get("fields") or {}, next_at_ms=next_ms,
                 last_error=fetch_result.get("message"), last_error_code=fetch_result.get("code"),
-                attempts_delta=1, download_key=download_key)
+                attempts_delta=1)
 
     async def _discover_missed_sessions(self) -> None:
         """On restart, discover recent closed trading days an enabled strategy missed while the service was offline."""
@@ -724,6 +770,10 @@ class Desk:
             if updated_ms:
                 since_day = datetime.fromtimestamp(updated_ms / 1000, tz=UTC).astimezone(zone).date()
             for sday, _row in reversed(recent):
+                if sday == today:
+                    # Today's own session (closed after 15:00) is handled by schedule()'s post-close receipt gate,
+                    # never eagerly queued here before market data arrives.
+                    continue
                 if since_day is not None and sday < since_day:
                     continue
                 day_iso = sday.isoformat()
@@ -766,28 +816,80 @@ class Desk:
                         raise
                 break
 
-    async def _has_related_active_download(self, source, recipe: DailyWatchRecipe, day: date) -> bool:
+    async def _has_related_active_download(self, source, recipe: DailyWatchRecipe, day: date,
+                                           missing_stocks: list[dict] | None = None) -> bool:
         from .forward import _read_download_jobs
         try:
             jobs = await _read_download_jobs(source)
         except Exception:  # noqa: BLE001
             return False
         active = {"queued", "running", "waiting"}
+        missing_symbols: set[str] = set()
+        missing_ids: set[str] = set()
+        for item in missing_stocks or []:
+            if isinstance(item, dict):
+                for key in ("symbol", "code"):
+                    value = item.get(key)
+                    if isinstance(value, str) and value:
+                        missing_symbols.add(value)
+                value = item.get("instrumentId")
+                if isinstance(value, str) and value:
+                    missing_ids.add(value)
+            elif isinstance(item, str) and item:
+                missing_symbols.add(item)
         for job in jobs:
             if not isinstance(job, dict) or str(job.get("state") or "") not in active:
                 continue
             request = job.get("request") or {}
             targets = request.get("targets") or []
-            for target in targets if isinstance(targets, (list, tuple)) else []:
+            target_list = list(targets) if isinstance(targets, (list, tuple)) else []
+            if not target_list:
+                if str(job.get("market") or recipe.market) == recipe.market:
+                    return True
+                continue
+            for target in target_list:
                 if not isinstance(target, dict):
                     continue
                 idx = target.get("index")
                 symbol = idx.get("symbol") if isinstance(idx, dict) else (idx if isinstance(idx, str) else None)
                 if symbol == recipe.index_symbol:
                     return True
-            if not targets and str(job.get("market") or recipe.market) == recipe.market:
-                return True
+                inst = target.get("instrument")
+                if isinstance(inst, dict):
+                    inst_symbol = inst.get("symbol") or inst.get("displaySymbol")
+                    inst_id = inst.get("instrumentId")
+                    venue = inst.get("venueId") or inst.get("market")
+                    if (isinstance(inst_symbol, str) and inst_symbol in missing_symbols) or (
+                            isinstance(inst_id, str) and inst_id in missing_ids):
+                        return True
+                    if venue is not None and str(venue) == recipe.market:
+                        # Same-market single-stock research/bar fetches share serial sources such as Baostock.
+                        return True
+                    if venue is None and not missing_symbols and not missing_ids \
+                            and str(job.get("market") or recipe.market) == recipe.market:
+                        return True
+                target_symbol = target.get("symbol")
+                if isinstance(target_symbol, str) and (target_symbol in missing_symbols
+                                                       or target_symbol == recipe.index_symbol):
+                    return True
         return False
+
+    async def _ensure_post_close_backfill(self, ws: str, binding: str, revision: int,
+                                          recipe: DailyWatchRecipe, day: date, now_dt: datetime) -> None:
+        """Persist the D+1 02:00 fallback target while post-close market data is still pending.
+
+        The target carries no fake missing-stock guesses; it only guarantees the scheduled backfill wake-up if the
+        evening download never arrives (including across a restart).
+        """
+        day_iso = day.isoformat()
+        existing = await asyncio.to_thread(self.store.get_backfill, ws, binding, revision, day_iso)
+        if existing is not None and existing.get("state") == "pending":
+            return
+        next_ms = schedule_ms(day, now_dt)
+        await asyncio.to_thread(
+            self.store.upsert_backfill, ws, binding, revision, recipe.recipe_id, day_iso,
+            missing_stocks=[], fields={}, next_at_ms=next_ms,
+            last_error=None, last_error_code=None)
 
     async def schedule(self) -> None:
         """Discover missed sessions, launch due backfills without blocking, then queue today's automatic runs."""
@@ -805,22 +907,82 @@ class Desk:
             try:
                 today_dt = _now_utc().astimezone(ZoneInfo(recipe.timezone))
                 today = _local_date(recipe.timezone).isoformat()
-                from .forward import forward_session
-                session = await forward_session(self.source(ws), recipe_id, target_date=date.fromisoformat(today), recipe=recipe)
-                self.states[f"{ws}:{binding}"] = {
+                from .forward import forward_ready, forward_session
+                source = self.source(ws)
+                target_day = date.fromisoformat(today)
+                session = await forward_session(source, recipe_id, target_date=target_day, recipe=recipe)
+                state = {
                     "session": session.get("status"), "sessionDate": session.get("sessionDate"),
                     "today": today, "checkedAt": today_dt.isoformat(timespec="seconds"),
                     "nextCheckAt": (today_dt + timedelta(seconds=POLL_SECONDS)).isoformat(timespec="seconds"),
                 }
+                self.states[f"{ws}:{binding}"] = state
                 if session.get("status") != "ready" or session.get("sessionDate") != today:
                     continue
                 if await asyncio.to_thread(self.store.already_ran, ws, binding, revision, today):
                     continue
-                if not await self._forward_retry_gate(ws, binding, revision, recipe, today):
+                try:
+                    ready_info = await forward_ready(source, recipe_id, session_date=target_day, recipe=recipe)
+                    if not isinstance(ready_info, dict):
+                        ready_info = {"status": "verify", "code": "invalid_response"}
+                except DomainError as error:
+                    if error.code == "calendar_unknown":
+                        raise
+                    log.warning("forward_ready failed for %s: %s", recipe_id, error.code)
+                    ready_info = {"status": "verify", "code": error.code}
+                except Exception as error:  # noqa: BLE001 - post-close wait must not fail the scheduler tick
+                    log.exception("forward_ready failed for %s", recipe_id)
+                    ready_info = {"status": "verify", "code": type(error).__name__}
+                ready_status = ready_info.get("status")
+                if ready_status == "waiting_market":
+                    # A related market download is actively running: waiting is normal and no early forward run
+                    # may create a fake block. Keep the persistent 02:00 fallback target instead.
+                    state.update({"session": "waiting_market", "forwardReady": ready_status,
+                                  "forwardReadyCode": ready_info.get("code")})
+                    await self._ensure_post_close_backfill(ws, binding, revision, recipe, target_day, today_dt)
+                    continue
+                if ready_status != "ready":
+                    # No qualifying post-close receipt yet. Try one normal gated forward run so a workspace whose
+                    # data was already completed manually/by another channel still publishes; if it blocks, the
+                    # persistent 02:00 backfill target takes over and any fresh receipt wakes it earlier.
+                    state.update({"forwardReady": ready_status or "verify",
+                                  "forwardReadyCode": ready_info.get("code")})
+                    if not await self._forward_retry_gate(ws, binding, revision, recipe, today):
+                        state["session"] = "waiting_market"
+                        await self._ensure_post_close_backfill(ws, binding, revision, recipe, target_day, today_dt)
+                        continue
+                    try:
+                        await asyncio.to_thread(self.store.enqueue, ws, uuid.uuid4().hex, binding, revision,
+                                                "forward", today, {"recipeId": recipe_id, "postClose": True})
+                    except DomainError as error:
+                        if error.code not in {"job_busy", "conflict"}:
+                            raise
+                    continue
+                receipt = ready_info.get("receipt") if isinstance(ready_info, dict) else None
+                receipt_job_id = receipt.get("jobId") if isinstance(receipt, dict) else None
+                state["forwardReady"] = "ready"
+                if receipt_job_id:
+                    state["receiptJobId"] = receipt_job_id
+                gate_ok = await self._forward_retry_gate(ws, binding, revision, recipe, today)
+                if not gate_ok and receipt_job_id:
+                    consumed = await asyncio.to_thread(
+                        self.store.consumed_receipt, ws, binding, revision, today)
+                    retry = await asyncio.to_thread(self.store.get_retry, ws, binding, revision, today)
+                    latest = await asyncio.to_thread(
+                        self.store.latest_forward_job, ws, binding, revision, today)
+                    in_flight = latest is not None and latest.get("state") in {"queued", "running"}
+                    if consumed != receipt_job_id and retry is None and not in_flight:
+                        # A fresh completed receipt wakes today's forward verification even when a pending
+                        # backfill row (from legacy eager blocking) would otherwise suppress it until 02:00.
+                        gate_ok = True
+                if not gate_ok:
                     continue
                 try:
                     await asyncio.to_thread(self.store.enqueue, ws, uuid.uuid4().hex, binding, revision,
                                             "forward", today, {"recipeId": recipe_id})
+                    if receipt_job_id:
+                        await asyncio.to_thread(
+                            self.store.mark_receipt_consumed, ws, binding, revision, today, receipt_job_id)
                 except DomainError as error:
                     if error.code not in {"job_busy", "conflict"}:
                         raise

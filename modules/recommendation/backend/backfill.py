@@ -10,9 +10,12 @@ tasks whose time has passed; an active identical download is never started twice
 from __future__ import annotations
 
 import asyncio
+import calendar
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
+
+from talyx_sdk.i18n import t
 
 from .domain import DomainError
 from .recipes import DailyWatchRecipe
@@ -115,6 +118,18 @@ def due_ms_on_discovery(day: date, now: datetime | None = None, *, attempts: int
     return schedule_ms(day, current)
 
 
+def _research_window(day: date) -> tuple[date, date]:
+    """Stable lookback window for research documents so adjacent trading days share one Market job key.
+
+    The window intentionally covers two calendar years and ends on the quarter boundary containing ``day``. Rows are
+    always filtered by ``knownAt``/``asOf`` on read, so a wider stable fetch window never leaks future information.
+    """
+    start = date(day.year - 2, 1, 1)
+    quarter_end_month = ((day.month - 1) // 3 + 1) * 3
+    end = date(day.year, quarter_end_month, calendar.monthrange(day.year, quarter_end_month)[1])
+    return start, end
+
+
 def build_fetch_requests(recipe: DailyWatchRecipe, day: date,
                          missing_stocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Group missing stocks/fields into the smallest public ``market.fetch`` requests.
@@ -139,12 +154,15 @@ def build_fetch_requests(recipe: DailyWatchRecipe, day: date,
                 kind = FIELD_TO_KIND.get("bars")
             assert kind is not None
             research = field_name in RESEARCH_FIELDS
-            start_day = (day - timedelta(days=400)) if research else day
+            if research:
+                start_day, end_day = _research_window(day)
+            else:
+                start_day = end_day = day
             range_key = "research" if research else "day"
             group_key = (kind["kind"], str(kind.get("timeframe") or ""), range_key)
             group = groups.get(group_key)
             if group is None:
-                group = {"data": [dict(kind)], "start": start_day.isoformat(), "end": day.isoformat(),
+                group = {"data": [dict(kind)], "start": start_day.isoformat(), "end": end_day.isoformat(),
                          "symbols": []}
                 groups[group_key] = group
             if isinstance(symbol, str) and symbol and symbol not in group["symbols"]:
@@ -230,14 +248,35 @@ async def fetch_missing(source: Any, recipe: DailyWatchRecipe, day: date,
         state = result.get("state")
         failures = result.get("failures") or []
         failure_count = result.get("failureCount")
-        if state in {"interrupted", "cancelled", "failed"}:
+        terminal_error_states = {"interrupted", "cancelled", "failed"}
+        if result.get("taskId") and state not in terminal_error_states | {"completed"}:
+            return {"ok": False, "code": "fetch_not_completed",
+                    "message": t("Market backfill is still running; it will retry at the next backfill time."),
+                    "taskId": result.get("taskId"), "jobIds": job_ids, "requests": requests}
+        if state in terminal_error_states:
+            error = result.get("error")
+            error_code = result.get("errorCode")
+            if isinstance(error, dict) and error.get("code"):
+                error_code = error_code or error.get("code")
             return {"ok": False, "code": f"fetch_{state}",
-                    "message": f"行情补采未完成（状态：{state}），将在下一次补采时间继续。",  # i18n: ignore
+                    "message": t("Market backfill did not complete ({state}); it will continue at the next backfill time.", state=state),
                     "jobId": result.get("jobId"), "jobIds": job_ids + [result.get("jobId")],
+                    "taskId": result.get("taskId"), "errorCode": error_code,
                     "failures": failures[:20], "requests": requests}
-        if isinstance(failure_count, int) and failure_count > 0 and not result.get("completed"):
+        if state not in {"completed", None}:
+            return {"ok": False, "code": "fetch_not_completed",
+                    "message": t("Market backfill is still running; it will retry at the next backfill time."),
+                    "taskId": result.get("taskId"), "jobIds": job_ids, "requests": requests}
+        explicitly_completed = state == "completed" or result.get("completed") is True
+        if not explicitly_completed:
+            return {"ok": False, "code": "fetch_not_completed",
+                    "message": t("Market backfill is still running; it will retry at the next backfill time."),
+                    "taskId": result.get("taskId"), "jobIds": job_ids, "requests": requests}
+        if (isinstance(failure_count, int) and not isinstance(failure_count, bool) and failure_count > 0) or (
+                failure_count is None and failures):
+            count = failure_count if isinstance(failure_count, int) and not isinstance(failure_count, bool) else len(failures)
             return {"ok": False, "code": "fetch_partial_failure",
-                    "message": f"行情补采仍有 {failure_count} 项失败，缺口保留并继续重试。",  # i18n: ignore
+                    "message": f"行情补采仍有 {count} 项失败，缺口保留并继续重试。",  # i18n: ignore
                     "jobId": result.get("jobId"), "jobIds": job_ids + [result.get("jobId")],
                     "failures": failures[:20], "requests": requests}
         if result.get("jobId"):

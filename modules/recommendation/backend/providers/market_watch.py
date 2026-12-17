@@ -24,6 +24,7 @@ _WINDOW_BUFFER_TRADING_DAYS = 25
 _CALENDAR_LOOKBACK_DAYS = 560
 _CLS_LOOKBACK_DAYS = 540
 _DEFAULT_CONCURRENCY = 8
+_TERMINAL_TASK_STATES = frozenset({"completed", "failed", "cancelled"})
 
 
 @runtime_checkable
@@ -79,7 +80,8 @@ class MarketWatchSource:
 
     def __init__(self, ctx, *, workspace: str, concurrency: int = _DEFAULT_CONCURRENCY,
                  suspension_evidence: dict[str, dict[str, Any]] | None = None,
-                 instrument_timeout: float | None = None, cache_ttl: float = 120.0):
+                 instrument_timeout: float | None = None, cache_ttl: float = 120.0,
+                 task_poll_interval: float | None = None, task_timeout: float | None = None):
         self.ctx = ctx
         self.workspace = workspace
         self.client = MarketClient(ctx)
@@ -89,6 +91,14 @@ class MarketWatchSource:
             instrument_timeout if instrument_timeout is not None
             else os.environ.get("TALYX_RECOMMENDATION_INSTRUMENT_TIMEOUT", "45")
         )
+        self._task_poll_interval = max(0.0, float(
+            task_poll_interval if task_poll_interval is not None
+            else os.environ.get("TALYX_RECOMMENDATION_TASK_POLL_INTERVAL", "2")
+        ))
+        self._task_timeout = max(0.0, float(
+            task_timeout if task_timeout is not None
+            else os.environ.get("TALYX_RECOMMENDATION_TASK_TIMEOUT", "1800")
+        ))
         self._cache_ttl = max(0.0, float(cache_ttl))
         self._cache: dict[tuple, tuple[float, Any]] = {}
         self._inflight: dict[tuple, asyncio.Task] = {}
@@ -98,11 +108,65 @@ class MarketWatchSource:
         self._cache.clear()
         self.last_errors.clear()
 
+    async def _cancel_server_task(self, task_id: str) -> None:
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(self.ctx.call("platform.tasks.cancel", {"taskId": task_id},
+                                             workspace=self.workspace)),
+                timeout=10.0,
+            )
+        except Exception:  # noqa: BLE001 - best effort cleanup of the server-side task
+            pass
+
+    async def _wait_fetch_task(self, task_id: str) -> dict[str, Any]:
+        """Poll ``platform.tasks.get`` until the ``market.fetch`` long task reaches a terminal state."""
+        deadline = time.monotonic() + self._task_timeout if self._task_timeout > 0 else None
+        try:
+            while True:
+                task = await self.ctx.call("platform.tasks.get", {"taskId": task_id},
+                                           workspace=self.workspace)
+                if not isinstance(task, dict):
+                    raise DomainError(code="fetch_invalid_response",
+                                      message="Market task status could not be read")
+                state = str(task.get("state") or "")
+                if state == "completed":
+                    body = task.get("result")
+                    if isinstance(body, dict):
+                        result = dict(body)
+                        if result.get("state") not in _TERMINAL_TASK_STATES:
+                            result["state"] = "completed"
+                        result["taskId"] = task_id
+                        return result
+                    return {"state": "completed", "taskId": task_id, "result": body}
+                if state == "failed":
+                    error = task.get("error")
+                    result: dict[str, Any] = {"state": "failed", "taskId": task_id, "error": error}
+                    if isinstance(error, dict):
+                        if error.get("code"):
+                            result["errorCode"] = error["code"]
+                        if error.get("message"):
+                            result["message"] = error["message"]
+                    return result
+                if state == "cancelled":
+                    return {"state": "cancelled", "taskId": task_id}
+                if deadline is not None and time.monotonic() >= deadline:
+                    await self._cancel_server_task(task_id)
+                    raise TimeoutError(f"market.fetch task {task_id} did not finish within {self._task_timeout}s")
+                await asyncio.sleep(self._task_poll_interval)
+        except asyncio.CancelledError:
+            await self._cancel_server_task(task_id)
+            raise
+
     async def fetch_gap(self, request: dict[str, Any]) -> Any:
         """Public ``market.fetch`` entry for the overnight gap backfill scheduler (writes only via public action)."""
-        result = await self.client.fetch(request, workspace=self.workspace)
-        self.invalidate_cache()
-        return result
+        try:
+            result = await self.client.fetch(request, workspace=self.workspace)
+            if (isinstance(result, dict) and result.get("taskId")
+                    and result.get("state") not in _TERMINAL_TASK_STATES | {"interrupted"}):
+                return await self._wait_fetch_task(str(result["taskId"]))
+            return result
+        finally:
+            self.invalidate_cache()
 
     async def _cached(self, key: tuple, loader):
         now = time.monotonic()
