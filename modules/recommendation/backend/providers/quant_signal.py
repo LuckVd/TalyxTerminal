@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import math
+from dataclasses import replace as dataclass_replace
 from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -204,10 +205,10 @@ class QuantSignalProvider:
             cursor = page.get("nextCursor") if isinstance(page, dict) else None
             if not cursor:
                 break
-        bound_by_object: dict[str, DailyWatchRecipe] = {}
+        bound_by_object: dict[str, list[DailyWatchRecipe]] = {}
         for recipe in bound_recipes or []:
             if recipe.source_kind == "quant_signal" and recipe.quant_object_id:
-                bound_by_object[recipe.quant_object_id] = recipe
+                bound_by_object.setdefault(recipe.quant_object_id, []).append(recipe)
         out: list[dict[str, Any]] = []
         for row in items:
             if not isinstance(row, dict) or row.get("kind", "signal") != "signal":
@@ -228,9 +229,11 @@ class QuantSignalProvider:
             mode = str(detail.get("mode") or settings.get("mode") or "formula")
             version = int(detail.get("version") or 1)
             project_digest = str(detail.get("projectDigest") or "")
-            bound = bound_by_object.get(object_id)
-            has_update = bool(bound is not None and (bound.quant_version != version
-                                                     or bound.quant_project_digest != project_digest))
+            bounds = bound_by_object.get(object_id) or []
+            has_update = any(
+                bound.quant_version != version or bound.quant_project_digest != project_digest
+                for bound in bounds
+            )
             out.append({
                 "objectId": object_id,
                 "name": str(detail.get("name") or object_id),
@@ -244,7 +247,8 @@ class QuantSignalProvider:
                 "calendarId": profile["calendarId"],
                 "timezone": profile["timezone"],
                 "market": profile["market"],
-                "boundRecipeId": bound.recipe_id if bound is not None else None,
+                "boundRecipeId": bounds[-1].recipe_id if bounds else None,
+                "boundRecipeIds": [bound.recipe_id for bound in bounds],
                 "hasUpdate": has_update,
             })
         return out
@@ -407,6 +411,38 @@ def sync_quant_recipe(previous: DailyWatchRecipe, info: dict[str, Any]) -> Daily
         recipe_id=previous.recipe_id,
         recipe_version=next_custom_version(previous.recipe_version),
         previous=previous,
+    )
+
+
+def reconfigure_quant_recipe(
+    previous: DailyWatchRecipe,
+    *,
+    name: str | None = None,
+    top_n: int | None = None,
+    direction: str | None = None,
+    recipe_id: str | None = None,
+    recipe_version: str | None = None,
+) -> DailyWatchRecipe:
+    """Copy or edit a Quant signal strategy without touching its frozen Quant snapshot."""
+    clean_name = str(previous.strategy_name if name is None else name).strip()
+    if not clean_name or len(clean_name) > 80:
+        raise DomainError(code="invalid_input", message=t("Strategy name must be 1-80 characters."))
+    chosen_top_n = previous.top_n if top_n is None else top_n
+    if isinstance(chosen_top_n, bool) or not isinstance(chosen_top_n, int) or not 1 <= chosen_top_n <= 100:
+        raise DomainError(code="invalid_input", message=t("topN must be an integer between 1 and 100."))
+    chosen_direction = previous.rank_direction if direction is None else direction
+    if chosen_direction not in {"asc", "desc"}:
+        raise DomainError(code="invalid_input", message=t("direction must be desc or asc."))
+    rid = recipe_id or previous.recipe_id
+    version = recipe_version or previous.recipe_version
+    return dataclass_replace(
+        previous,
+        recipe_id=rid,
+        recipe_version=version,
+        strategy_name=clean_name,
+        display_name=f"{clean_name} · Quant 信号 ({rid})",
+        top_n=chosen_top_n,
+        rank_direction=chosen_direction,
     )
 
 

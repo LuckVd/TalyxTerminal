@@ -338,6 +338,7 @@
   "Quant signal produced no usable scores on this session date.": "Quant 信号在该交易日未产生可用评分。",
   "Quant signal provider is unavailable.": "Quant 信号服务不可用。",
   "Quant signal returned an empty universe.": "Quant 信号返回了空股票池。",
+  "Quant signal strategies only update name, topN and direction; use sync-quant to update the Quant version.": "Quant 信号策略只允许修改名称、TopN 与排序方向；更新 Quant 版本请使用「同步新版」。",
   "Quant signal was not found.": "未找到 Quant 信号。",
   "Quant signals": "Quant 信号",
   "Query history": "查询历史",

@@ -30,6 +30,7 @@ from .providers.quant_signal import (
     QuantSignalProvider,
     build_quant_recipe,
     quant_evaluate,
+    reconfigure_quant_recipe,
     sync_quant_recipe,
 )
 from .recipes import (
@@ -37,6 +38,7 @@ from .recipes import (
     DailyWatchRecipe,
     build_custom_recipe,
     new_custom_recipe_id,
+    new_quant_recipe_id,
     next_custom_version,
     template_catalog,
 )
@@ -882,7 +884,7 @@ class Desk:
                     continue
                 idx = target.get("index")
                 symbol = idx.get("symbol") if isinstance(idx, dict) else (idx if isinstance(idx, str) else None)
-                if symbol == recipe.index_symbol:
+                if recipe.index_symbol is not None and symbol == recipe.index_symbol:
                     return True
                 if isinstance(idx, dict):
                     idx_venue = idx.get("venueId") or idx.get("market")
@@ -906,8 +908,9 @@ class Desk:
                             and str(job.get("market") or recipe.market) == recipe.market:
                         return True
                 target_symbol = target.get("symbol")
-                if isinstance(target_symbol, str) and (target_symbol in missing_symbols
-                                                       or target_symbol == recipe.index_symbol):
+                if isinstance(target_symbol, str) and (
+                        target_symbol in missing_symbols
+                        or (recipe.index_symbol is not None and target_symbol == recipe.index_symbol)):
                     return True
         return False
 
@@ -1245,9 +1248,14 @@ def routes(desk: Desk, probe=None):
                 if not isinstance(quant, dict):
                     continue
                 item = by_object.get(quant.get("objectId"))
-                if item is not None:
-                    recipe["boundRecipeId"] = item.get("boundRecipeId")
-                    recipe["hasUpdate"] = bool(item.get("hasUpdate")) and item.get("boundRecipeId") == recipe.get("recipeId")
+                if item is None:
+                    continue
+                recipe["boundRecipeIds"] = list(item.get("boundRecipeIds") or [])
+                recipe["boundRecipeId"] = item.get("boundRecipeId")
+                recipe["hasUpdate"] = bool(
+                    quant.get("version") != item.get("version")
+                    or quant.get("projectDigest") != item.get("projectDigest")
+                )
             return value
         return await handle(request, read)
 
@@ -1491,6 +1499,28 @@ def routes(desk: Desk, probe=None):
             if existing is None:
                 raise DomainError(code="not_found", message=t("Custom strategy not found or is read-only."),
                                   details={"recipeId": recipe_id})
+            if existing.source_kind == "quant_signal":
+                supplied = data.get("overrides") if isinstance(data.get("overrides"), dict) else {}
+                unknown = set(supplied) - {"topN", "direction"}
+                if unknown:
+                    raise DomainError(
+                        code="invalid_input",
+                        message=t("Quant signal strategies only update name, topN and direction; use sync-quant to update the Quant version."),
+                        details={"fields": sorted(unknown)},
+                    )
+                recipe = await need(
+                    reconfigure_quant_recipe, existing,
+                    name=data.get("name") if data.get("name") is not None else existing.strategy_name,
+                    top_n=supplied.get("topN", data.get("topN", existing.top_n)),
+                    direction=supplied.get("direction", data.get("direction", existing.rank_direction)),
+                    recipe_version=next_custom_version(existing.recipe_version),
+                )
+                await need(store.save_custom_recipe, ws, recipe, template_id="quant_signal")
+                revision = await need(ensure_watch_binding, store, ws, recipe)
+                return {
+                    **_recipe_response(store, ws, recipe, template_id="quant_signal", custom=False),
+                    "bindingRevision": revision,
+                }
             overrides = {
                 "indexSymbol": existing.index_symbol,
                 "lookbackWindow": existing.lookback_window,
@@ -1521,6 +1551,28 @@ def routes(desk: Desk, probe=None):
         recipe_id = text(request.path_params["recipe_id"], "id")
         async def call(ws, data):
             source_recipe = await asyncio.to_thread(desk.recipe, ws, recipe_id)
+            if source_recipe.source_kind == "quant_signal":
+                supplied = data.get("overrides") if isinstance(data.get("overrides"), dict) else {}
+                unknown = set(supplied) - {"topN", "direction"}
+                if unknown:
+                    raise DomainError(
+                        code="invalid_input",
+                        message=t("Quant signal strategies only update name, topN and direction; use sync-quant to update the Quant version."),
+                        details={"fields": sorted(unknown)},
+                    )
+                recipe = await need(
+                    reconfigure_quant_recipe, source_recipe,
+                    name=data.get("name") or f"{source_recipe.strategy_name} 副本",
+                    top_n=supplied.get("topN", data.get("topN", source_recipe.top_n)),
+                    direction=supplied.get("direction", data.get("direction", source_recipe.rank_direction)),
+                    recipe_id=new_quant_recipe_id(), recipe_version="1.0.0",
+                )
+                await need(store.save_custom_recipe, ws, recipe, template_id="quant_signal")
+                revision = await need(ensure_watch_binding, store, ws, recipe)
+                return {
+                    **_recipe_response(store, ws, recipe, template_id="quant_signal", custom=False),
+                    "bindingRevision": revision,
+                }
             overrides = {
                 "indexSymbol": source_recipe.index_symbol,
                 "lookbackWindow": source_recipe.lookback_window,

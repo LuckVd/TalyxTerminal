@@ -24,8 +24,9 @@ from ..native.signal_engine import (
     preprocess_cross_section,
 )
 from . import edit_files, research_calendar
-from .data_freeze import universe_request
+from .data_freeze import normalize_index_spec, universe_request
 from .freeze_store import digest, encoded
+from .public_settings import milliseconds
 from .signal_runs import _load_freeze_panel, _model, _upstream
 from .signal_settings import resolve
 
@@ -150,6 +151,42 @@ def _finite_or_none(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _active_member_keys(info: dict[str, Any], session_iso: str, close_ms: int):
+    """Point-in-time constituent identities active on the session date (same rule as ``_membership``)."""
+    members = info.get("members")
+    rows = members.get("rows") if isinstance(members, dict) else members
+    if not isinstance(rows, list):
+        return None
+    active_ids: set[str] = set()
+    active_symbols: set[str] = set()
+    by_id: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        start = row.get("start")
+        end = row.get("end")
+        if start is not None and session_iso < str(start)[:10]:
+            continue
+        if end is not None and session_iso > str(end)[:10]:
+            continue
+        known = row.get("knownAt")
+        if known is not None:
+            try:
+                if milliseconds(known) > close_ms:
+                    continue
+            except (TypeError, ValueError):
+                continue
+        iid = row.get("instrumentId")
+        if isinstance(iid, str) and iid:
+            active_ids.add(iid)
+            by_id.setdefault(iid, row)
+        for key in ("symbol", "code"):
+            value = row.get(key)
+            if isinstance(value, str) and value:
+                active_symbols.add(value)
+    return active_ids, active_symbols, by_id
+
+
 async def score_signal(args: dict[str, Any], services, ctx) -> dict[str, Any]:
     """Public ``quant.score_signal`` handler: pure read-only daily cross-sectional scores."""
     object_id = str(args.get("objectId") or "")
@@ -192,6 +229,8 @@ async def score_signal(args: dict[str, Any], services, ctx) -> dict[str, Any]:
         raise ContractError("invalid_input", t("Unsupported signal mode: {mode}", mode=mode))
     settings["mode"] = mode
     if mode == "code" and not code_source:
+        if frozen is not None:
+            raise ContractError("invalid_input", t("Frozen code signal requires a stored codeSource snapshot."))
         entry = obj.get("entry") or "signal.py"
         path = Path(obj["directory"]) / entry
         if not path.is_file():
@@ -228,7 +267,6 @@ async def score_signal(args: dict[str, Any], services, ctx) -> dict[str, Any]:
         as_of=as_of,
     )
     freeze_id = str(freeze["freezeId"])
-    coverage = dict(freeze.get("coverage") or {})
     panel = await asyncio.to_thread(
         _load_freeze_panel, services, freeze_id, adjustment=data_cfg.get("adjustment", "split_dividend"),
     )
@@ -256,6 +294,9 @@ async def score_signal(args: dict[str, Any], services, ctx) -> dict[str, Any]:
     neutralize = resolved["run"]["neutralize"]
     needs_industry = "industry" in neutralize
     needs_shares = "size" in neutralize
+    index_spec = normalize_index_spec(data_cfg.get("index")) if data_cfg.get("index") else None
+    point_in_time_index = bool(data_cfg.get("index")) and not (index_spec and index_spec.get("at"))
+    active_keys = _active_member_keys(panel.info, session.isoformat(), close_ms) if point_in_time_index else None
     instruments = panel.info.get("instruments") or []
     rows: list[dict[str, Any]] = []
     missing: list[dict[str, Any]] = []
@@ -265,6 +306,14 @@ async def score_signal(args: dict[str, Any], services, ctx) -> dict[str, Any]:
         iid = str(inst.get("instrumentId") or panel.columns[j])
         symbol = str(inst.get("displaySymbol") or inst.get("symbol") or panel.columns[j])
         name = inst.get("name")
+        if point_in_time_index:
+            if active_keys is not None:
+                active_ids, active_symbols, _active_map = active_keys
+                inst_symbols = {str(inst.get("symbol") or ""), str(inst.get("displaySymbol") or ""), symbol}
+                if iid not in active_ids and not (inst_symbols & active_symbols):
+                    continue
+            if not bool(panel.member[row_index, j]):
+                continue
         close_value = _finite_or_none(panel.fields["raw_close"][row_index, j])
         score = _finite_or_none(signal_scores[row_index, j])
         raw_score = _finite_or_none(raw_scores[row_index, j]) if raw_scores is not None else score
@@ -325,28 +374,37 @@ async def score_signal(args: dict[str, Any], services, ctx) -> dict[str, Any]:
                 "coverageClass": "unknown_missing",
             })
 
-    # Instruments dropped by the freeze (no usable local series at all) are part of the universe too.
-    for item in coverage.get("droppedSample") or []:
+    # Instruments dropped by the freeze (no usable local series at all) count only when they are part of the
+    # session's universe; historical ex-members never become missing stocks.
+    for item in panel.info.get("dropped") or []:
         if not isinstance(item, dict):
             continue
         iid = str(item.get("instrumentId") or item.get("symbol") or "")
+        symbol = str(item.get("symbol") or iid)
+        active_map: dict[str, dict[str, Any]] = {}
+        if point_in_time_index and active_keys is not None:
+            active_ids, active_symbols, active_map = active_keys
+            if iid not in active_ids and symbol not in active_symbols:
+                continue
+            member_row = active_map.get(iid) or {}
+            symbol = str(member_row.get("symbol") or member_row.get("code") or symbol)
         if not iid or iid in seen_missing or any(row["instrumentId"] == iid for row in rows):
             continue
-        symbol = str(item.get("symbol") or iid)
+        member_name = (active_map.get(iid) or {}).get("name") if active_map else None
         rows.append({
-            "instrumentId": iid, "symbol": symbol, "name": None, "rawScore": None, "score": None,
+            "instrumentId": iid, "symbol": symbol, "name": member_name, "rawScore": None, "score": None,
             "eligible": False, "exclusionCode": "missing_bar_series",
             "exclusionReason": t("No local daily bars are available for this universe member."),
         })
         missing.append({
-            "instrumentId": iid, "symbol": symbol, "name": None, "fields": ["bars"],
+            "instrumentId": iid, "symbol": symbol, "name": member_name, "fields": ["bars"],
             "reasons": [{"code": "missing_bar_series", "field": "bars",
                          "message": t("No local daily bars are available for this universe member.")}],
             "coverageClass": "unknown_missing",
         })
 
     rows.sort(key=lambda row: row["symbol"])
-    universe_count = int(coverage.get("requested") or len(rows))
+    universe_count = len(rows)
     excluded_count = max(0, universe_count - scored)
     settings_digest = digest(encoded(resolved))
     input_digest = digest(encoded({

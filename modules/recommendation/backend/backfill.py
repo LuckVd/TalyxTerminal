@@ -32,10 +32,11 @@ FIELD_TO_KIND = {
     "actions": {"kind": "actions"},
     "factors": {"kind": "factors"},
     "classification": {"kind": "classification"},
+    "industry": {"kind": "classification"},
     "shares": {"kind": "shares"},
     "identity": {"kind": "members"},
 }
-RESEARCH_FIELDS = {"actions", "factors", "classification", "shares"}
+RESEARCH_FIELDS = {"actions", "factors", "classification", "industry", "shares"}
 
 
 def now_local() -> datetime:
@@ -168,19 +169,25 @@ def build_fetch_requests(recipe: DailyWatchRecipe, day: date,
             if isinstance(symbol, str) and symbol and symbol not in group["symbols"]:
                 group["symbols"].append(symbol)
     requests: list[dict[str, Any]] = []
+    quant_symbols = [symbol for symbol in (getattr(recipe, "quant_symbols", ()) or ()) if isinstance(symbol, str) and symbol]
     for group in groups.values():
         req = {k: v for k, v in group.items() if k != "symbols"}
         if group["symbols"]:
             req["symbols"] = group["symbols"]
         elif recipe.index_symbol:
             req["index"] = {"symbol": recipe.index_symbol, "at": day.isoformat()}
+        elif quant_symbols:
+            req["symbols"] = list(quant_symbols)
         else:
             continue
         req["billing"] = "free"
         req["environment"] = "production"
         requests.append(req)
     if not requests:
-        # No resolvable per-stock fields: fetch the index day (bars + actions) as the general clue/repair.
+        # No resolvable per-stock fields: fetch the index day (bars + actions) or the fixed symbol pool as the
+        # general clue/repair. Never emit a target-less market.fetch request.
+        if not recipe.index_symbol and not quant_symbols:
+            return []
         req: dict[str, Any] = {
             "data": [{"kind": "bars", "timeframe": "1d"}, {"kind": "actions"}],
             "start": day.isoformat(), "end": day.isoformat(), "billing": "free",
@@ -188,6 +195,8 @@ def build_fetch_requests(recipe: DailyWatchRecipe, day: date,
         }
         if recipe.index_symbol:
             req["index"] = {"symbol": recipe.index_symbol, "at": day.isoformat()}
+        else:
+            req["symbols"] = list(quant_symbols)
         requests.append(req)
     return requests
 

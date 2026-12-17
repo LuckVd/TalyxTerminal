@@ -246,3 +246,110 @@ def test_score_signal_reports_missing_bar_on_session(tmp_path):
         asyncio.run(scenario())
     finally:
         _teardown(market, records, services)
+
+
+def test_score_signal_index_pool_filters_historical_members_and_keeps_all_dropped(tmp_path):
+    market, ctx, records, services, _instruments, times, session_iso, day_list = _setup(tmp_path)
+    try:
+        cutoff = day_list.index(session_iso)
+        index = market.listing(
+            150, venueId="CN", symbol="000905.SH", displaySymbol="000905.SH",
+            assetClass="index", calendarId="XSHG", currency="CNY", listedFrom=str(times[0]),
+            adjustmentEligible=False,
+        )
+        # Two current constituents with full history.
+        current = []
+        for i in range(2):
+            inst = market.listing(
+                160 + i, venueId="CN", symbol=f"60100{i}.SH", displaySymbol=f"60100{i}.SH",
+                calendarId="XSHG", currency="CNY", listedFrom=str(times[0]),
+            )
+            _seed_series(market, inst, times, 20.0 + i * 5 + np.arange(len(times)) * 0.05)
+            current.append(inst)
+        # A historical constituent with history inside the lookback window but removed before session date.
+        old_with_bars = market.listing(
+            170, venueId="CN", symbol="601070.SH", displaySymbol="601070.SH",
+            calendarId="XSHG", currency="CNY", listedFrom=str(times[0]),
+        )
+        _seed_series(market, old_with_bars, times[:cutoff - 1], np.linspace(10.0, 12.0, cutoff - 1))
+        # A historical constituent with no bars at all in the window (dropped by the freeze).
+        old_dropped = market.listing(
+            171, venueId="CN", symbol="601071.SH", displaySymbol="601071.SH",
+            calendarId="XSHG", currency="CNY", listedFrom=str(times[0]),
+        )
+        # 25 current constituents without any local bars: all must be reported (not truncated at droppedSample=20).
+        missing_current = []
+        for i in range(25):
+            inst = market.listing(
+                200 + i, venueId="CN", symbol=f"602{i:03d}.SH", displaySymbol=f"602{i:03d}.SH",
+                calendarId="XSHG", currency="CNY", listedFrom=str(times[0]),
+            )
+            missing_current.append(inst)
+
+        def member(code: str, instrument_id: str, until: int | None = None) -> dict:
+            return {
+                "code": code, "knownAt": str(int(times[0])), "from": str(int(times[0])),
+                "until": str(int(until)) if until is not None else None,
+            }
+
+        rows = [
+            member("601000.SH", current[0].instrumentId),
+            member("601001.SH", current[1].instrumentId),
+            member("601070.SH", old_with_bars.instrumentId, until=int(times[cutoff - 1])),
+            member("601071.SH", old_dropped.instrumentId, until=int(times[cutoff - 1])),
+            *[member(f"602{i:03d}.SH", inst.instrumentId) for i, inst in enumerate(missing_current)],
+        ]
+        market.market.research.documents["members"].write(
+            index.instrumentId, {"source": "local", "revision": 1, "rows": rows},
+        )
+
+        async def scenario():
+            obj = services.store.create({
+                "kind": "signal", "name": "Index momentum", "mode": "formula",
+                "formula": "CSRank($close / Ref($close, 20) - 1)",
+                "data": {"index": {"symbol": "000905.SH"}},
+            }, workspace_id=ctx.workspace())
+            result = await ctx.handlers["score_signal"](
+                {"objectId": obj["id"], "sessionDate": session_iso, "lookbackDays": 80}, None,
+            )
+            symbols = {row["symbol"] for row in result["rows"]}
+            missing_symbols = {item["symbol"] for item in result["missingStocks"]}
+            assert "601070.SH" not in symbols and "601070.SH" not in missing_symbols
+            assert "601071.SH" not in symbols and "601071.SH" not in missing_symbols
+            expected_missing = {f"602{i:03d}.SH" for i in range(25)}
+            assert expected_missing <= missing_symbols and len(missing_symbols) == 25
+            assert result["universeCount"] == 27  # 2 current with bars + 25 current missing
+            assert result["scoredCount"] == 2
+            assert result["excludedCount"] == 25
+            assert len(result["rows"]) == 27
+
+        asyncio.run(scenario())
+    finally:
+        _teardown(market, records, services)
+
+
+def test_score_signal_frozen_code_without_code_source_is_rejected(tmp_path):
+    market, ctx, records, services, _instruments, _times, session_iso, _days = _setup(tmp_path)
+    try:
+        async def scenario():
+            code = "def compute(data):\n    return data.close / data.close.shift(5) - 1\n"
+            obj = services.store.create({
+                "kind": "signal", "name": "Frozen code", "mode": "code", "code": code,
+                "data": {"symbols": _symbols()},
+            }, workspace_id=ctx.workspace())
+            frozen = {
+                "mode": "code", "formula": "", "codeSource": None,
+                "settings": copy.deepcopy(obj["settings"]),
+                "version": obj["version"], "projectDigest": edit_files.project_digest(obj),
+            }
+            # Draft file must never be read when the caller supplied a frozen code snapshot lacking codeSource.
+            with pytest.raises(Exception) as refused:
+                await ctx.handlers["score_signal"](
+                    {"objectId": obj["id"], "sessionDate": session_iso, "lookbackDays": 80,
+                     "frozenSpec": frozen}, None,
+                )
+            assert getattr(refused.value, "code", None) == "invalid_input"
+
+        asyncio.run(scenario())
+    finally:
+        _teardown(market, records, services)

@@ -765,6 +765,7 @@
   "Frozen bars ({freeze_id})": "冻结行情（{freeze_id}）",
   "Frozen bars dataset {freeze_id} is empty.": "冻结行情数据集 {freeze_id} 为空。",
   "Frozen code": "冻结代码",
+  "Frozen code signal requires a stored codeSource snapshot.": "冻结的代码信号需要包含已保存的 codeSource 快照。",
   "Frozen data has too few bars to form any leak-free rolling split.": "冻结数据条数不足，无法切分出无未来函数泄露的滚动窗口。",
   "Frozen data {freeze_id} is missing.": "冻结数据 {freeze_id} 缺失。",
   "Frozen file": "冻结文件",

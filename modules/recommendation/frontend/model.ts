@@ -15,6 +15,7 @@ export type QuantSignal = {
   timezone: string;
   market?: string;
   boundRecipeId?: string | null;
+  boundRecipeIds?: string[];
   hasUpdate?: boolean;
 };
 

@@ -528,10 +528,13 @@ export function ManageView({
               const enabled = binding?.activation === "enabled";
               const verified = Boolean(binding?.verified);
               const isQuant = recipe.sourceKind === "quant_signal" || recipe.factor.kind === "quant_signal";
-              const quantUpdate = Boolean(recipe.hasUpdate
-                ?? quantSignals.find(signal => signal.boundRecipeId === recipe.recipeId)?.hasUpdate);
-              const quantUniverse = typeof quantSignals.find(signal => signal.objectId === recipe.quant?.objectId)?.universe === "string"
-                ? String(quantSignals.find(signal => signal.objectId === recipe.quant?.objectId)?.universe)
+              const matchedQuantSignal = quantSignals.find(signal => signal.objectId === recipe.quant?.objectId);
+              const quantUpdate = Boolean(recipe.hasUpdate ?? (matchedQuantSignal
+                ? (matchedQuantSignal.version !== recipe.quant?.version
+                  || matchedQuantSignal.projectDigest !== recipe.quant?.projectDigest)
+                : false));
+              const quantUniverse = typeof matchedQuantSignal?.universe === "string"
+                ? String(matchedQuantSignal.universe)
                 : (recipe.quant?.symbols?.join(", ") || recipe.universe.indexSymbol || "—");
               return (
                 <div className="rec-strategy-row" key={recipe.recipeId}>

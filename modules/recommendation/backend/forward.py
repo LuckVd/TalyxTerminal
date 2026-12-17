@@ -382,7 +382,7 @@ def _is_index_job(job: dict[str, Any], recipe: DailyWatchRecipe) -> bool:
     targets = request.get("targets")
     if not isinstance(targets, (list, tuple)) or not targets:
         return False
-    return _index_target_symbol(targets[0], recipe.market) == recipe.index_symbol
+    return recipe.index_symbol is not None and _index_target_symbol(targets[0], recipe.market) == recipe.index_symbol
 
 
 def _job_target_index_symbols(job: dict[str, Any], recipe: DailyWatchRecipe) -> list[str]:
@@ -412,9 +412,24 @@ def _active_job_conflicts(job: dict[str, Any], recipe: DailyWatchRecipe) -> bool
         return True
     symbols = _job_target_index_symbols(job, recipe)
     if symbols:
-        return recipe.index_symbol in symbols
-    # A symbol-level active fetch cannot be proven unrelated to our constituents; treat same-market active jobs
-    # conservatively as in progress.
+        return recipe.index_symbol is not None and recipe.index_symbol in symbols
+    # Resolve the market from explicit instrument targets before falling back to the job-level market so a US
+    # single-stock fetch cannot be treated as a CN job when ``recipe.index_symbol`` is None.
+    venues: set[str] = set()
+    for target in targets:
+        if not isinstance(target, dict):
+            continue
+        inst = target.get("instrument")
+        if isinstance(inst, dict):
+            venue = inst.get("venueId") or inst.get("market")
+            if venue is not None:
+                venues.add(str(venue))
+        if target.get("market") is not None:
+            venues.add(str(target["market"]))
+    if venues:
+        return recipe.market in venues
+    # A symbol-level active fetch without a resolvable market cannot be proven unrelated to our constituents;
+    # treat same-market active jobs conservatively as in progress.
     return str(job.get("market") or recipe.market) == recipe.market
 
 
@@ -458,10 +473,24 @@ def _evaluate_receipt(
     if target_count is not None and (isinstance(target_count, bool) or not isinstance(target_count, int)
                                      or target_count != len(targets)):
         return None, ("download_target_mismatch", "download targetCount does not match its targets")
-    matching_targets = [t for t in targets if _index_target_symbol(t, recipe.market) == recipe.index_symbol]
+    matching_targets = [
+        t for t in targets
+        if recipe.index_symbol is not None and _index_target_symbol(t, recipe.market) == recipe.index_symbol
+    ]
     if not matching_targets:
-        # Symbol-level batched receipts are clues too when the window covers D and the kinds are right.
-        symbol_targets = [t for t in targets if isinstance(t, dict) and "instrument" in t]
+        # Symbol-level batched receipts are clues too when the window covers D, the kinds are right and the target
+        # belongs to the recipe's market (a US single-stock job never matches a CN index/symbol pool).
+        symbol_targets = []
+        for target in targets:
+            if not isinstance(target, dict) or "instrument" not in target:
+                continue
+            inst = target.get("instrument") if isinstance(target.get("instrument"), dict) else {}
+            venue = inst.get("venueId") or inst.get("market") or target.get("market")
+            if venue is not None and str(venue) != recipe.market:
+                continue
+            if venue is None and str(job.get("market") or recipe.market) != recipe.market:
+                continue
+            symbol_targets.append(target)
         if not symbol_targets:
             return None, ("download_target_mismatch", f"download target does not match index {recipe.index_symbol}")
     for target in matching_targets[:1]:
