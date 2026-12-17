@@ -818,6 +818,39 @@
     "execution_failed"
    ]
   },
+  "score_signal": {
+   "description": "Read-only daily cross-sectional scores for one Quant Signal on one session date. Forces fill=\"none\" Market reads, truncates the window to the session close and supports all four signal modes; never writes runs or library history.",
+   "effects": [
+    "read",
+    "code"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/ScoreSignal"
+   },
+   "output": {
+    "$ref": "#/$defs/ScoreSignalResult"
+   },
+   "examples": [
+    {
+     "objectId": "sig_1234567890abcd",
+     "sessionDate": "2026-12-16"
+    },
+    {
+     "objectId": "sig_1234567890abcd",
+     "sessionDate": "2026-12-16",
+     "lookbackDays": 420
+    }
+   ],
+   "errors": [
+    "not_found",
+    "invalid_input",
+    "no_data",
+    "conflict",
+    "calendar_unknown",
+    "unavailable"
+   ]
+  },
   "start_run": {
    "description": "Start a Quant run (single, parameter sweep, walk-forward, or notebook_backtest) and stream compact progress until completion.",
    "effects": [
@@ -6326,6 +6359,341 @@
     "total"
    ],
    "title": "RunsPage",
+   "type": "object"
+  },
+  "ScoreSignal": {
+   "additionalProperties": false,
+   "properties": {
+    "objectId": {
+     "minLength": 1,
+     "title": "Objectid",
+     "type": "string"
+    },
+    "sessionDate": {
+     "maxLength": 10,
+     "minLength": 10,
+     "title": "Sessiondate",
+     "type": "string"
+    },
+    "lookbackDays": {
+     "anyOf": [
+      {
+       "maximum": 5000,
+       "minimum": 2,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Lookbackdays"
+    },
+    "frozenSpec": {
+     "anyOf": [
+      {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Frozenspec"
+    },
+    "expectedProjectDigest": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Expectedprojectdigest"
+    }
+   },
+   "required": [
+    "objectId",
+    "sessionDate"
+   ],
+   "title": "ScoreSignal",
+   "type": "object"
+  },
+  "ScoreSignalResult": {
+   "additionalProperties": true,
+   "properties": {
+    "objectId": {
+     "title": "Objectid",
+     "type": "string"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "mode": {
+     "title": "Mode",
+     "type": "string"
+    },
+    "version": {
+     "title": "Version",
+     "type": "integer"
+    },
+    "projectDigest": {
+     "title": "Projectdigest",
+     "type": "string"
+    },
+    "settingsDigest": {
+     "title": "Settingsdigest",
+     "type": "string"
+    },
+    "sessionDate": {
+     "title": "Sessiondate",
+     "type": "string"
+    },
+    "dataCutoffAt": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Datacutoffat"
+    },
+    "calendarId": {
+     "title": "Calendarid",
+     "type": "string"
+    },
+    "timezone": {
+     "title": "Timezone",
+     "type": "string"
+    },
+    "universe": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      }
+     ],
+     "title": "Universe"
+    },
+    "universeCount": {
+     "title": "Universecount",
+     "type": "integer"
+    },
+    "scoredCount": {
+     "title": "Scoredcount",
+     "type": "integer"
+    },
+    "excludedCount": {
+     "title": "Excludedcount",
+     "type": "integer"
+    },
+    "rows": {
+     "items": {
+      "$ref": "#/$defs/SignalScoreRow"
+     },
+     "title": "Rows",
+     "type": "array"
+    },
+    "missingStocks": {
+     "default": [],
+     "items": {
+      "$ref": "#/$defs/SignalScoreMissing"
+     },
+     "title": "Missingstocks",
+     "type": "array"
+    },
+    "inputDigest": {
+     "title": "Inputdigest",
+     "type": "string"
+    }
+   },
+   "required": [
+    "objectId",
+    "name",
+    "mode",
+    "version",
+    "projectDigest",
+    "settingsDigest",
+    "sessionDate",
+    "calendarId",
+    "timezone",
+    "universe",
+    "universeCount",
+    "scoredCount",
+    "excludedCount",
+    "rows",
+    "inputDigest"
+   ],
+   "title": "ScoreSignalResult",
+   "type": "object"
+  },
+  "SignalScoreMissing": {
+   "additionalProperties": true,
+   "properties": {
+    "instrumentId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Instrumentid"
+    },
+    "symbol": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Symbol"
+    },
+    "name": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Name"
+    },
+    "fields": {
+     "default": [],
+     "items": {
+      "type": "string"
+     },
+     "title": "Fields",
+     "type": "array"
+    },
+    "reasons": {
+     "default": [],
+     "items": {
+      "additionalProperties": true,
+      "type": "object"
+     },
+     "title": "Reasons",
+     "type": "array"
+    },
+    "coverageClass": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Coverageclass"
+    }
+   },
+   "title": "SignalScoreMissing",
+   "type": "object"
+  },
+  "SignalScoreRow": {
+   "additionalProperties": true,
+   "properties": {
+    "instrumentId": {
+     "title": "Instrumentid",
+     "type": "string"
+    },
+    "symbol": {
+     "title": "Symbol",
+     "type": "string"
+    },
+    "name": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Name"
+    },
+    "rawScore": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Rawscore"
+    },
+    "score": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Score"
+    },
+    "eligible": {
+     "default": true,
+     "title": "Eligible",
+     "type": "boolean"
+    },
+    "exclusionCode": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Exclusioncode"
+    },
+    "exclusionReason": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Exclusionreason"
+    }
+   },
+   "required": [
+    "instrumentId",
+    "symbol"
+   ],
+   "title": "SignalScoreRow",
    "type": "object"
   },
   "StartNotebookBacktest": {

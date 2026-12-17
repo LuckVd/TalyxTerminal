@@ -105,6 +105,7 @@ def _apply_factors(frame, factors):
         if not (np.isfinite(split) and split > 0 and np.isfinite(price) and price > 0):
             raise ContractError("invalid_input", t("Invalid corporate action adjustment factor on {date}.", date=row["exDate"]))
         first = max(np.searchsorted(days, row["exDate"]), np.searchsorted(closes, M.milliseconds(row["knownAt"])))
+        # An action after the frozen window (or not yet known by the last close) never touches earlier prices.
         if first < len(days):
             mp[:first] *= price / split
             mv[:first] /= split
@@ -128,7 +129,7 @@ class FreezeService:
         self.store = store
         self.lists = lists
 
-    async def _universe(self, symbols, list_id, index, window):
+    async def _universe(self, symbols, list_id, index, window, *, fill=None):
         names = normalize_symbol_list(symbols)
         selection = normalize_index_spec(index)
         if sum(bool(value) for value in (names, list_id, selection)) != 1:
@@ -137,7 +138,7 @@ class FreezeService:
         if list_id:
             names = normalize_symbol_list(self.lists.read(list_id)["members"])
         if selection:
-            members = await research_inputs.read_pages(self.ctx, {**window, "data": "members", "index": selection})
+            members = await research_inputs.read_pages(self.ctx, {**window, "data": "members", "index": selection}, fill=fill)
             names = list(dict.fromkeys(r["instrumentId"] for r in members["rows"] if r["instrumentId"]))
         if not names:
             raise ContractError("no_data", t("The requested universe has no identifiable members."))
@@ -173,13 +174,15 @@ class FreezeService:
     async def freeze_bars(
         self, *, symbols=None, list_id=None, index=None, timeframe="1d", start: str,
         end=None, extras=None, call=None, strategy=None, allocation=None, export=True, by_code=False, signal=None,
+        fill="await", as_of=None,
     ) -> dict:
         requested_extras = sorted(set(extras or []))
         unknown = set(requested_extras) - EXTRA_KINDS
         if unknown:
             raise ContractError("invalid_input", t("Unsupported freeze extras: {items}", items=", ".join(sorted(unknown))))
-        window = {"start": start, **({"end": end} if end else {}), "asOf": datetime.now(UTC).isoformat()}
-        instruments, members = await self._universe(symbols, list_id, index, window)
+        window = {"start": start, **({"end": end} if end else {}),
+                  "asOf": as_of or datetime.now(UTC).isoformat()}
+        instruments, members = await self._universe(symbols, list_id, index, window, fill=fill)
         clocks, frames, revisions, dropped, used = {}, {}, {}, [], []
         first_day, last_day = start, end
         if allocation and allocation.get("strategyCalendars"):
@@ -206,7 +209,7 @@ class FreezeService:
             inst.update(timezone=clock["timezone"], dayStart=clock["dayStart"])
             bounds = research_calendar.window_ns(clock, start, end)
             series = M.price_series(inst, timeframe, False)
-            raw, rev = await M.read_window(self.ctx, series, *bounds)
+            raw, rev = await M.read_window(self.ctx, series, *bounds, fill=fill)
             revisions[iid] = {"bars": rev, "identity": inst["identityRevision"]}
             if raw.empty:
                 dropped.append({"instrumentId": iid, "symbol": inst["column"], "reason": "no_data"})
@@ -220,7 +223,7 @@ class FreezeService:
             frames[iid] = frame
             used.append(inst)
             if inst["adjustmentEligible"] and timeframe != "1d":
-                _, daily = await M.read_window(self.ctx, M.price_series(inst, "1d", False), *bounds)
+                _, daily = await M.read_window(self.ctx, M.price_series(inst, "1d", False), *bounds, fill=fill)
                 revisions[iid]["daily"] = daily
 
         if not frames:
@@ -230,7 +233,7 @@ class FreezeService:
         stocks = [inst["instrumentId"] for inst in used if inst["adjustmentEligible"]]
         factors = defaultdict(list)
         if stocks:
-            result = await research_inputs.read_pages(self.ctx, {**window, "symbols": stocks, "data": "factors"})
+            result = await research_inputs.read_pages(self.ctx, {**window, "symbols": stocks, "data": "factors"}, fill=fill)
             for row in result["rows"]:
                 factors[row["instrumentId"]].append(row)
             for meta in result["coverage"]:
@@ -258,7 +261,7 @@ class FreezeService:
             if len({money(inst["currency"]) for inst in used}) > 1:
                 requested_extras.append("fx")
         extra_data = await freeze_auxiliaries(self.ctx, requested_extras, info, window, timeframe,
-                                             strategy=strategy, allocation=allocation)
+                                             strategy=strategy, allocation=allocation, fill=fill)
         # A retired contract's nanosecond retirement timestamp is part of its wire
         # identity. Convert only after every series ID has been validated by Market.
         for inst in used:

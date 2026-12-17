@@ -9,6 +9,7 @@ import asyncio
 import logging
 import os
 import uuid
+from dataclasses import replace as dataclass_replace
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -25,6 +26,12 @@ from .continuous import continuous_preflight
 from .desk_store import DeskStore, watch_config
 from .domain import Activation, Channel, DomainError, Mode, content_digest
 from .insights import instrument_history, resonance
+from .providers.quant_signal import (
+    QuantSignalProvider,
+    build_quant_recipe,
+    quant_evaluate,
+    sync_quant_recipe,
+)
 from .recipes import (
     RECIPES,
     DailyWatchRecipe,
@@ -151,6 +158,7 @@ class Desk:
         self._current_job_id: str | None = None
         self._current_task: asyncio.Task | None = None
         self.states: dict[str, dict] = {}
+        self._quant_providers: dict[str, object] = {}
         self._last_schedule_ms = 0
         self._backfill_tasks: dict[tuple, asyncio.Task] = {}
         self._backfill_semaphore = asyncio.Semaphore(int(os.environ.get(
@@ -169,6 +177,22 @@ class Desk:
         if ws not in self.sources:
             self.sources[ws] = MarketWatchSource(self.ctx, workspace=ws)
         return self.sources[ws]
+
+    def quant_provider(self, ws: str):
+        cached = self._quant_providers.get(ws)
+        if cached is not None:
+            return cached
+        ctx = self.ctx
+        if ctx is None:
+            source = self.sources.get(ws)
+            if source is not None and hasattr(source, "score") and hasattr(source, "workspace"):
+                return source
+            ctx = getattr(source, "ctx", None) if source is not None else None
+        if ctx is None:
+            raise DomainError(code="quant_unavailable", message=t("Quant signal provider is unavailable."))
+        provider = QuantSignalProvider(ctx, ws)
+        self._quant_providers[ws] = provider
+        return provider
 
     def recipe(self, ws: str, recipe_id: str) -> DailyWatchRecipe:
         recipe = RECIPES.get(recipe_id)
@@ -406,6 +430,8 @@ class Desk:
                         recipe_id=recipe.recipe_id, source=self.source(ws), session_date=target_day,
                         recipe=recipe, actor=actor, manual=bool(request.get("manual")),
                         progress=report, should_cancel=should_cancel,
+                        quant_provider=(self.quant_provider(ws)
+                                        if getattr(recipe, "source_kind", "builtin") == "quant_signal" else None),
                     ), timeout=float(os.environ.get("TALYX_RECOMMENDATION_JOB_TIMEOUT", "1800")))
                     result = summary(outcome)
                     if outcome.get("published"):
@@ -469,6 +495,8 @@ class Desk:
                             session_date=date.fromisoformat(job["sessionDate"]), recipe_id=recipe.recipe_id,
                             recipe=recipe, source=self.source(ws), actor=actor, explicit_validation=True,
                             progress=report, should_cancel=should_cancel,
+                            quant_provider=(self.quant_provider(ws)
+                                            if getattr(recipe, "source_kind", "builtin") == "quant_signal" else None),
                         ), timeout=float(os.environ.get("TALYX_RECOMMENDATION_JOB_TIMEOUT", "1800")))
                     result = summary(outcome)
                     if outcome.get("published"):
@@ -571,6 +599,8 @@ class Desk:
                     session_date=candidate, recipe_id=recipe.recipe_id, recipe=recipe,
                     source=source, actor=actor, explicit_validation=True,
                     progress=report, should_cancel=should_cancel,
+                    quant_provider=(self.quant_provider(ws)
+                                    if getattr(recipe, "source_kind", "builtin") == "quant_signal" else None),
                 ), timeout=float(os.environ.get("TALYX_RECOMMENDATION_JOB_TIMEOUT", "1800")))
             except DomainError as error:
                 if error.code == "session_date_mismatch":
@@ -1061,16 +1091,20 @@ def dashboard(desk: Desk, ws: str) -> dict:
 def _recipe_response(store: DeskStore, ws: str, recipe: DailyWatchRecipe, *, template_id: str | None = None,
                      custom: bool | None = None) -> dict:
     meta = store.get_custom_recipe_meta(ws, recipe.recipe_id) if hasattr(store, "get_custom_recipe_meta") else None
-    is_custom = bool(meta) if custom is None else custom
+    is_custom = (bool(meta) if custom is None else custom) and recipe.source_kind != "quant_signal"
     spec = recipe.specification()
-    return {
+    response = {
         **spec, **recipe.identity(),
         "bindingId": watch_config(ws, recipe).binding_id,
         "custom": is_custom,
         "templateId": (meta or {}).get("template_id") or template_id or recipe.recipe_id,
         "customVersion": (meta or {}).get("version"),
+        "sourceKind": recipe.api_source_kind(custom=is_custom),
         "factor": {**spec["factor"], "turnoverLog": recipe.turnover_log, "skipBars": recipe.factor_skip_bars},
     }
+    if recipe.source_kind == "quant_signal":
+        response["quant"] = spec["quant"]
+    return response
 
 
 async def _preview_recipe(desk: Desk, ws: str, recipe: DailyWatchRecipe, requested_day: str | None) -> dict:
@@ -1092,6 +1126,28 @@ async def _preview_recipe(desk: Desk, ws: str, recipe: DailyWatchRecipe, request
     if session.get("status") != "ready":
         return {"status": "blocked", "blockingCodes": [f"session_{session.get('status')}"],
                 "message": "该交易日尚未收盘或不是交易日。", "payload": None, "sessionDate": day.isoformat()}
+    if getattr(recipe, "source_kind", "builtin") == "quant_signal":
+        score = await desk.quant_provider(ws).score(recipe, day)
+        bundle, verdict, computation = await asyncio.to_thread(quant_evaluate, recipe, score, allow_tentative=True)
+        if not verdict.ready:
+            return {"status": "blocked", "blockingCodes": list(verdict.blocking_codes),
+                    "message": "；".join(str(r.get("message")) for r in verdict.blocking_reasons)[:300],
+                    "missingStocks": list(verdict.missing_stocks), "sessionDate": day.isoformat(), "payload": None}
+        comparison = compare_watch_snapshots(None, {
+            "workspaceId": ws, "bindingId": watch_config(ws, recipe).binding_id,
+            "bindingRevision": 0, "market": recipe.market, "channel": "watch", "mode": "replay",
+            "validity": "historical", "outcome": computation.outcome.value, "recipeId": recipe.recipe_id,
+            "recipeDigest": recipe.digest(),
+        })
+        observed = datetime.now(ZoneInfo(recipe.timezone)).isoformat(timespec="seconds")
+        payload = build_watch_payload(
+            workspace_id=ws, binding_id=watch_config(ws, recipe).binding_id, binding_revision=0,
+            recipe=recipe, computation=computation, comparison=comparison, mode=Mode.REPLAY,
+            observed_at=observed, input_manifest_id=None, next_backfill_at=None, realtime=False,
+        )
+        return {"status": "ready", "sessionDate": day.isoformat(), "payload": payload,
+                "tentative": verdict.tentative, "missingStocks": list(verdict.missing_stocks),
+                "completeCount": verdict.complete_count if verdict.tentative else verdict.universe_count}
     bundle = await source.collect(recipe, day)
     verdict: ReadinessVerdict = await asyncio.to_thread(
         evaluate_watch_readiness, bundle, recipe, allow_tentative=True,
@@ -1169,10 +1225,37 @@ def routes(desk: Desk, probe=None):
             raise DomainError(code="invalid_input", message=t("{field} is required.", field=field))
         return value
 
+    async def _quant_signals(ws: str) -> list[dict]:
+        recipes = await asyncio.to_thread(store.list_custom_recipes, ws)
+        bound = [r for r in recipes if r.source_kind == "quant_signal"]
+        return await desk.quant_provider(ws).list_signals(bound)
+
     @app.get("/dashboard")
     async def get_dashboard(request: Request):
         async def read(ws, _):
-            return await need(dashboard, desk, ws)
+            value = await need(dashboard, desk, ws)
+            try:
+                signals = await _quant_signals(ws)
+            except Exception:  # noqa: BLE001 - Quant availability must not break the local dashboard
+                signals = []
+            value["quantSignals"] = signals
+            by_object = {item.get("objectId"): item for item in signals if isinstance(item, dict)}
+            for recipe in value.get("recipes") or []:
+                quant = recipe.get("quant") if isinstance(recipe, dict) else None
+                if not isinstance(quant, dict):
+                    continue
+                item = by_object.get(quant.get("objectId"))
+                if item is not None:
+                    recipe["boundRecipeId"] = item.get("boundRecipeId")
+                    recipe["hasUpdate"] = bool(item.get("hasUpdate")) and item.get("boundRecipeId") == recipe.get("recipeId")
+            return value
+        return await handle(request, read)
+
+    @app.get("/quant/signals")
+    async def get_quant_signals(request: Request):
+        async def read(ws, _):
+            items = await _quant_signals(ws)
+            return {"items": items, "total": len(items)}
         return await handle(request, read)
 
     @app.get("/snapshots/{snapshot_id}")
@@ -1310,8 +1393,35 @@ def routes(desk: Desk, probe=None):
     async def post_recipe_preview(request: Request):
         async def call(ws, data):
             session_day = data.get("sessionDate")
+            session_arg = session_day if isinstance(session_day, str) and session_day else None
+            overrides = data.get("overrides") if isinstance(data.get("overrides"), dict) else {}
+            raw_top_n = data.get("topN", overrides.get("topN"))
+            raw_direction = data.get("direction", overrides.get("direction"))
+            if data.get("quantObjectId") is not None:
+                info = await desk.quant_provider(ws).read_signal(text(data.get("quantObjectId"), "quantObjectId"))
+                recipe = await need(
+                    build_quant_recipe, info,
+                    name=data.get("name") or info.get("name"), top_n=raw_top_n, direction=raw_direction,
+                )
+                return await _preview_recipe(desk, ws, recipe, session_arg)
             if data.get("recipeId") and not data.get("templateId"):
                 source_recipe = await asyncio.to_thread(desk.recipe, ws, text(data.get("recipeId"), "recipeId"))
+                if source_recipe.source_kind == "quant_signal":
+                    top_n = source_recipe.top_n if raw_top_n is None else raw_top_n
+                    direction = source_recipe.rank_direction if raw_direction is None else raw_direction
+                    if isinstance(top_n, bool) or not isinstance(top_n, int) or not 1 <= top_n <= 100:
+                        raise DomainError(code="invalid_input", message=t("topN must be an integer between 1 and 100."))
+                    if direction not in {"asc", "desc"}:
+                        raise DomainError(code="invalid_input", message=t("direction must be desc or asc."))
+                    name = str(data.get("name") or source_recipe.strategy_name).strip()
+                    if not name or len(name) > 80:
+                        raise DomainError(code="invalid_input", message=t("Strategy name must be 1-80 characters."))
+                    recipe = dataclass_replace(
+                        source_recipe, strategy_name=name,
+                        display_name=f"{name} · Quant 信号 ({source_recipe.recipe_id})",
+                        top_n=top_n, rank_direction=direction,
+                    )
+                    return await _preview_recipe(desk, ws, recipe, session_arg)
             else:
                 template_id = text(data.get("templateId"), "templateId")
                 source_recipe = await asyncio.to_thread(desk.recipe, ws, template_id)
@@ -1322,7 +1432,54 @@ def routes(desk: Desk, probe=None):
                 name=data.get("name") or source_recipe.strategy_name,
                 overrides=data.get("overrides") or {}, source=source_recipe,
             )
-            return await _preview_recipe(desk, ws, recipe, session_day if isinstance(session_day, str) and session_day else None)
+            return await _preview_recipe(desk, ws, recipe, session_arg)
+        return await handle(request, call)
+
+    @app.post("/recipes/from-quant")
+    async def post_recipe_from_quant(request: Request):
+        async def call(ws, data):
+            object_id = text(data.get("quantObjectId") or data.get("objectId"), "quantObjectId")
+            info = await desk.quant_provider(ws).read_signal(object_id)
+            overrides = data.get("overrides") if isinstance(data.get("overrides"), dict) else {}
+            raw_top_n = data.get("topN", overrides.get("topN"))
+            raw_direction = data.get("direction", overrides.get("direction"))
+            recipe = await need(
+                build_quant_recipe, info,
+                name=data.get("name") if data.get("name") is not None else info.get("name"),
+                top_n=raw_top_n, direction=raw_direction,
+            )
+            await need(store.save_custom_recipe, ws, recipe, template_id="quant_signal")
+            revision = await need(ensure_watch_binding, store, ws, recipe)
+            return {
+                **_recipe_response(store, ws, recipe, template_id="quant_signal", custom=False),
+                "bindingRevision": revision, "hasUpdate": False,
+            }
+        return await handle(request, call)
+
+    @app.post("/recipes/{recipe_id}/sync-quant")
+    async def post_recipe_sync_quant(request: Request):
+        recipe_id = text(request.path_params["recipe_id"], "id")
+
+        async def call(ws, _data):
+            existing = await need(store.get_custom_recipe, ws, recipe_id)
+            if existing is None:
+                raise DomainError(code="not_found", message=t("Custom strategy not found or is read-only."),
+                                  details={"recipeId": recipe_id})
+            if existing.source_kind != "quant_signal" or not existing.quant_object_id:
+                raise DomainError(code="invalid_input", message=t("Only a Quant signal strategy can sync a new Quant version."))
+            info = await desk.quant_provider(ws).read_signal(existing.quant_object_id)
+            recipe = await need(sync_quant_recipe, existing, info)
+            await need(store.save_custom_recipe, ws, recipe, template_id="quant_signal")
+            binding_id = watch_config(ws, recipe).binding_id
+            before = await need(store.get_binding, ws, binding_id) if any(
+                b["bindingId"] == binding_id for b in store.list_bindings(ws)) else None
+            revision = await need(ensure_watch_binding, store, ws, recipe)
+            return {
+                **_recipe_response(store, ws, recipe, template_id="quant_signal", custom=False),
+                "bindingRevision": revision,
+                "previousRevision": before["currentRevision"] if before else None,
+                "hasUpdate": False,
+            }
         return await handle(request, call)
 
     @app.put("/recipes/{recipe_id}")

@@ -2396,8 +2396,14 @@ def compute_match_scores(ranking: list[dict[str, Any]] | tuple[dict[str, Any], .
     return out
 
 
-def selection_reason_text(recipe: DailyWatchRecipe, rank: int, top_n: int | None = None) -> str:
+def selection_reason_text(recipe: DailyWatchRecipe, rank: int, top_n: int | None = None,
+                          raw_score: float | None = None) -> str:
     limit = top_n if top_n is not None else recipe.top_n
+    if getattr(recipe, "source_kind", "builtin") == "quant_signal":
+        base = f"Quant 信号排名前 {limit}（第 {rank} 名）"
+        if raw_score is not None and math.isfinite(float(raw_score)):
+            return f"{base} · 原始分 {float(raw_score):.6g}"
+        return base
     if recipe.factor_kind == "rolling_return_std":
         return f"行业与市值调整后波动相对较低，进入前 {limit}（第 {rank} 名）"
     if recipe.factor_kind == "mean_turnover":
@@ -2462,9 +2468,13 @@ def build_watch_payload(
     delta_by_id = {row["instrumentId"]: row for row in comparison.get("topListDelta") or []}
     ranking_rows = [dict(row) for row in computation.ranking]
     scores = compute_match_scores(ranking_rows)
+    is_quant = getattr(recipe, "source_kind", "builtin") == "quant_signal"
     for row, match in zip(ranking_rows, scores, strict=True):
         row["matchScore"] = match
-        row["matchReason"] = selection_reason_text(recipe, int(row.get("rank") or 1))
+        row["matchReason"] = selection_reason_text(
+            recipe, int(row.get("rank") or 1),
+            raw_score=(row.get("rawValue") if is_quant else None),
+        )
     match_by_id = {row["instrumentId"]: row["matchScore"] for row in ranking_rows}
     targets = []
     for row in computation.top_list:
@@ -2476,9 +2486,12 @@ def build_watch_payload(
             "rank": row["rank"],
             "score": row["score"],
             "matchScore": match_by_id.get(row["instrumentId"]),
-            "matchReason": selection_reason_text(recipe, int(row["rank"])),
-            "rawVolatility": row["rawVolatility"],
-            "industry": row["industry"],
+            "matchReason": selection_reason_text(
+                recipe, int(row["rank"]),
+                raw_score=(row.get("rawValue") if is_quant else None),
+            ),
+            "rawVolatility": row.get("rawVolatility"),
+            "industry": row.get("industry"),
             "weight": None,
             "direction": None,
             "reasonCodes": [],
@@ -2555,6 +2568,23 @@ def build_watch_payload(
 def sealed_watch_input_fingerprint(bundle: WatchInputBundle, recipe: DailyWatchRecipe,
                                    verdict: ReadinessVerdict) -> dict[str, Any]:
     """Semantic input fingerprint for ``requestKey`` & ``input_manifest`` (excludes runtime clocks/paths)."""
+    if getattr(recipe, "source_kind", "builtin") == "quant_signal":
+        revisions = dict(bundle.input_revisions or {})
+        return {
+            "sessionDate": bundle.session_date.isoformat(),
+            "dataCutoffAt": bundle.data_cutoff_at,
+            "calendarId": bundle.calendar_id,
+            "windowStart": bundle.session_date.isoformat(),
+            "windowEnd": bundle.session_date.isoformat(),
+            "windowTradingDays": 1,
+            "quantInputDigest": revisions.get("quantInputDigest"),
+            "quantProjectDigest": revisions.get("quantProjectDigest"),
+            "quantVersion": revisions.get("quantVersion"),
+            "quantSettingsDigest": revisions.get("quantSettingsDigest"),
+            "quantObjectId": revisions.get("quantObjectId"),
+            "quantMode": revisions.get("quantMode"),
+            "revisionsAudit": {"quantInputDigest": revisions.get("quantInputDigest")},
+        }
     bar_revs = {iid: int((bundle.bars.get(iid) or {}).get("revision") or 0)
                 for iid in sorted(bundle.bars)}
     factor_revs = {iid: int((bundle.factors.get(iid) or {}).get("revision") or 0)

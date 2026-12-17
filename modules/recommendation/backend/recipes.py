@@ -20,6 +20,7 @@ SUPPORTED_FACTOR_KINDS = frozenset({
     "mean_turnover",
     "momentum_skip",
     "lowvol_lowturn_composite",
+    "quant_signal",
 })
 SUPPORTED_SHARES_KINDS = frozenset({"outstanding", "float"})
 SUPPORTED_RANK_DIRECTIONS = frozenset({"asc", "desc"})
@@ -74,6 +75,17 @@ class DailyWatchRecipe:
     turnover_log: bool = False
     shares_kind: str = "outstanding"
     split_adjust_shares: bool = False
+    # Quant signal reuse: only emitted in the canonical specification for source_kind == "quant_signal".
+    source_kind: str = "builtin"
+    quant_object_id: str | None = None
+    quant_object_name: str | None = None
+    quant_mode: str | None = None
+    quant_version: int | None = None
+    quant_project_digest: str | None = None
+    quant_settings_digest: str | None = None
+    quant_lookback_days: int = 420
+    quant_symbols: tuple[str, ...] = ()
+    frozen_spec: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if not self.recipe_id or not self.recipe_version:
@@ -122,10 +134,31 @@ class DailyWatchRecipe:
             raise DomainError(code="invalid_recipe", message="turnover_min_periods must be between 1 and turnover window")
         if not isinstance(self.turnover_log, bool) or not isinstance(self.split_adjust_shares, bool):
             raise DomainError(code="invalid_recipe", message="turnover_log and split_adjust_shares must be boolean")
+        if self.source_kind not in {"builtin", "template", "quant_signal"}:
+            raise DomainError(code="invalid_recipe", message="unsupported recipe source kind",
+                              details={"sourceKind": self.source_kind})
+        if self.source_kind == "quant_signal":
+            if self.factor_kind != "quant_signal":
+                raise DomainError(code="invalid_recipe", message="quant_signal recipes use factorKind=quant_signal")
+            if not self.quant_object_id or self.quant_mode not in {"formula", "code", "multi_factor", "tabular_ml"}:
+                raise DomainError(code="invalid_recipe", message="quant_signal recipe requires objectId and mode")
+            if not isinstance(self.frozen_spec, dict) or not self.frozen_spec:
+                raise DomainError(code="invalid_recipe", message="quant_signal recipe requires a frozenSpec snapshot")
+            if self.quant_version is None or self.quant_version < 1:
+                raise DomainError(code="invalid_recipe", message="quant_signal recipe requires a positive version")
+            if not self.quant_project_digest:
+                raise DomainError(code="invalid_recipe", message="quant_signal recipe requires a projectDigest")
+            if self.rank_direction not in {"asc", "desc"}:
+                raise DomainError(code="invalid_recipe", message="unsupported rank direction",
+                                  details={"rankDirection": self.rank_direction})
+            if isinstance(self.quant_lookback_days, bool) or self.quant_lookback_days < 2:
+                raise DomainError(code="invalid_recipe", message="quant_lookback_days must be at least 2")
 
     def specification(self) -> dict[str, Any]:
         """Full canonical JSON specification hashed to produce ``recipeDigest``."""
         universe_spec: dict[str, Any] = {"kind": self.universe_kind, "indexSymbol": self.index_symbol}
+        if self.source_kind == "quant_signal" and self.quant_symbols:
+            universe_spec["symbols"] = list(self.quant_symbols)
         if self.expected_constituent_count is not None:
             universe_spec["expectedConstituentCount"] = self.expected_constituent_count
         factor_spec: dict[str, Any] = {
@@ -149,7 +182,7 @@ class DailyWatchRecipe:
             factor_spec["sharesKind"] = self.shares_kind
         if self.split_adjust_shares:
             factor_spec["splitAdjustShares"] = True
-        return {
+        spec: dict[str, Any] = {
             "recipeId": self.recipe_id,
             "recipeVersion": self.recipe_version,
             "strategyName": self.strategy_name,
@@ -190,6 +223,28 @@ class DailyWatchRecipe:
             "derivedChanges": list(self.derived_changes),
             "originalOnlyOmitted": list(self.original_only_omitted),
         }
+        if self.source_kind == "quant_signal":
+            spec["sourceKind"] = "quant_signal"
+            spec["quant"] = self.quant_public()
+        return spec
+
+    def quant_public(self) -> dict[str, Any]:
+        return {
+            "objectId": self.quant_object_id,
+            "objectName": self.quant_object_name,
+            "mode": self.quant_mode,
+            "version": self.quant_version,
+            "projectDigest": self.quant_project_digest,
+            "settingsDigest": self.quant_settings_digest,
+            "lookbackDays": self.quant_lookback_days,
+            "symbols": list(self.quant_symbols),
+            "frozenSpec": self.frozen_spec,
+        }
+
+    def api_source_kind(self, *, custom: bool = False) -> str:
+        if self.source_kind == "quant_signal":
+            return "quant_signal"
+        return "template" if custom else "builtin"
 
     def digest(self) -> str:
         return content_digest(self.specification())
@@ -731,6 +786,11 @@ def build_custom_recipe(template_id: str, *, recipe_id: str, recipe_version: str
     return recipe
 
 
+def new_quant_recipe_id() -> str:
+    import uuid
+    return f"quant-{uuid.uuid4().hex[:12]}"
+
+
 def new_custom_recipe_id() -> str:
     import uuid
     return f"custom-{uuid.uuid4().hex[:12]}"
@@ -750,6 +810,8 @@ def recipe_from_specification(spec: dict[str, Any]) -> DailyWatchRecipe:
     leave_out = pre.get("leaveOut") or {}
     ranking = spec.get("ranking") or {}
     availability = spec.get("availability") or {}
+    quant = spec.get("quant") or {}
+    source_kind = "quant_signal" if spec.get("sourceKind") == "quant_signal" else "builtin"
     return DailyWatchRecipe(
         recipe_id=str(spec["recipeId"]),
         recipe_version=str(spec["recipeVersion"]),
@@ -792,4 +854,14 @@ def recipe_from_specification(spec: dict[str, Any]) -> DailyWatchRecipe:
         turnover_log=bool(factor.get("turnoverLog", False)),
         shares_kind=str(factor.get("sharesKind") or "outstanding"),
         split_adjust_shares=bool(factor.get("splitAdjustShares", False)),
+        source_kind=source_kind,
+        quant_object_id=quant.get("objectId") if source_kind == "quant_signal" else None,
+        quant_object_name=quant.get("objectName") if source_kind == "quant_signal" else None,
+        quant_mode=quant.get("mode") if source_kind == "quant_signal" else None,
+        quant_version=quant.get("version") if source_kind == "quant_signal" else None,
+        quant_project_digest=quant.get("projectDigest") if source_kind == "quant_signal" else None,
+        quant_settings_digest=quant.get("settingsDigest") if source_kind == "quant_signal" else None,
+        quant_lookback_days=int(quant.get("lookbackDays", 420)) if source_kind == "quant_signal" else 420,
+        quant_symbols=tuple(quant.get("symbols") or ()) if source_kind == "quant_signal" else (),
+        frozen_spec=quant.get("frozenSpec") if source_kind == "quant_signal" else None,
     )

@@ -93,6 +93,10 @@ run_cell: {
 input: RunCell
 output: CellRunResult
 }
+score_signal: {
+input: ScoreSignal
+output: ScoreSignalResult
+}
 start_run: {
 input: (StartSingleRun | StartSweepRun | StartWalkForwardRun | StartNotebookBacktest)
 output: RunSummary
@@ -816,6 +820,57 @@ outputs?: {
 }[]
 [k: string]: unknown
 }
+export interface ScoreSignal {
+objectId: string
+sessionDate: string
+lookbackDays?: (number | null)
+frozenSpec?: ({
+[k: string]: unknown
+} | null)
+expectedProjectDigest?: (string | null)
+}
+export interface ScoreSignalResult {
+objectId: string
+name: string
+mode: string
+version: number
+projectDigest: string
+settingsDigest: string
+sessionDate: string
+dataCutoffAt?: (string | null)
+calendarId: string
+timezone: string
+universe: (string | string[])
+universeCount: number
+scoredCount: number
+excludedCount: number
+rows: SignalScoreRow[]
+missingStocks?: SignalScoreMissing[]
+inputDigest: string
+[k: string]: unknown
+}
+export interface SignalScoreRow {
+instrumentId: string
+symbol: string
+name?: (string | null)
+rawScore?: (number | null)
+score?: (number | null)
+eligible?: boolean
+exclusionCode?: (string | null)
+exclusionReason?: (string | null)
+[k: string]: unknown
+}
+export interface SignalScoreMissing {
+instrumentId?: (string | null)
+symbol?: (string | null)
+name?: (string | null)
+fields?: string[]
+reasons?: {
+[k: string]: unknown
+}[]
+coverageClass?: (string | null)
+[k: string]: unknown
+}
 export interface StartSingleRun {
 mode?: "single"
 objectId: string
@@ -1047,7 +1102,7 @@ listId: string
 }
 
 export const MODULE = "quant";
-export const ACTIONS = ["analyze_run", "control_notebook_kernel", "create_object", "delete_object", "freeze_research_bars", "install_packages", "list_objects", "list_runs", "manage_folders", "manage_library", "manage_run", "preview_snapshot_import", "publish_snapshot", "read_library", "read_library_values", "read_object", "read_resources", "read_run", "read_run_table", "run_cell", "start_run", "update_object", "validate_object", "write_cell", "write_research_list"] as const;
+export const ACTIONS = ["analyze_run", "control_notebook_kernel", "create_object", "delete_object", "freeze_research_bars", "install_packages", "list_objects", "list_runs", "manage_folders", "manage_library", "manage_run", "preview_snapshot_import", "publish_snapshot", "read_library", "read_library_values", "read_object", "read_resources", "read_run", "read_run_table", "run_cell", "score_signal", "start_run", "update_object", "validate_object", "write_cell", "write_research_list"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = ["analyze_run", "freeze_research_bars", "install_packages", "preview_snapshot_import", "publish_snapshot", "run_cell", "start_run"] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

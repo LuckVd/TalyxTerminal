@@ -227,6 +227,23 @@ export function matchScoreNote(): string {
   return t("Match score only reflects the relative position inside this pool on this date; it is not a return, win rate or strategy-quality measure.");
 }
 
+export function quantModeLabel(mode?: string): string {
+  switch (mode) {
+    case "formula": return t("Formula");
+    case "code": return t("Python code");
+    case "multi_factor": return t("Multi-factor");
+    case "tabular_ml": return t("Tabular ML");
+    default: return mode ?? "—";
+  }
+}
+
+export function quantSourceLabel(recipe?: Recipe): string {
+  if (!recipe || recipe.sourceKind !== "quant_signal") return "";
+  const mode = quantModeLabel(recipe.quant?.mode);
+  const version = recipe.quant?.version != null ? ` v${recipe.quant.version}` : "";
+  return t("Source: Quant ({mode}){version}", { mode, version });
+}
+
 export function templateLabel(templateId?: string): string {
   switch (templateId) {
     case "lowvol-daily-v1": return t("Low volatility");
@@ -260,6 +277,8 @@ export function strategyRationaleText(recipe?: Recipe): string {
       return `${pool} · 按近 ${recipe.factor.lookbackWindow} 日（跳过近 ${recipe.factor.skipBars ?? 20} 日）区间涨幅计算，并经行业与市值调整后，选取调整后相对居前的 ${top} 只（调整后分值${direction}）`;
     case "lowvol_lowturn_composite":
       return `${pool} · 综合低波动与低换手两项因子，并经行业与市值调整后，选取调整后相对居前的 ${top} 只（调整后综合分${direction}）`;
+    case "quant_signal":
+      return `${pool} · 复用 Quant 回测信号（v${recipe.quant?.version ?? "?"}）每日评分，按原始分${direction}选取前 ${top} 只`;
     default:
       return `${pool} · 经行业与市值调整后，按 ${recipe.factor.formula} 选取前 ${top} 只`;
   }

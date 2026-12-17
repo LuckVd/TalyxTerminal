@@ -112,6 +112,13 @@ export const recommendationApi = (ctx: ModuleContext) => ({
   sources: () => route<{ items: Source[] }>(ctx, "GET", "/sources"),
   inspectSource: (input: { objectId: string; runId: string }) => route<Source>(ctx, "POST", "/inspect", input),
   importSource: (input: { objectId: string; runId: string; requestId: string }) => route<Job>(ctx, "POST", "/import", input),
+  quantSignals: () => route<{ items: import("./model").QuantSignal[]; total: number }>(ctx, "GET", "/quant/signals"),
+  createFromQuant: (input: { quantObjectId: string; name: string; topN: number; direction: "desc" | "asc" }) =>
+    route<import("./model").Recipe>(ctx, "POST", "/recipes/from-quant", input),
+  previewQuant: (input: { quantObjectId?: string; recipeId?: string; name?: string; topN?: number; direction?: "desc" | "asc"; sessionDate?: string }) =>
+    route<{ status: string; sessionDate?: string | null; payload?: import("./model").Payload | null; message?: string; blockingCodes?: string[]; missingStocks?: import("./model").MissingStock[]; tentative?: boolean; completeCount?: number }>(ctx, "POST", "/recipes/preview", input),
+  syncQuant: (recipeId: string) =>
+    route<import("./model").Recipe & { bindingRevision?: number; previousRevision?: number }>(ctx, "POST", at`/recipes/${recipeId}/sync-quant`, {}),
   setNotifications: (enabled: boolean) => route<{ notifications: boolean }>(ctx, "POST", "/notifications", { enabled }),
   resonance: (params: { sessionDate: string; market?: string; channel?: "watch" | "decision"; mode?: Mode }) =>
     route<unknown>(ctx, "GET", "/resonance", { market: "CN", channel: "watch", mode: "forward", ...params }),

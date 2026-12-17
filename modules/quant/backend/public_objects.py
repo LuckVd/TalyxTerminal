@@ -189,6 +189,11 @@ def register_object_actions(ctx, services) -> None:
             adapter = services.registry.get("strategy")
         return await adapter.validate_object(mode, args, obj, services)
 
+    async def score_signal(args: dict[str, Any], call) -> dict[str, Any]:
+        from .signal_scoring import score_signal as run_score
+
+        return await run_score(args, services, ctx)
+
     # ── Group 4: Notebook Interaction ─────────────────────────────────────────
 
     async def write_cell(args: dict[str, Any], call) -> dict[str, Any]:
@@ -273,6 +278,7 @@ def register_object_actions(ctx, services) -> None:
         "update_object": update_object,
         "delete_object": delete_object,
         "validate_object": validate_object,
+        "score_signal": score_signal,
         "write_cell": write_cell,
         "run_cell": run_cell,
         "control_notebook_kernel": control_notebook_kernel,

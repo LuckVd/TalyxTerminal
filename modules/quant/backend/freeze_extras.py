@@ -67,11 +67,11 @@ def _actions(rows, factors):
     return {iid: [days[d] for d in sorted(days)] for iid, days in events.items()}
 
 
-async def _perpetual(ctx, inst, bounds, timeframe, trigger, funding, extras, revisions):
+async def _perpetual(ctx, inst, bounds, timeframe, trigger, funding, extras, revisions, *, fill="await"):
     iid = inst["instrumentId"]
     if trigger in ("index", "mark"):
         series = M.price_series(inst, timeframe, False, price_basis=trigger)
-        frame, revisions[trigger] = await M.read_window(ctx, series, *bounds)
+        frame, revisions[trigger] = await M.read_window(ctx, series, *bounds, fill=fill)
         if frame.empty:
             raise ContractError("no_data", t("Market has no {basis} prices for {symbol}.", basis=trigger, symbol=inst["symbol"]))
         frame["time"] //= M.MS
@@ -80,25 +80,25 @@ async def _perpetual(ctx, inst, bounds, timeframe, trigger, funding, extras, rev
     if not funding:
         return
     series = market_data_series(MarketInstrument.from_wire(inst), "funding_rate").to_dict()
-    frame, revisions["funding"] = await M.read_window(ctx, series, *bounds)
+    frame, revisions["funding"] = await M.read_window(ctx, series, *bounds, fill=fill)
     rows = [{"instrumentId": iid, "time": M.ms(row.time), "rate": float(row.rate),
              "intervalHours": float(row.intervalHours)} for row in frame.itertuples()]
     if rows:
         # Only a mark whose bar ended at settlement constitutes settlement evidence.
         series = M.price_series(inst, "1h", False, price_basis="mark")
-        marks, revisions["settlementMarks"] = await M.read_window(ctx, series, bounds[0] - 3_600_000 * M.MS, bounds[1])
+        marks, revisions["settlementMarks"] = await M.read_window(ctx, series, bounds[0] - 3_600_000 * M.MS, bounds[1], fill=fill)
         by_time = {M.ms(r.closeTime): float(r.close) for r in marks.itertuples()}
         for row in rows:
             row["mark"] = by_time.get(row["time"])
     extras["funding"][iid] = rows
 
 
-async def _daily(ctx, symbol, start, end, *, adjusted):
+async def _daily(ctx, symbol, start, end, *, adjusted, fill="await"):
     inst = await M.resolve(ctx, symbol)
     clock = await research_calendar.trading_sessions(ctx, inst["calendarId"], start, end)
     lower, upper = research_calendar.window_ns(clock, start, end)
     series = M.price_series(inst, "1d", adjusted)
-    frame, meta = await M.read_window(ctx, series, lower, upper)
+    frame, meta = await M.read_window(ctx, series, lower, upper, fill=fill)
     if frame.empty:
         return {"instrument": inst, "series": meta, "rows": []}
     times = frame["time"] // M.MS
@@ -111,14 +111,14 @@ async def _daily(ctx, symbol, start, end, *, adjusted):
     return {"instrument": inst, "series": meta, "rows": rows}
 
 
-async def _fx(ctx, codes, start, end):
+async def _fx(ctx, codes, start, end, *, fill="await"):
     result = {}
     for code in sorted(codes - {"USD", ""}):
         # Public FX listings follow the provider's pair spelling. A three-letter
         # ticker (CNY=X, JPY=X) has USD as the base and quotes local units per USD.
         for symbol, invert in ((f"FX:{code}=X", True), (f"FX:{code}USD=X", False), (f"FX:USD{code}=X", True)):
             try:
-                data = await _daily(ctx, symbol, start, end, adjusted=False)
+                data = await _daily(ctx, symbol, start, end, adjusted=False, fill=fill)
             except ContractError as err:
                 if err.code not in ("not_found", "no_data"):
                     raise
@@ -137,7 +137,7 @@ async def _fx(ctx, codes, start, end):
     return result
 
 
-async def freeze_auxiliaries(ctx, requested, info, window, timeframe, *, strategy, allocation):
+async def freeze_auxiliaries(ctx, requested, info, window, timeframe, *, strategy, allocation, fill="await"):
     instruments = info["instruments"]
     stocks = [r["instrumentId"] for r in instruments if r["adjustmentEligible"]]
     first, last = info["coverage"]["start"], info["coverage"]["end"]
@@ -151,7 +151,7 @@ async def freeze_auxiliaries(ctx, requested, info, window, timeframe, *, strateg
         if kind == "shares":
             # Shares filings are sparse/quarterly; omit start so pre-window filings carry forward via as-of lookup.
             req.pop("start", None)
-        material = await research_inputs.read_pages(ctx, req)
+        material = await research_inputs.read_pages(ctx, req, fill=fill)
         for meta in material["coverage"]:
             info["revisions"][meta["instrumentId"]][kind] = meta
         if kind == "corporate_actions":
@@ -188,7 +188,7 @@ async def freeze_auxiliaries(ctx, requested, info, window, timeframe, *, strateg
             last = max(last, allocation["strategyEnd"])
     prior = (date.fromisoformat(first) - timedelta(days=30)).isoformat()
     if irx:
-        rate = await _daily(ctx, "^IRX", prior, last, adjusted=False)
+        rate = await _daily(ctx, "^IRX", prior, last, adjusted=False, fill=fill)
         if not rate["rows"]:
             raise ContractError("no_data", t("Market has no ^IRX closes in this period"))
         extras["riskFree"] = {"^IRX": rate}
@@ -196,7 +196,7 @@ async def freeze_auxiliaries(ctx, requested, info, window, timeframe, *, strateg
         extras["benchmark"] = {}
         for symbol in benchmark:
             try:
-                data = await _daily(ctx, symbol, prior, last, adjusted=True)
+                data = await _daily(ctx, symbol, prior, last, adjusted=True, fill=fill)
             except (TimeoutError, ContractError) as exc:
                 if isinstance(exc, ContractError) and exc.code not in ("not_found", "no_data", "unavailable", "source_unavailable", "rate_limited"):
                     raise
@@ -216,5 +216,5 @@ async def freeze_auxiliaries(ctx, requested, info, window, timeframe, *, strateg
                 ccy = money(data["instrument"].get("currency"))
                 if ccy and ccy != allocation["base"]:
                     currencies.update((ccy, allocation["base"]))
-        extras["fx"] = await _fx(ctx, currencies, prior, last)
+        extras["fx"] = await _fx(ctx, currencies, prior, last, fill=fill)
     return {kind: {"kind": kind, "byInstrument": values} for kind, values in extras.items()}

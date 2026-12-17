@@ -106,6 +106,14 @@ class WalkWindow(_Input):
     warmupBars: int | None = Field(default=None, ge=0)
 
 
+class ScoreSignal(_Input):
+    objectId: str = Field(min_length=1)
+    sessionDate: str = Field(min_length=10, max_length=10)
+    lookbackDays: int | None = Field(default=None, ge=2, le=5000)
+    frozenSpec: dict[str, Any] | None = None
+    expectedProjectDigest: str | None = Field(default=None, min_length=1)
+
+
 class ValidateObject(_Input):
     mode: Literal["formula", "code", "universe", "signal_inputs", "sweep", "walk_forward", "notebook_extract"]
     objectId: str | None = None

@@ -746,6 +746,7 @@ async def run_forward_watch(
     manual: bool = False,
     progress=None,
     should_cancel=None,
+    quant_provider=None,
 ) -> dict:
     """Run the read-only daily watch for the latest closed session (or an explicit target day).
 
@@ -823,23 +824,58 @@ async def run_forward_watch(
 
     await _emit(progress, {"phase": "reading", "done": 0, "total": None,
                            "message": "读取行情数据准备中"})
-    try:
+    is_quant = getattr(resolved, "source_kind", "builtin") == "quant_signal"
+    computation: WatchComputation | None = None
+    if is_quant:
+        from .providers.quant_signal import QuantSignalProvider, quant_evaluate
+
+        provider = quant_provider
+        if provider is None and hasattr(source, "score") and hasattr(source, "workspace"):
+            provider = source
+        if provider is None:
+            source_ctx = getattr(source, "ctx", None) or getattr(getattr(source, "client", None), "ctx", None)
+            if source_ctx is not None:
+                provider = QuantSignalProvider(source_ctx, workspace_id)
+        if provider is None:
+            return _blocked_result(code="quant_unavailable", message="Quant signal provider is unavailable.",
+                                   workspace_id=workspace_id, binding_id=binding_id, revision=revision,
+                                   recipe=resolved, session_date=target_day, session=session)
+        try:
+            await _check_cancelled(should_cancel, store, workspace_id, actor)
+            score = await provider.score(resolved, target_day)
+        except DomainError as exc:
+            if exc.code == "attempt_cancelled":
+                raise
+            return _blocked_result(code=exc.code, message=exc.message, workspace_id=workspace_id,
+                                   binding_id=binding_id, revision=revision, recipe=resolved,
+                                   session_date=target_day, session=session)
+        except Exception as exc:  # noqa: BLE001 - scoring failure is a stable blocked code
+            return _blocked_result(code="quant_signal_error", message=str(exc) or type(exc).__name__,
+                                   workspace_id=workspace_id, binding_id=binding_id, revision=revision,
+                                   recipe=resolved, session_date=target_day, session=session)
         await _check_cancelled(should_cancel, store, workspace_id, actor)
-        bundle: WatchInputBundle = await _collect_bundle(source, resolved, target_day,
-                                                         progress=progress, should_cancel=should_cancel)
-    except DomainError as exc:
-        if exc.code == "attempt_cancelled":
-            raise
-        return _blocked_result(code=exc.code, message=exc.message, workspace_id=workspace_id,
-                               binding_id=binding_id, revision=revision, recipe=resolved,
-                               session_date=target_day, session=session)
-    if bundle.session_date != target_day:
-        raise DomainError(
-            code="session_date_mismatch",
-            message="bundle sessionDate does not match the target session",
-            details={"bundle": bundle.session_date.isoformat(), "target": day_iso},
+        await _emit(progress, {"phase": "validating", "message": "校验 Quant 评分与数据完整性"})  # i18n: ignore
+        bundle, verdict, computation = await asyncio.to_thread(
+            quant_evaluate, resolved, score, allow_tentative=allow_tentative,
         )
-    await _check_cancelled(should_cancel, store, workspace_id, actor)
+    else:
+        try:
+            await _check_cancelled(should_cancel, store, workspace_id, actor)
+            bundle: WatchInputBundle = await _collect_bundle(source, resolved, target_day,
+                                                             progress=progress, should_cancel=should_cancel)
+        except DomainError as exc:
+            if exc.code == "attempt_cancelled":
+                raise
+            return _blocked_result(code=exc.code, message=exc.message, workspace_id=workspace_id,
+                                   binding_id=binding_id, revision=revision, recipe=resolved,
+                                   session_date=target_day, session=session)
+        if bundle.session_date != target_day:
+            raise DomainError(
+                code="session_date_mismatch",
+                message="bundle sessionDate does not match the target session",
+                details={"bundle": bundle.session_date.isoformat(), "target": day_iso},
+            )
+        await _check_cancelled(should_cancel, store, workspace_id, actor)
 
     observed_at = _now_utc().astimezone(zone).isoformat(timespec="seconds")
     forward_evidence: dict[str, Any] = {
@@ -855,10 +891,11 @@ async def run_forward_watch(
     if receipt is not None:
         forward_evidence["receipt"] = receipt
 
-    await _emit(progress, {"phase": "validating", "message": "校验股票池与数据完整性"})
-    verdict: ReadinessVerdict = await asyncio.to_thread(
-        evaluate_watch_readiness, bundle, resolved, allow_tentative=allow_tentative,
-    )
+    if not is_quant:
+        await _emit(progress, {"phase": "validating", "message": "校验股票池与数据完整性"})
+        verdict: ReadinessVerdict = await asyncio.to_thread(
+            evaluate_watch_readiness, bundle, resolved, allow_tentative=allow_tentative,
+        )
     await _check_cancelled(should_cancel, store, workspace_id, actor)
 
     if not verdict.ready:
@@ -882,10 +919,11 @@ async def run_forward_watch(
         return {**blocked, "forwardEvidence": forward_evidence, "missingStocks": missing_list,
                 "nextBackfillAt": next_at, "realtime": realtime}
 
-    await _emit(progress, {"phase": "computing", "message": "计算全榜排名与匹配分"})
-    computation: WatchComputation = await asyncio.to_thread(
-        compute_daily_watch, bundle, resolved, readiness=verdict, allow_tentative=allow_tentative,
-    )
+    if computation is None:
+        await _emit(progress, {"phase": "computing", "message": "计算全榜排名与匹配分"})
+        computation = await asyncio.to_thread(
+            compute_daily_watch, bundle, resolved, readiness=verdict, allow_tentative=allow_tentative,
+        )
     await _check_cancelled(should_cancel, store, workspace_id, actor)
 
     previous = await asyncio.to_thread(

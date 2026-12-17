@@ -378,6 +378,19 @@ async def validate_object(input: i.ValidateObject, call: Call) -> r.ValidationRe
     return await serve("validate_object", input, call)
 
 
+@module.action(
+    effects=["read", "code"],
+    errors=["not_found", "invalid_input", "no_data", "conflict", "calendar_unknown", "unavailable"],
+    examples=[
+        {"objectId": "sig_1234567890abcd", "sessionDate": "2026-12-16"},
+        {"objectId": "sig_1234567890abcd", "sessionDate": "2026-12-16", "lookbackDays": 420},
+    ],
+)
+async def score_signal(input: i.ScoreSignal, call: Call) -> r.ScoreSignalResult:
+    """Read-only daily cross-sectional scores for one Quant Signal on one session date. Forces fill="none" Market reads, truncates the window to the session close and supports all four signal modes; never writes runs or library history."""
+    return await serve("score_signal", input, call)
+
+
 # ── Group 2: Runs, Experiments, Analysis & Reads (Actions 7-12) ───────────────
 
 @module.action(

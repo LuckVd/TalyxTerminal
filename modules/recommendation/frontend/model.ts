@@ -1,6 +1,35 @@
 export type Channel = "watch" | "decision" | "simulation";
 export type Mode = "forward" | "replay" | "backfill";
 
+export type QuantSignal = {
+  objectId: string;
+  name: string;
+  mode: string;
+  version: number;
+  projectDigest: string;
+  universe: string | string[];
+  universeKind?: string;
+  indexSymbol?: string | null;
+  symbols?: string[];
+  calendarId: string;
+  timezone: string;
+  market?: string;
+  boundRecipeId?: string | null;
+  hasUpdate?: boolean;
+};
+
+export type RecipeQuantInfo = {
+  objectId?: string;
+  objectName?: string;
+  mode?: string;
+  version?: number;
+  projectDigest?: string;
+  settingsDigest?: string;
+  lookbackDays?: number;
+  symbols?: string[];
+  frozenSpec?: Record<string, unknown>;
+};
+
 export type Recipe = {
   recipeId: string;
   recipeVersion: string;
@@ -22,6 +51,9 @@ export type Recipe = {
   custom?: boolean;
   templateId?: string;
   customVersion?: string | null;
+  sourceKind?: "builtin" | "template" | "quant_signal" | string;
+  quant?: RecipeQuantInfo;
+  hasUpdate?: boolean;
 };
 
 export type Binding = {
@@ -192,6 +224,7 @@ export type Dashboard = {
   unresolvedIssues?: Job[];
   unresolvedCount?: number;
   workStates?: Record<string, WorkState>;
+  quantSignals?: QuantSignal[];
 };
 
 export type Source = {
@@ -734,6 +767,12 @@ export type ActualMetric = { label: string; value: string; raw?: number | null }
 export function actualMetrics(recipe: Recipe | undefined, row: Stock): ActualMetric[] {
   if (!recipe) return [];
   const kind = recipe.factor?.kind ?? "";
+  if (kind === "quant_signal") {
+    const raw = row.rawValue ?? row.score;
+    return raw != null && Number.isFinite(raw)
+      ? [{ label: "原始分", value: fixed(raw, 4), raw }]
+      : [];
+  }
   const pct = (value?: number | null, digits = 2) =>
     value == null || !Number.isFinite(value) ? "—" : `${(value * 100).toFixed(digits)}%`;
   const signedPct = (value?: number | null, digits = 2) =>
@@ -769,6 +808,7 @@ export function selectionReason(recipe: Recipe | undefined, row: Stock): string 
     case "mean_turnover": return `行业与市值调整后换手相对较低，进入前 ${limit}（第 ${rank} 名）`;
     case "momentum_skip": return `行业与市值调整后 12–1 动量相对居前，进入前 ${limit}（第 ${rank} 名）`;
     case "lowvol_lowturn_composite": return `行业与市值调整后低波与低换手综合居前，进入前 ${limit}（第 ${rank} 名）`;
+    case "quant_signal": return limit > 0 ? `Quant 信号排名前 ${limit}（第 ${rank} 名）` : `Quant 信号排名第 ${rank}`;
     default: return limit > 0 ? `排名进入前 ${limit}（第 ${rank} 名）` : `排名第 ${rank}`;
   }
 }
@@ -789,6 +829,8 @@ export function strategyRationale(recipe: Recipe | undefined): string {
       return `${pool} · 按近 ${recipe.factor.lookbackWindow} 日（跳过近 ${recipe.factor.skipBars ?? 20} 日）区间涨幅计算，并经行业与市值调整后，选取调整后相对居前的 ${top} 只（调整后分值${direction}）`;
     case "lowvol_lowturn_composite":
       return `${pool} · 综合低波动与低换手两项因子，并经行业与市值调整后，选取调整后相对居前的 ${top} 只（调整后综合分${direction}）`;
+    case "quant_signal":
+      return `${pool} · 复用 Quant 回测信号（v${recipe.quant?.version ?? "?"}）每日评分，按原始分${direction}选取前 ${top} 只`;
     default:
       return `${pool} · 经行业与市值调整后，按 ${recipe.factor.formula} 选取前 ${top} 只`;
   }

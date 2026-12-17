@@ -181,12 +181,16 @@ class DeskStore(Store):
             recipes = []
             for r in all_recipes:
                 meta = custom_meta.get(r.recipe_id)
+                spec = r.specification()
+                is_custom = bool(meta) and r.source_kind != "quant_signal"
                 recipes.append({
-                    **r.specification(), **r.identity(), 'bindingId': watch_config(ws, r).binding_id,
+                    **spec, **r.identity(), 'bindingId': watch_config(ws, r).binding_id,
                     'historyBindingId': imported.get(r.derived_from.get('baselineRunId')),
-                    'custom': bool(meta), 'templateId': meta['template_id'] if meta else r.recipe_id,
+                    'custom': is_custom, 'templateId': (meta['template_id'] if meta else r.recipe_id) if r.source_kind != "quant_signal" else "quant_signal",
                     'customVersion': meta['version'] if meta else None,
-                    'factor': {**r.specification()['factor'], 'turnoverLog': r.turnover_log, 'skipBars': r.factor_skip_bars},
+                    'sourceKind': r.api_source_kind(custom=is_custom),
+                    **({'quant': spec['quant']} if r.source_kind == "quant_signal" else {}),
+                    'factor': {**spec['factor'], 'turnoverLog': r.turnover_log, 'skipBars': r.factor_skip_bars},
                 })
             history = [{**row, 'bindingName': names.get(row['bindingId'])} for row in self.summaries(ws)]
             backfills = [self._backfill_row(r) for r in db.execute(

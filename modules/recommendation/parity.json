@@ -19,5 +19,8 @@
   "POST /recipes/preview": {"userOnly": "个人面板预览自建策略排名使用当前来源只读计算，不写入榜单或修改计划。"},
   "POST /recipes/{recipe_id}": {"userOnly": "按操作更新个人工作区自建策略需用户操作；内置策略只读。"},
   "PUT /recipes/{recipe_id}": {"userOnly": "编辑个人工作区自建策略需用户操作；内置策略只读。"},
-  "POST /recipes/{recipe_id}/copy": {"userOnly": "复制自建策略为新的个人工作区策略需用户操作。"}
+  "POST /recipes/{recipe_id}/copy": {"userOnly": "复制自建策略为新的个人工作区策略需用户操作。"},
+  "GET /quant/signals": {"userOnly": "个人面板只读列出当前工作区可用 Quant 信号及绑定/更新状态。"},
+  "POST /recipes/from-quant": {"userOnly": "用户选择 Quant 信号并冻结创建个人每日荐股策略。"},
+  "POST /recipes/{recipe_id}/sync-quant": {"userOnly": "用户主动将 Quant 信号策略升级到最新冻结版本。"}
 }

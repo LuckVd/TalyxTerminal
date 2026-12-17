@@ -8,12 +8,13 @@ import { errorInfo, recommendationApi } from "./api";
 import { t } from "./i18n";
 import {
   activationLabel, blockingCodeLabel, blockingNextStep, channelLabel, jobPhaseLabel, jobStateLabel, modeLabel,
-  noticeKindLabel, poolLabel, shortStrategyName, strategyRationaleText, templateLabel,
+  noticeKindLabel, poolLabel, quantModeLabel, quantSourceLabel, shortStrategyName, strategyRationaleText, templateLabel,
 } from "./labels";
 import {
   actualMetrics, buildDraftRecipe, createRequestId, isBusy, isIsoDate, matchScoreLabel, normalizeContinuousReasons,
   selectionReason, stamp, suggestedReplayDate,
-  type Binding, type Dashboard, type Job, type MissingStock, type Payload, type Recipe, type Source, type Template,
+  type Binding, type Dashboard, type Job, type MissingStock, type Payload, type QuantSignal, type Recipe, type Source,
+  type Template,
 } from "./model";
 
 interface ManageViewProps {
@@ -50,6 +51,61 @@ type PreviewState = {
   completeCount?: number;
 };
 
+export function QuantSignalChoices({
+  signals, selectedId, onSelect, loading = false, emptyText, error, onRetry,
+}: {
+  signals: QuantSignal[];
+  selectedId?: string;
+  onSelect?: (signal: QuantSignal) => void;
+  loading?: boolean;
+  emptyText?: string;
+  error?: string | null;
+  onRetry?: () => void;
+}) {
+  if (loading) return <div className="rec-pad" aria-busy="true"><TxSkeleton width="50%" /><TxSkeleton width="90%" /></div>;
+  if (error) {
+    return (
+      <div className="rec-pad">
+        <TxAlert tone="failed" title={t("Failed to load Quant signals")}
+          actions={onRetry ? <TxButton size="sm" onClick={onRetry}>{t("Retry")}</TxButton> : undefined}>
+          {error}
+        </TxAlert>
+      </div>
+    );
+  }
+  if (signals.length === 0) {
+    return <TxSettingsNote>{emptyText ?? t("No Quant signals in this workspace yet. Create a signal in Quant first.")}</TxSettingsNote>;
+  }
+  return (
+    <div className="rec-quant-list" role="listbox" aria-label={t("Quant signals")}>
+      {signals.map(signal => (
+        <button
+          type="button"
+          key={signal.objectId}
+          role="option"
+          aria-selected={selectedId === signal.objectId}
+          className="rec-binding-row rec-quant-choice"
+          data-selected={selectedId === signal.objectId ? "true" : "false"}
+          onClick={() => onSelect?.(signal)}
+        >
+          <span className="rec-binding-copy">
+            <span className="rec-binding-name">{signal.name}</span>
+            <span className="rec-binding-detail">
+              <span className="rec-badge" data-tone="select">{quantModeLabel(signal.mode)}</span>
+              {" · "}
+              {typeof signal.universe === "string"
+                ? poolLabel(signal.universe)
+                : signal.universe.join(", ")}
+              {" · "}
+              {t("Version {version}", { version: signal.version })}
+            </span>
+          </span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function ManageView({
   ctx, dashboard, actionBusy, onToggleBinding, onStartRun, onCancelJob, onSetNotifications,
   onRefreshDashboard, onOpenSnapshotId,
@@ -81,6 +137,19 @@ export function ManageView({
   const previewSeqRef = useRef(0);
   const [manualDateRecipe, setManualDateRecipe] = useState<Recipe | null>(null);
   const [manualDate, setManualDate] = useState("");
+  const [quantOpen, setQuantOpen] = useState(false);
+  const [quantList, setQuantList] = useState<QuantSignal[] | null>(null);
+  const [quantLoading, setQuantLoading] = useState(false);
+  const [quantLoadError, setQuantLoadError] = useState<string | null>(null);
+  const [quantError, setQuantError] = useState<string | null>(null);
+  const [quantObjectId, setQuantObjectId] = useState("");
+  const [quantName, setQuantName] = useState("");
+  const [quantTopN, setQuantTopN] = useState(20);
+  const [quantDirection, setQuantDirection] = useState<"desc" | "asc">("desc");
+  const [quantPreviewDate, setQuantPreviewDate] = useState("");
+  const [quantPreview, setQuantPreview] = useState<PreviewState | null>(null);
+  const [quantBusy, setQuantBusy] = useState(false);
+  const [syncBusyId, setSyncBusyId] = useState<string | null>(null);
 
   const templates: Template[] = useMemo(() => {
     if (dashboard.templates && dashboard.templates.length > 0) return dashboard.templates;
@@ -111,6 +180,113 @@ export function ManageView({
     }
     return binding?.name || t("Imported history binding");
   }, [dashboard.recipes, bindingById, recipeById]);
+
+  const quantSignals: QuantSignal[] = useMemo(
+    () => quantList ?? dashboard.quantSignals ?? [],
+    [quantList, dashboard.quantSignals],
+  );
+
+  const chooseQuantSignal = (signal: QuantSignal) => {
+    setQuantObjectId(signal.objectId);
+    setQuantName(signal.name);
+    setQuantPreview(null);
+    setQuantError(null);
+  };
+
+  const loadQuantSignals = useCallback(async (selectFirst = false) => {
+    setQuantLoading(true);
+    setQuantLoadError(null);
+    try {
+      const response = await api.quantSignals();
+      const items = response.items ?? [];
+      setQuantList(items);
+      if (selectFirst && items.length > 0) {
+        setQuantObjectId(items[0].objectId);
+        setQuantName(items[0].name);
+      }
+    } catch (error) {
+      setQuantLoadError(errorInfo(error).message);
+    } finally {
+      setQuantLoading(false);
+    }
+  }, [api]);
+
+  const openQuantDialog = () => {
+    const existing = dashboard.quantSignals ?? [];
+    setQuantError(null);
+    setQuantLoadError(null);
+    setQuantPreview(null);
+    setQuantPreviewDate(suggestedReplayDate(dashboard));
+    setQuantOpen(true);
+    if (existing.length > 0) {
+      setQuantList(existing);
+      setQuantObjectId(existing[0].objectId);
+      setQuantName(existing[0].name);
+    } else {
+      setQuantList(null);
+      setQuantObjectId("");
+      setQuantName("");
+      void loadQuantSignals(true);
+    }
+  };
+
+  const handleQuantPreview = async () => {
+    const chosen = quantSignals.find(item => item.objectId === quantObjectId);
+    if (!quantObjectId || !chosen) return;
+    setQuantError(null);
+    setQuantBusy(true);
+    try {
+      const result = await api.previewQuant({
+        quantObjectId,
+        name: quantName.trim() || chosen.name,
+        topN: Number(quantTopN),
+        direction: quantDirection,
+        ...(isIsoDate(quantPreviewDate) ? { sessionDate: quantPreviewDate } : {}),
+      });
+      setQuantPreview(result as PreviewState);
+    } catch (error) {
+      setQuantError(errorInfo(error).message);
+    } finally {
+      setQuantBusy(false);
+    }
+  };
+
+  const handleQuantSave = async () => {
+    const name = quantName.trim();
+    if (!quantObjectId) {
+      setQuantError(t("Choose a Quant signal first."));
+      return;
+    }
+    if (!name) {
+      setQuantError(t("Please enter a strategy name."));
+      return;
+    }
+    setQuantError(null);
+    setQuantBusy(true);
+    try {
+      await api.createFromQuant({ quantObjectId, name, topN: Number(quantTopN), direction: quantDirection });
+      setQuantOpen(false);
+      setQuantPreview(null);
+      await onRefreshDashboard();
+    } catch (error) {
+      setQuantError(errorInfo(error).message);
+    } finally {
+      setQuantBusy(false);
+    }
+  };
+
+  const handleQuantSync = async (recipe: Recipe) => {
+    setEditorError(null);
+    setSyncBusyId(recipe.recipeId);
+    try {
+      await api.syncQuant(recipe.recipeId);
+      await onRefreshDashboard();
+    } catch (error) {
+      setEditorError(errorInfo(error).message);
+    } finally {
+      setSyncBusyId(null);
+    }
+  };
 
   const loadSources = useCallback(async () => {
     setSourcesLoading(true);
@@ -313,6 +489,7 @@ export function ManageView({
   }, [dashboard.recipes, dashboard.bindings, bindingById, recipeById]);
 
   const previewRows = preview?.payload?.targets ?? preview?.payload?.ranking?.slice(0, preview?.payload?.targets?.length ? preview.payload.targets.length : 10) ?? [];
+  const quantPreviewRows = quantPreview?.payload?.targets ?? quantPreview?.payload?.ranking?.slice(0, 10) ?? [];
   const previewBase = editingRecipe ?? chosenTemplate as Recipe | undefined;
   const previewRecipe = buildDraftRecipe(previewBase, {
     name: recipeName,
@@ -331,10 +508,16 @@ export function ManageView({
             title={t("My strategies")}
             detail={t("Create from a template, copy, tune the stock pool, window and top count. Built-in strategies stay unchanged.")}
             action={
-              <TxButton size="sm" variant="primary" onClick={openNew}>
-                <TxIcon name="plus" />
-                {t("New strategy")}
-              </TxButton>
+              <>
+                <TxButton size="sm" onClick={openQuantDialog}>
+                  <TxIcon name="plus" />
+                  {t("Add strategy from Quant")}
+                </TxButton>
+                <TxButton size="sm" variant="primary" onClick={openNew}>
+                  <TxIcon name="plus" />
+                  {t("New strategy")}
+                </TxButton>
+              </>
             }
           >
             {dashboard.recipes.length === 0 ? (
@@ -344,21 +527,48 @@ export function ManageView({
               const busy = dashboard.jobs.some(job => job.bindingId === recipe.bindingId && isBusy(job));
               const enabled = binding?.activation === "enabled";
               const verified = Boolean(binding?.verified);
+              const isQuant = recipe.sourceKind === "quant_signal" || recipe.factor.kind === "quant_signal";
+              const quantUpdate = Boolean(recipe.hasUpdate
+                ?? quantSignals.find(signal => signal.boundRecipeId === recipe.recipeId)?.hasUpdate);
+              const quantUniverse = typeof quantSignals.find(signal => signal.objectId === recipe.quant?.objectId)?.universe === "string"
+                ? String(quantSignals.find(signal => signal.objectId === recipe.quant?.objectId)?.universe)
+                : (recipe.quant?.symbols?.join(", ") || recipe.universe.indexSymbol || "—");
               return (
                 <div className="rec-strategy-row" key={recipe.recipeId}>
                   <div className="rec-binding-copy">
                     <div className="rec-binding-name">
                       {recipe.strategyName || shortStrategyName(recipe)}
-                      <span className="rec-badge" data-tone={recipe.custom ? "select" : "muted"}>{recipe.custom ? t("Custom") : t("Built-in")}</span>
-                      {recipe.custom && <span className="rec-sub"> {recipe.customVersion ?? recipe.recipeVersion}</span>}
+                      <span className="rec-badge" data-tone={recipe.custom || isQuant ? "select" : "muted"}>
+                        {isQuant ? t("Quant") : (recipe.custom ? t("Custom") : t("Built-in"))}
+                      </span>
+                      {recipe.custom && !isQuant && <span className="rec-sub"> {recipe.customVersion ?? recipe.recipeVersion}</span>}
+                      {isQuant && <span className="rec-sub"> {recipe.quant?.version != null ? `v${recipe.quant.version}` : recipe.recipeVersion}</span>}
                     </div>
                     <div className="rec-binding-detail">{strategyRationaleText(recipe)}</div>
                     <div className="rec-binding-detail">
-                      {t("Pool")}: {poolLabel(recipe.universe.indexSymbol)} · {t("Window")}: {recipe.factor.lookbackWindow} {t("days")} · {t("Top N")}: {recipe.ranking.topN}
+                      {isQuant ? (
+                        <>
+                          {quantSourceLabel(recipe)} · {t("Universe")}: {quantUniverse} · {t("Top N")}: {recipe.ranking.topN} · {t("Direction")}: {recipe.ranking.direction === "asc" ? t("Lower score first") : t("Higher score first")}
+                        </>
+                      ) : (
+                        <>
+                          {t("Pool")}: {poolLabel(recipe.universe.indexSymbol)} · {t("Window")}: {recipe.factor.lookbackWindow} {t("days")} · {t("Top N")}: {recipe.ranking.topN}
+                        </>
+                      )}
                       {binding ? ` · ${verified ? t("Verified") : t("Not verified")} · ${activationLabel(binding.activation)}` : ` · ${t("Not started")}`}
                     </div>
+                    {isQuant && quantUpdate && (
+                      <div className="rec-binding-detail rec-quant-update">
+                        <span className="rec-badge" data-tone="warn">{t("A newer Quant version is available")}</span>
+                      </div>
+                    )}
                   </div>
                   <div className="rec-action-row">
+                    {isQuant && quantUpdate && (
+                      <TxButton size="sm" loading={syncBusyId === recipe.recipeId} disabled={actionBusy || syncBusyId === recipe.recipeId} onClick={() => void handleQuantSync(recipe)}>
+                        {t("Sync latest version")}
+                      </TxButton>
+                    )}
                     <label className="rec-auto-switch">
                       <span className="rec-meta-label">{t("Auto after close")}</span>
                       <TxSwitch
@@ -732,6 +942,100 @@ export function ManageView({
                 </TxTable>
               </div>
             </div>
+          )}
+        </div>
+      </TxDialog>
+
+      <TxDialog
+        open={quantOpen}
+        onOpenChange={open => { if (!quantBusy) setQuantOpen(open); }}
+        size="wide"
+        title={t("Add strategy from Quant")}
+        footer={
+          <>
+            <TxButton size="sm" variant="quiet" disabled={quantBusy} onClick={() => setQuantOpen(false)}>{t("Cancel")}</TxButton>
+            <TxButton size="sm" disabled={quantBusy || !quantObjectId} loading={quantBusy && quantPreview === null} onClick={() => void handleQuantPreview()}>
+              {t("Trial preview")}
+            </TxButton>
+            <TxButton size="sm" variant="primary" disabled={quantBusy || !quantObjectId} loading={quantBusy} onClick={() => void handleQuantSave()}>
+              {t("Save strategy")}
+            </TxButton>
+          </>
+        }
+      >
+        <div className="rec-editor">
+          <QuantSignalChoices
+            signals={quantSignals}
+            selectedId={quantObjectId}
+            onSelect={chooseQuantSignal}
+            loading={quantLoading}
+            error={quantLoadError}
+            onRetry={() => void loadQuantSignals(true)}
+          />
+          {quantSignals.length === 0 && !quantLoading && !quantLoadError && (
+            <p className="rec-sub">{t("Go to Quant to create a formula, Python, multi-factor or ML signal, then return here.")}</p>
+          )}
+          {quantObjectId && (
+            <>
+              <TxField label={t("Strategy name")}>
+                <TxInput value={quantName} maxLength={80} onChange={event => setQuantName(event.target.value)} />
+              </TxField>
+              <TxField label={t("Preview trading day (optional)")} error={quantPreviewDate === "" || isIsoDate(quantPreviewDate) ? undefined : t("Enter a valid YYYY-MM-DD date.")}>
+                <TxInput type="date" value={quantPreviewDate} onChange={event => setQuantPreviewDate(event.target.value)} />
+              </TxField>
+              <div className="rec-editor-grid">
+                <TxField label={t("Top N")}>
+                  <TxInput type="number" min={1} max={100} value={quantTopN}
+                    onChange={event => setQuantTopN(Number(event.target.value) || 0)} />
+                </TxField>
+                <TxField label={t("Direction")}>
+                  <TxSelect value={quantDirection} onChange={event => setQuantDirection(event.target.value === "asc" ? "asc" : "desc")}>
+                    <option value="desc">{t("Higher score first")}</option>
+                    <option value="asc">{t("Lower score first")}</option>
+                  </TxSelect>
+                </TxField>
+              </div>
+              {quantError && <TxAlert tone="failed" title={t("Cannot save strategy")}>{quantError}</TxAlert>}
+              {quantPreview && quantPreview.status !== "ready" && (
+                <TxAlert tone="watch" title={t("Preview unavailable")}>
+                  {quantPreview.message || (quantPreview.blockingCodes ?? []).join(", ")}
+                </TxAlert>
+              )}
+              {quantPreview && quantPreview.status === "ready" && quantPreview.payload && (
+                <div className="rec-preview">
+                  <div className="rec-meta-strip">
+                    <span className="rec-meta-item">
+                      <span className="rec-meta-label">{t("Trading day")}</span>
+                      <span className="rec-meta-value tx-num">{quantPreview.sessionDate ?? quantPreview.payload.sessionDate ?? "—"}</span>
+                    </span>
+                    {quantPreview.tentative && <span className="rec-badge" data-tone="warn">{t("Tentative preview")}</span>}
+                  </div>
+                  <div className="rec-table-wrap">
+                    <TxTable density="compact">
+                      <thead>
+                        <tr>
+                          <TxTh numeric>{t("Rank")}</TxTh><TxTh>{t("Stock")}</TxTh><TxTh numeric>{t("Match score")}</TxTh>
+                          <TxTh>{t("Why selected")}</TxTh>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {quantPreviewRows.slice(0, 10).map(row => (
+                          <tr key={row.instrumentId}>
+                            <TxTd numeric>{row.rank ?? "—"}</TxTd>
+                            <TxTd className="rec-preview-stock"><span className="rec-code">{row.symbol ?? row.instrumentId}</span> <span className="rec-name">{row.name ?? ""}</span></TxTd>
+                            <TxTd numeric>{matchScoreLabel(row, quantPreview.payload!)}</TxTd>
+                            <TxTd className="rec-sub rec-preview-reason">
+                              {row.matchReason ?? selectionReason(undefined, row)}
+                              {row.rawValue != null ? ` · ${t("Raw score")} ${Number(row.rawValue).toFixed(4)}` : ""}
+                            </TxTd>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </TxTable>
+                  </div>
+                </div>
+              )}
+            </>
           )}
         </div>
       </TxDialog>

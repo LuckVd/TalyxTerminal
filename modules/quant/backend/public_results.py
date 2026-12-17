@@ -94,6 +94,46 @@ class ValidationResult(_Out):
     valid: bool
 
 
+class SignalScoreRow(_Out):
+    instrumentId: str
+    symbol: str
+    name: str | None = None
+    rawScore: float | None = None
+    score: float | None = None
+    eligible: bool = True
+    exclusionCode: str | None = None
+    exclusionReason: str | None = None
+
+
+class SignalScoreMissing(_Out):
+    instrumentId: str | None = None
+    symbol: str | None = None
+    name: str | None = None
+    fields: list[str] = []
+    reasons: list[dict[str, Any]] = []
+    coverageClass: str | None = None
+
+
+class ScoreSignalResult(_Out):
+    objectId: str
+    name: str
+    mode: str
+    version: int
+    projectDigest: str
+    settingsDigest: str
+    sessionDate: str
+    dataCutoffAt: str | None = None
+    calendarId: str
+    timezone: str
+    universe: str | list[str]
+    universeCount: int
+    scoredCount: int
+    excludedCount: int
+    rows: list[SignalScoreRow]
+    missingStocks: list[SignalScoreMissing] = []
+    inputDigest: str
+
+
 # ── Group 2 Outputs ───────────────────────────────────────────────────────────
 
 class RunSummary(_Out):

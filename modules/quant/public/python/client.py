@@ -94,6 +94,10 @@ class QuantClient:
         """Execute one saved code cell in the notebook's Python 3.13 kernel, linked to this task. Returns a task id."""
         return await self.ctx.call("quant.run_cell", input, workspace=workspace)
 
+    async def score_signal(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Read-only daily cross-sectional scores for one Quant Signal on one session date. Forces fill="none" Market reads, truncates the window to the session close and supports all four signal modes; never wr Returns the result."""
+        return await self.ctx.call("quant.score_signal", input, workspace=workspace)
+
     async def start_run(self, input: dict, *, workspace: str | None = None) -> Any:
         """Start a Quant run (single, parameter sweep, walk-forward, or notebook_backtest) and stream compact progress until completion. Returns a task id."""
         return await self.ctx.call("quant.start_run", input, workspace=workspace)

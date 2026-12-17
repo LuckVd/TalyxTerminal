@@ -181,6 +181,7 @@ def _persist_watch_bundle(
     observed_at: str | None = None, held_lease: Lease | None = None, prepared: WatchComputation | None = None,
     forward_evidence: dict[str, Any] | None = None, valid_until_ms: int | None = None,
     allow_tentative: bool = False, next_backfill_at: str | None = None, realtime: bool = True,
+    readiness: ReadinessVerdict | None = None,
 ) -> dict[str, Any]:
     if mode is Mode.FORWARD and (held_lease is None or prepared is None or not forward_evidence):
         raise DomainError(code="forward_evidence_required", message="use run_forward_watch for live observations")
@@ -195,11 +196,13 @@ def _persist_watch_bundle(
         raise DomainError(code="session_date_mismatch", message="bundle sessionDate does not match requested date",
                           details={"bundle": bundle.session_date.isoformat(), "requested": session_date.isoformat()})
 
-    verdict = prepared.readiness if prepared else evaluate_watch_readiness(
-        bundle, recipe,
-        trusted_suspension_sources=trusted_suspension_sources,
-        strict_fact_coverage=strict_fact_coverage,
-        allow_tentative=allow_tentative,
+    verdict = prepared.readiness if prepared else (
+        readiness if readiness is not None else evaluate_watch_readiness(
+            bundle, recipe,
+            trusted_suspension_sources=trusted_suspension_sources,
+            strict_fact_coverage=strict_fact_coverage,
+            allow_tentative=allow_tentative,
+        )
     )
     if not verdict.ready:
         return _record_blocked_attempt(
@@ -283,6 +286,7 @@ def _persist_watch_bundle(
         },
         "exclusionsCount": computation.excluded_count,
         "tentative": bool(verdict.tentative),
+        **({"quant": recipe.quant_public()} if getattr(recipe, "source_kind", "builtin") == "quant_signal" else {}),
     }
 
     if forward_evidence:
@@ -447,6 +451,7 @@ async def run_watch_day_async(
     observed_at: str | None = None,
     progress=None,
     should_cancel=None,
+    quant_provider=None,
 ) -> dict[str, Any]:
     """Async formal daily watch runner over ``MarketWatchSource`` (public ``MarketClient``, ``fill="none"``)."""
     import inspect
@@ -487,6 +492,51 @@ async def run_watch_day_async(
     allow_validation = (mode is not Mode.FORWARD) if explicit_validation is None else explicit_validation
     await check_cancel()
     await emit({"phase": "reading", "done": 0, "total": None, "message": "读取行情数据准备中"})
+    if getattr(resolved, "source_kind", "builtin") == "quant_signal":
+        from .providers.quant_signal import QuantSignalProvider, quant_evaluate
+
+        provider = quant_provider
+        if provider is None and hasattr(source, "score") and hasattr(source, "workspace"):
+            provider = source
+        if provider is None:
+            source_ctx = getattr(source, "ctx", None) or getattr(getattr(source, "client", None), "ctx", None)
+            if source_ctx is not None:
+                provider = QuantSignalProvider(source_ctx, workspace_id)
+        if provider is None:
+            raise DomainError(code="quant_unavailable", message="Quant signal provider is unavailable.")
+        score = await provider.score(resolved, session_date)
+        await check_cancel()
+        await emit({"phase": "validating", "message": "校验 Quant 评分与数据完整性"})  # i18n: ignore
+        bundle, verdict, computation = await asyncio.to_thread(
+            quant_evaluate, resolved, score, allow_tentative=False,
+        )
+        previous = await asyncio.to_thread(
+            store.latest_watch_snapshot_before,
+            workspace_id, binding_id=binding_id, revision=revision, market=resolved.market,
+            channel=Channel.WATCH, mode=mode, before_date=session_date,
+            recipe_id=resolved.recipe_id, recipe_digest=resolved.digest(),
+        )
+        gap_days: list[str] | None = None
+        if previous is not None:
+            prev_day = date.fromisoformat(previous["sessionDate"])
+            try:
+                gap_days = await source.trading_days_between(resolved.calendar_id, prev_day, session_date)
+            except Exception:  # noqa: BLE001
+                gap_days = None
+        await emit({"phase": "computing", "message": "计算全榜排名与匹配分"})
+        result = await asyncio.to_thread(
+            _persist_watch_bundle,
+            store, workspace_id=workspace_id, binding_id=binding_id, revision=revision,
+            session_date=session_date, recipe=resolved, bundle=bundle, mode=mode, actor=actor,
+            lease_ttl_ms=lease_ttl_ms, explicit_validation=allow_validation,
+            trusted_suspension_sources=trusted_suspension_sources,
+            strict_fact_coverage=strict_fact_coverage, gap_days_override=gap_days,
+            observed_at=observed_at,
+            prepared=computation if verdict.ready else None,
+            readiness=verdict,
+        )
+        await emit({"phase": "done", "message": "榜单已写入", "snapshotId": result.get("snapshotId")})
+        return result
     kwargs: dict[str, Any] = {}
     try:
         names = set(inspect.signature(source.collect).parameters)
