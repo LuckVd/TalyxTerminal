@@ -46,9 +46,17 @@ def _load_freeze_panel(services, freeze_id: str, *, adjustment: str = "split_div
         require_clocks(info, bars)
         industry_extra = services.freeze_store.read_extra(freeze_id, "industry")
         shares_extra = services.freeze_store.read_extra(freeze_id, "shares")
+        corporate_actions_extra = services.freeze_store.read_extra(freeze_id, "corporate_actions")
         fx = services.freeze_store.read_extra(freeze_id, "fx")
 
     panel = SignalPanel.from_bars(bars, info, adjustment=adjustment)
+    if isinstance(corporate_actions_extra, dict):
+        by_instrument = corporate_actions_extra.get("byInstrument")
+        if isinstance(by_instrument, dict):
+            panel.corporate_actions = {
+                str(key): [dict(row) for row in (rows or []) if isinstance(row, dict)]
+                for key, rows in by_instrument.items()
+            }
     # Only comparable monetary attributes need a common unit. Formula OHLC
     # remains in the user-selected instrument's original price coordinates.
     codes = [money(inst.get("currency")) for inst in info["instruments"]]

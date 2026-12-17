@@ -297,6 +297,7 @@ class SignalPanel:
         self.venue_ids = venue_ids or [str((by_col.get(c) or {}).get("venueId") or "") for c in self.columns]
         self.asset_classes = asset_classes or [str((by_col.get(c) or {}).get("assetClass") or "") for c in self.columns]
 
+        self.corporate_actions: dict[str, list[dict[str, Any]]] = {}
         self._derived: dict[str, np.ndarray] = {}
         self._cache: dict[Any, Any] = {}
         self.stale_removed: dict[str, int] = {}

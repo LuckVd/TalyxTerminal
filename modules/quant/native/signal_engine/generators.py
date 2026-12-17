@@ -759,6 +759,22 @@ class SignalCodeData:
     @property
     def industry(self) -> pd.DataFrame | None: return self._panel.industry
 
+    @property
+    def corporate_actions(self) -> dict[str, list[dict[str, Any]]]:
+        """Corporate action events per panel column from the frozen ``corporate_actions`` extra."""
+        raw = getattr(self._panel, "corporate_actions", None) or {}
+        instruments = (self._panel.info or {}).get("instruments") or []
+        column_of = {
+            str(item.get("instrumentId")): str(item.get("column") or item.get("displaySymbol")
+                                              or item.get("symbol") or item.get("instrumentId"))
+            for item in instruments if item.get("instrumentId")
+        }
+        out: dict[str, list[dict[str, Any]]] = {}
+        for key, events in raw.items():
+            column = column_of.get(str(key), str(key))
+            out[column] = [dict(event) for event in (events or []) if isinstance(event, dict)]
+        return out
+
     def formula(self, expression: str) -> pd.DataFrame:
         return self._panel.frame(self._panel.formula(expression))
 
