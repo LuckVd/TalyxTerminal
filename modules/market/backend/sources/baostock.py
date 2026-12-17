@@ -512,13 +512,23 @@ class BaostockSource(Source):
         now = now_ns()
         query_from = "1990-01-01"
         if instrument_id:
-            stored = self.market.actions.read(instrument_id)
-            prior = [int(row["exDate"]) for row in stored.get("rows", [])
-                     if row.get("kind") == "factor" and int(row["exDate"]) < start]
-            if prior:
-                query_from = _date_text(max(prior))
+            stored = await in_worker(self.market.actions.read, instrument_id)
+            if stored.get("source") == self.id:
+                prior = [int(row["exDate"]) for row in stored.get("rows", [])
+                         if row.get("kind") == "factor" and int(row["exDate"]) < start]
+                if prior:
+                    query_from = _date_text(max(prior))
         query_until = _date_text(min(max(end, start), now))
         _f, factors = await self.client.query("query_adjust_factor", code, query_from, query_until)
+        if query_from != "1990-01-01" and factors:
+            try:
+                seed_missing = day_ns(factors[0][1]) >= start
+            except (ValueError, TypeError, IndexError):
+                seed_missing = True
+            if seed_missing:
+                # The source did not return the stored prior event that seeds the cumulative-factor chain;
+                # re-query from the beginning so the first new event's multiplier is never silently dropped.
+                _f, factors = await self.client.query("query_adjust_factor", code, "1990-01-01", query_until)
         rows: list[dict] = []
         previous = None
         events = []

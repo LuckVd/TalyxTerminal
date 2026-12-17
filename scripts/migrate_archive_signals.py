@@ -307,9 +307,9 @@ def plan_migration(specs: list[dict[str, Any]], quant_data_dir: Path, workspace_
 class _ScriptCtx:
     """Minimal platform context for the Quant object-store public handlers (no Host needed)."""
 
-    def __init__(self, quant_data_dir: Path, workspace_id: str):
+    def __init__(self, quant_data_dir: Path, workspace_id: str, user_dir: Path | None = None):
         self.data_dir = Path(quant_data_dir)
-        self.user_dir = self.data_dir.parent / "user"
+        self.user_dir = Path(user_dir) if user_dir is not None else self.data_dir.parent / "user"
         self.handlers: dict[str, Any] = {}
         self.events: list[tuple[str, dict[str, Any]]] = []
         self._workspace = workspace_id
@@ -327,15 +327,23 @@ class _ScriptCtx:
         return None
 
 
+def _default_user_dir(quant_data_dir: Path) -> Path:
+    """Where the Host gives Quant its user files; production points at user/module-files/quant."""
+    data_dir = Path(quant_data_dir)
+    if data_dir.resolve() == DEFAULT_QUANT_DATA.resolve():
+        return ROOT / "user" / "module-files" / "quant"
+    return data_dir.parent / "user"
+
+
 async def execute_migration(specs: list[dict[str, Any]], quant_data_dir: Path,
-                            workspace_id: str) -> list[dict[str, Any]]:
+                            workspace_id: str, user_dir: Path | None = None) -> list[dict[str, Any]]:
     from modules.quant.backend import edit_files
     from modules.quant.backend.object_routes import Services, handle_actions
     from modules.quant.backend.work_records import WorkRecords
 
     data_dir = Path(quant_data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
-    ctx = _ScriptCtx(data_dir, workspace_id)
+    ctx = _ScriptCtx(data_dir, workspace_id, user_dir if user_dir is not None else _default_user_dir(data_dir))
     records = WorkRecords(data_dir)
     services = Services(ctx, records)
     handle_actions(ctx, services)
@@ -398,12 +406,13 @@ async def execute_migration(specs: list[dict[str, Any]], quant_data_dir: Path,
 
 
 def migrate(*, archive_dir: Path = DEFAULT_ARCHIVE, quant_data_dir: Path = DEFAULT_QUANT_DATA,
-            workspace_id: str = DEFAULT_WORKSPACE, dry_run: bool = False) -> dict[str, Any]:
+            workspace_id: str = DEFAULT_WORKSPACE, dry_run: bool = False,
+            user_dir: Path | None = None) -> dict[str, Any]:
     specs = load_archive_specs(archive_dir)
     if dry_run:
         items = plan_migration(specs, Path(quant_data_dir), workspace_id)
     else:
-        items = asyncio.run(execute_migration(specs, Path(quant_data_dir), workspace_id))
+        items = asyncio.run(execute_migration(specs, Path(quant_data_dir), workspace_id, user_dir))
     counts: dict[str, int] = {}
     for item in items:
         counts[item["action"]] = counts.get(item["action"], 0) + 1
@@ -412,6 +421,7 @@ def migrate(*, archive_dir: Path = DEFAULT_ARCHIVE, quant_data_dir: Path = DEFAU
         "archive": str(Path(archive_dir)),
         "quantDataDir": str(Path(quant_data_dir)),
         "workspaceId": workspace_id,
+        "userDir": str(Path(user_dir) if user_dir is not None else _default_user_dir(Path(quant_data_dir))),
         "items": items,
         "counts": counts,
     }
@@ -424,11 +434,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--quant-data-dir", type=Path, default=DEFAULT_QUANT_DATA,
                         help="Quant module data directory (default: production store).")
     parser.add_argument("--workspace-id", default=DEFAULT_WORKSPACE, help="Quant workspace id.")
+    parser.add_argument("--user-dir", type=Path, default=None,
+                        help="Quant user-files directory (default: user/module-files/quant for production store).")
     parser.add_argument("--json", action="store_true", help="Print the summary as JSON.")
     args = parser.parse_args(argv)
     try:
         summary = migrate(archive_dir=args.archive, quant_data_dir=args.quant_data_dir,
-                          workspace_id=args.workspace_id, dry_run=args.dry_run)
+                          workspace_id=args.workspace_id, dry_run=args.dry_run, user_dir=args.user_dir)
     except (FileNotFoundError, ValueError) as error:
         if args.json:
             print(json.dumps({"error": str(error)}, ensure_ascii=False))

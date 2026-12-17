@@ -29,6 +29,7 @@ from .insights import instrument_history, resonance
 from .providers.quant_signal import (
     QuantSignalProvider,
     build_quant_recipe,
+    collect_quant_suspension_evidence,
     quant_evaluate,
     reconfigure_quant_recipe,
     sync_quant_recipe,
@@ -1131,7 +1132,11 @@ async def _preview_recipe(desk: Desk, ws: str, recipe: DailyWatchRecipe, request
                 "message": "该交易日尚未收盘或不是交易日。", "payload": None, "sessionDate": day.isoformat()}
     if getattr(recipe, "source_kind", "builtin") == "quant_signal":
         score = await desk.quant_provider(ws).score(recipe, day)
-        bundle, verdict, computation = await asyncio.to_thread(quant_evaluate, recipe, score, allow_tentative=True)
+        suspension_evidence = await collect_quant_suspension_evidence(source, recipe, score, day)
+        bundle, verdict, computation = await asyncio.to_thread(
+            quant_evaluate, recipe, score, allow_tentative=True,
+            suspension_evidence=suspension_evidence,
+        )
         if not verdict.ready:
             return {"status": "blocked", "blockingCodes": list(verdict.blocking_codes),
                     "message": "；".join(str(r.get("message")) for r in verdict.blocking_reasons)[:300],

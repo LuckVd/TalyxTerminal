@@ -2,8 +2,9 @@
 """Market data refresh driven by systemd user timers (no LLM involved).
 
 daily       : active pool — CSI500 + CSI300 current members and the ETF list — incremental bars 1d
-              over the recent 15-day buffer. Market fills only the missing trading dates and its
-              bars:1d job also refreshes the recent actions window once, strictly serially.
+              plus actions over the recent 15-day buffer. Market fills only what is missing and its
+              jobs skip the duplicate bars-triggered actions fill when an explicit actions item is
+              present, so each stock still makes one bars query, strictly serially.
 shares      : active pool — CSI500 + CSI300 current members' missing total shares documents.
 maintenance : weekly / index-rebalance maintenance — active pool full actions review (from
               2018-01-01) plus missing total shares for index members.
@@ -36,7 +37,6 @@ SERIES = os.path.join(ROOT, "data", "store", "modules", "market", "series")
 DAILY_INDEX = ["000905.SH", "000300.SH"]
 DAILY_SYMBOLS = ["510300.SH", "159915.SZ"]
 WEEKLY_INDEX = "ALL.SH"
-BARS_DATA = [{"kind": "bars", "timeframe": "1d"}]
 DATA = [{"kind": "bars", "timeframe": "1d"}, {"kind": "actions"}]
 FULL_ACTIONS_START = "2018-01-01"
 POLL_SECONDS = 20
@@ -166,12 +166,13 @@ def build_requests(mode: str, today: datetime) -> list[tuple[str, dict]]:
     if mode == "daily":
         start = (today - timedelta(days=15)).strftime("%Y-%m-%d")
         # ``at`` selects only the current members: historical rebalance dropouts are not refreshed nightly.
-        # bars:1d alone is enough — Market's bars item refreshes the recent actions window exactly once.
+        # Both kinds must stay in the receipt for Stage 1's forward_ready gate; Market's bars item skips its
+        # implicit fill_actions when the same job carries this explicit actions item, so requests do not double.
         for symbol in DAILY_INDEX:
             requests.append((f"daily[{symbol}] members",
-                             {"index": {"symbol": symbol, "at": day}, "data": BARS_DATA, "start": start}))
+                             {"index": {"symbol": symbol, "at": day}, "data": DATA, "start": start}))
         requests.append((f"daily[{'+'.join(DAILY_SYMBOLS)}] symbols",
-                         {"symbols": DAILY_SYMBOLS, "data": BARS_DATA, "start": start}))
+                         {"symbols": DAILY_SYMBOLS, "data": DATA, "start": start}))
     elif mode == "shares":
         shares_start = f"{today.year - 2}-01-01"
         for symbol in DAILY_INDEX:

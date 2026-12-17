@@ -493,7 +493,11 @@ async def run_watch_day_async(
     await check_cancel()
     await emit({"phase": "reading", "done": 0, "total": None, "message": "读取行情数据准备中"})
     if getattr(resolved, "source_kind", "builtin") == "quant_signal":
-        from .providers.quant_signal import QuantSignalProvider, quant_evaluate
+        from .providers.quant_signal import (
+            QuantSignalProvider,
+            collect_quant_suspension_evidence,
+            quant_evaluate,
+        )
 
         provider = quant_provider
         if provider is None and hasattr(source, "score") and hasattr(source, "workspace"):
@@ -506,9 +510,11 @@ async def run_watch_day_async(
             raise DomainError(code="quant_unavailable", message="Quant signal provider is unavailable.")
         score = await provider.score(resolved, session_date)
         await check_cancel()
+        suspension_evidence = await collect_quant_suspension_evidence(source, resolved, score, session_date)
         await emit({"phase": "validating", "message": "校验 Quant 评分与数据完整性"})  # i18n: ignore
         bundle, verdict, computation = await asyncio.to_thread(
             quant_evaluate, resolved, score, allow_tentative=False,
+            suspension_evidence=suspension_evidence,
         )
         previous = await asyncio.to_thread(
             store.latest_watch_snapshot_before,

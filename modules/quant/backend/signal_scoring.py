@@ -312,7 +312,10 @@ async def score_signal(args: dict[str, Any], services, ctx) -> dict[str, Any]:
                 inst_symbols = {str(inst.get("symbol") or ""), str(inst.get("displaySymbol") or ""), symbol}
                 if iid not in active_ids and not (inst_symbols & active_symbols):
                     continue
-            if not bool(panel.member[row_index, j]):
+                # An active constituent with no bar on the session date has panel.member False because the
+                # frozen membership grid only covers existing bar rows; keep it so it is reported as missing
+                # (and later reclassified as confirmed_suspended when trusted suspension evidence exists).
+            if active_keys is None and not bool(panel.member[row_index, j]):
                 continue
         close_value = _finite_or_none(panel.fields["raw_close"][row_index, j])
         score = _finite_or_none(signal_scores[row_index, j])

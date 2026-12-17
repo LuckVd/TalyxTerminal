@@ -557,6 +557,8 @@ class Research:
         elif kind == "suspensions":
             kept = []
             for row in rows:
+                if at is not None and not (int(row["from"]) <= at <= int(row["until"])):
+                    continue
                 if start is not None and int(row["until"]) < start:
                     continue
                 if end is not None and int(row["from"]) >= end:

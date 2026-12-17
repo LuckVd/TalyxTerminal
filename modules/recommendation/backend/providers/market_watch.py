@@ -319,27 +319,10 @@ class MarketWatchSource:
         # Old queued/interrupted work can be resumed; the replay sample of 120 jobs is insufficient here.
         return await self._read_downloads(complete=True)
 
-    async def _collect_suspensions(self, mapped_ids: list[str], instruments: dict[str, dict[str, Any]],
-                                   bars_map: dict[str, dict[str, Any]], day_iso: str,
-                                   cutoff_iso: str) -> dict[str, dict[str, Any]]:
-        """Read trusted suspension evidence for instruments missing a bar (or showing zero volume) on the session."""
-        suspect: list[str] = []
-        for iid in mapped_ids:
-            if iid not in instruments:
-                continue
-            bars = bars_map.get(iid) or {}
-            dates = bars.get("dates") or []
-            if day_iso not in dates:
-                suspect.append(iid)
-                continue
-            try:
-                index = dates.index(day_iso)
-                volume = (bars.get("volume") or [])[index]
-            except (ValueError, IndexError):
-                suspect.append(iid)
-                continue
-            if not isinstance(volume, (int, float)) or isinstance(volume, bool) or volume != volume or volume <= 0:
-                suspect.append(iid)
+    async def collect_suspensions(self, instrument_ids: list[str], day_iso: str,
+                                  cutoff_iso: str) -> dict[str, dict[str, Any]]:
+        """Read trusted suspension evidence for the given instruments on one session (strictly ``fill="none"``)."""
+        suspect = [str(iid) for iid in dict.fromkeys(instrument_ids) if iid]
         if not suspect:
             return {}
         result = await self._read_research_all({
@@ -386,6 +369,31 @@ class MarketWatchSource:
                 },
             }
         return evidence
+
+    async def _collect_suspensions(self, mapped_ids: list[str], instruments: dict[str, dict[str, Any]],
+                                   bars_map: dict[str, dict[str, Any]], day_iso: str,
+                                   cutoff_iso: str) -> dict[str, dict[str, Any]]:
+        """Read trusted suspension evidence for instruments missing a bar (or showing zero volume) on the session."""
+        suspect: list[str] = []
+        for iid in mapped_ids:
+            if iid not in instruments:
+                continue
+            bars = bars_map.get(iid) or {}
+            dates = bars.get("dates") or []
+            if day_iso not in dates:
+                suspect.append(iid)
+                continue
+            try:
+                index = dates.index(day_iso)
+                volume = (bars.get("volume") or [])[index]
+            except (ValueError, IndexError):
+                suspect.append(iid)
+                continue
+            if not isinstance(volume, (int, float)) or isinstance(volume, bool) or volume != volume or volume <= 0:
+                suspect.append(iid)
+        if not suspect:
+            return {}
+        return await self.collect_suspensions(suspect, day_iso, cutoff_iso)
 
     async def _read_downloads(self, *, complete: bool = False) -> tuple[dict[str, Any], ...]:
         jobs: list[dict[str, Any]] = []

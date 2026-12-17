@@ -155,6 +155,17 @@ def test_baostock_suspended_rows_are_persisted_and_exposed_without_absence_guess
                 "at": "2026-12-10", "asOf": "2026-12-09T15:59:59Z", "fill": "none",
             })
             assert earlier["total"] == 0
+            # ``at`` selects only rows covering that date.
+            at_hit = await market.public.research({
+                "data": "suspensions", "symbols": ["600000.SH"],
+                "at": "2026-12-10", "fill": "none",
+            })
+            assert at_hit["total"] == 1
+            at_miss = await market.public.research({
+                "data": "suspensions", "symbols": ["600000.SH"],
+                "at": "2026-12-05", "fill": "none",
+            })
+            assert at_miss["total"] == 0
 
             # An empty result or a query failure never signs a suspension: only explicit tradestatus=0 rows do.
             async def empty_query(name, *args):

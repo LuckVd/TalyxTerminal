@@ -21,6 +21,7 @@ from talyx_sdk.i18n import t
 from modules.quant.public.python.client import QuantClient
 
 from ..domain import (
+    SUSPENSION_EVIDENCE_SOURCES,
     CoverageClass,
     DomainError,
     Outcome,
@@ -33,6 +34,8 @@ from ..watch_engine import (
     ReadinessVerdict,
     WatchComputation,
     WatchInputBundle,
+    _is_trusted_suspension,
+    _suspension_covers_day,
 )
 
 _QUANT_MODES = frozenset({"formula", "code", "multi_factor", "tabular_ml"})
@@ -446,7 +449,45 @@ def reconfigure_quant_recipe(
     )
 
 
-def quant_evaluate(recipe: DailyWatchRecipe, score: dict[str, Any], *, allow_tentative: bool):
+def quant_suspension_candidates(score: dict[str, Any]) -> list[str]:
+    """Instrument ids in ``missingStocks`` whose missing field includes daily bars."""
+    out: list[str] = []
+    for item in score.get("missingStocks") or []:
+        if not isinstance(item, dict):
+            continue
+        fields = [str(field) for field in (item.get("fields") or [])]
+        if "bars" not in fields:
+            continue
+        iid = str(item.get("instrumentId") or item.get("symbol") or "")
+        if iid and iid not in out:
+            out.append(iid)
+    return out
+
+
+async def collect_quant_suspension_evidence(source: Any, recipe: DailyWatchRecipe,
+                                             score: dict[str, Any], session_date: date) -> dict[str, dict[str, Any]]:
+    """Look up read-only trusted suspension evidence for missing-bar Quant score rows.
+
+    Absence of the capability or any read failure yields ``{}`` so the missing stock stays ``unknown_missing``;
+    never infer a suspension from missing data.
+    """
+    candidates = quant_suspension_candidates(score)
+    if not candidates:
+        return {}
+    collector = getattr(source, "collect_suspensions", None)
+    if not callable(collector):
+        return {}
+    cutoff = str(score.get("dataCutoffAt") or _default_cutoff(session_date, recipe.timezone))
+    try:
+        evidence = await collector(candidates, session_date.isoformat(), cutoff)
+    except Exception:  # noqa: BLE001 - absence/failure of evidence leaves unknown_missing untouched
+        return {}
+    return evidence if isinstance(evidence, dict) else {}
+
+
+def quant_evaluate(recipe: DailyWatchRecipe, score: dict[str, Any], *, allow_tentative: bool,
+                   suspension_evidence: dict[str, dict[str, Any]] | None = None,
+                   trusted_suspension_sources: frozenset[str] = SUSPENSION_EVIDENCE_SOURCES):
     """Turn one ``quant.score_signal`` result into (bundle, verdict, computation-or-None)."""
     session_iso = str(score.get("sessionDate") or "")
     try:
@@ -455,7 +496,27 @@ def quant_evaluate(recipe: DailyWatchRecipe, score: dict[str, Any], *, allow_ten
         raise DomainError(code="quant_signal_invalid",
                           message=t("Quant score_signal returned no valid session date.")) from None
     rows = [row for row in score.get("rows") or [] if isinstance(row, dict)]
-    missing = [item for item in score.get("missingStocks") or [] if isinstance(item, dict)]
+    missing_all = [item for item in score.get("missingStocks") or [] if isinstance(item, dict)]
+    claims = suspension_evidence if isinstance(suspension_evidence, dict) else {}
+    suspended_missing: dict[str, dict[str, Any]] = {}
+    for item in missing_all:
+        fields = [str(field) for field in (item.get("fields") or [])]
+        iid = str(item.get("instrumentId") or item.get("symbol") or "")
+        if "bars" not in fields or not iid:
+            continue
+        evidence = claims.get(iid)
+        if not isinstance(evidence, dict):
+            continue
+        try:
+            trusted = bool(_is_trusted_suspension(evidence, trusted_suspension_sources)
+                           and _suspension_covers_day(evidence, session_iso, recipe.timezone))
+        except (DomainError, KeyError, TypeError, ValueError):
+            trusted = False
+        if trusted:
+            suspended_missing[iid] = evidence
+    suspended_ids = set(suspended_missing)
+    missing = [item for item in missing_all
+               if str(item.get("instrumentId") or item.get("symbol") or "") not in suspended_ids]
     missing_ids = {str(item.get("instrumentId") or item.get("symbol") or "") for item in missing}
     universe_count = int(score.get("universeCount") or len(rows))
     cutoff = str(score.get("dataCutoffAt") or _default_cutoff(session, recipe.timezone))
@@ -526,6 +587,14 @@ def quant_evaluate(recipe: DailyWatchRecipe, score: dict[str, Any], *, allow_ten
             records.append(InstrumentGateRecord(instrument_id=iid, symbol=symbol, name=name,
                                                 coverage_class=CoverageClass.VALID,
                                                 exclusion_code=None, reason=None, evidence={}))
+        elif iid in suspended_ids:
+            records.append(InstrumentGateRecord(
+                instrument_id=iid, symbol=symbol, name=name,
+                coverage_class=CoverageClass.CONFIRMED_SUSPENDED,
+                exclusion_code="confirmed_suspended",
+                reason=t("Confirmed suspended"),
+                evidence={"suspension": suspended_missing[iid]["evidence"], "rawScore": row.get("rawScore")},
+            ))
         elif iid in missing_ids or (code and str(code).startswith("missing")):
             records.append(InstrumentGateRecord(instrument_id=iid, symbol=symbol, name=name,
                                                 coverage_class=CoverageClass.UNKNOWN_MISSING,
@@ -538,11 +607,21 @@ def quant_evaluate(recipe: DailyWatchRecipe, score: dict[str, Any], *, allow_ten
                                                 coverage_class=cls,
                                                 exclusion_code=str(code or "excluded"),
                                                 reason=reason, evidence={"rawScore": row.get("rawScore")}))
-    for item in missing:
+    for item in missing_all:
         iid = str(item.get("instrumentId") or item.get("symbol") or "")
         if any(rec.instrument_id == iid for rec in records):
             continue
         symbol = str(item.get("symbol") or iid)
+        if iid in suspended_ids:
+            records.append(InstrumentGateRecord(
+                instrument_id=iid or None, symbol=symbol, name=item.get("name"),
+                coverage_class=CoverageClass.CONFIRMED_SUSPENDED,
+                exclusion_code="confirmed_suspended",
+                reason=t("Confirmed suspended"),
+                evidence={"suspension": suspended_missing[iid]["evidence"],
+                          "fields": item.get("fields") or []},
+            ))
+            continue
         records.append(InstrumentGateRecord(instrument_id=iid or None, symbol=symbol, name=item.get("name"),
                                             coverage_class=CoverageClass.UNKNOWN_MISSING,
                                             exclusion_code="missing_bar_on_session",
@@ -559,6 +638,12 @@ def quant_evaluate(recipe: DailyWatchRecipe, score: dict[str, Any], *, allow_ten
     evidence_status = "tentative" if tentative else ("verified" if ready else "blocked")
     status = "tentative" if tentative else ("passed" if ready else "blocked")
     complete_count = max(0, universe_count - missing_count)
+    coverage_summary = {
+        "valid": scored_count, "confirmed_suspended": len(suspended_ids),
+        "insufficient_history": sum(1 for r in records if r.coverage_class is CoverageClass.INSUFFICIENT_HISTORY),
+        "not_applicable": sum(1 for r in records if r.coverage_class is CoverageClass.NOT_APPLICABLE),
+        "unknown_missing": unknown_count, "invalid": 0,
+    }
     data_quality = {
         "status": status,
         "tentative": tentative,
@@ -570,6 +655,7 @@ def quant_evaluate(recipe: DailyWatchRecipe, score: dict[str, Any], *, allow_ten
         "missingStocks": missing,
         "explainableExcludedCount": explainable,
         "unknownMissingCount": unknown_count,
+        "coverageByClass": coverage_summary,
         "invalidCount": 0,
         "calendarId": bundle.calendar_id,
         "calendarEvidence": "verified",
@@ -595,12 +681,7 @@ def quant_evaluate(recipe: DailyWatchRecipe, score: dict[str, Any], *, allow_ten
         blocking_reasons=tuple(blocking),
         blocking_codes=blocking_codes,
         records=tuple(records),
-        coverage_summary={
-            "valid": scored_count, "confirmed_suspended": 0,
-            "insufficient_history": sum(1 for r in records if r.coverage_class is CoverageClass.INSUFFICIENT_HISTORY),
-            "not_applicable": sum(1 for r in records if r.coverage_class is CoverageClass.NOT_APPLICABLE),
-            "unknown_missing": unknown_count, "invalid": 0,
-        },
+        coverage_summary=coverage_summary,
         evidence_status=evidence_status,
         data_quality=data_quality,
         window_dates=(session_iso,),
@@ -646,20 +727,50 @@ def quant_evaluate(recipe: DailyWatchRecipe, score: dict[str, Any], *, allow_ten
             "reasonCodes": [],
         })
     top_list = ranking[:recipe.top_n]
-    exclusions = [
-        {
-            "instrumentId": str(row.get("instrumentId") or row.get("symbol") or ""),
-            "symbol": str(row.get("symbol") or row.get("instrumentId") or ""),
-            "name": row.get("name"),
-            "coverageClass": CoverageClass.NOT_APPLICABLE.value
-            if str(row.get("exclusionCode") or "") not in {"new_listing", "insufficient_history"}
-            else CoverageClass.INSUFFICIENT_HISTORY.value,
-            "exclusionCode": row.get("exclusionCode") or "excluded",
-            "reason": row.get("exclusionReason"),
-            "evidence": {"rawScore": row.get("rawScore")},
-        }
-        for row in rows if not (row.get("eligible", True) and _score_of(row) is not None)
-    ]
+    exclusions: list[dict[str, Any]] = []
+    seen_excluded: set[str] = set()
+    for row in rows:
+        if row.get("eligible", True) and _score_of(row) is not None:
+            continue
+        iid = str(row.get("instrumentId") or row.get("symbol") or "")
+        seen_excluded.add(iid)
+        if iid in suspended_ids:
+            exclusions.append({
+                "instrumentId": iid,
+                "symbol": str(row.get("symbol") or iid),
+                "name": row.get("name"),
+                "coverageClass": CoverageClass.CONFIRMED_SUSPENDED.value,
+                "exclusionCode": "confirmed_suspended",
+                "reason": t("Confirmed suspended"),
+                "evidence": {"suspension": suspended_missing[iid]["evidence"],
+                             "rawScore": row.get("rawScore")},
+            })
+        else:
+            exclusions.append({
+                "instrumentId": iid,
+                "symbol": str(row.get("symbol") or iid),
+                "name": row.get("name"),
+                "coverageClass": CoverageClass.NOT_APPLICABLE.value
+                if str(row.get("exclusionCode") or "") not in {"new_listing", "insufficient_history"}
+                else CoverageClass.INSUFFICIENT_HISTORY.value,
+                "exclusionCode": row.get("exclusionCode") or "excluded",
+                "reason": row.get("exclusionReason"),
+                "evidence": {"rawScore": row.get("rawScore")},
+            })
+    for iid, evidence in suspended_missing.items():
+        if iid in seen_excluded:
+            continue
+        item = next((entry for entry in missing_all
+                     if str(entry.get("instrumentId") or entry.get("symbol") or "") == iid), {})
+        exclusions.append({
+            "instrumentId": iid,
+            "symbol": str(item.get("symbol") or iid),
+            "name": item.get("name"),
+            "coverageClass": CoverageClass.CONFIRMED_SUSPENDED.value,
+            "exclusionCode": "confirmed_suspended",
+            "reason": t("Confirmed suspended"),
+            "evidence": {"suspension": evidence["evidence"]},
+        })
     exclusions.sort(key=lambda item: (str(item.get("symbol") or ""), str(item.get("instrumentId") or "")))
     outcome = Outcome.SELECTED if ranking else Outcome.EMPTY
     computation = WatchComputation(

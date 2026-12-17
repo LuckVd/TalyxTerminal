@@ -13,12 +13,16 @@ import numpy as np
 from fastapi.testclient import TestClient
 
 from modules.market.backend import calendars
+from modules.market.backend.common import DAY_NS
+from modules.market.backend.sources.baostock import BaostockSource, day_ns
+from modules.market.backend.sources.base import Target
 from modules.market.backend.store import SeriesKey
 from modules.quant.backend.object_routes import Services, handle_actions
 from modules.quant.backend.work_records import WorkRecords
 from modules.recommendation.backend import desk as desk_module
 from modules.recommendation.backend.desk import Desk
 from modules.recommendation.backend.desk_store import DeskStore
+from modules.recommendation.backend.providers.market_watch import MarketWatchSource
 from modules.recommendation.backend.providers.quant_signal import QuantSignalProvider
 from tests.unit.recommendation_fakes import WORKSPACE, FakeClock
 from tests.unit.test_quant_b3_ui_projections import _LocalCtx
@@ -67,7 +71,8 @@ def _session_days() -> list[str]:
     return sorted(str(row["date"]) for row in rows)
 
 
-def _seed_series(local: LocalMarket, inst, times: np.ndarray, closes: np.ndarray) -> None:
+def _seed_series(local: LocalMarket, inst, times: np.ndarray, closes: np.ndarray,
+                 fetched_until: int | None = None) -> None:
     series = ohlcv_series(inst, "1d", adjustment="raw")
     key = SeriesKey(inst.instrumentId, "ohlcv", "last", series.sessionScope, "1d")
     close_time = calendars.session_closes("XSHG", calendars.trading_day("XSHG", times))
@@ -76,16 +81,18 @@ def _seed_series(local: LocalMarket, inst, times: np.ndarray, closes: np.ndarray
         key,
         {"time": np.asarray(times, dtype=np.int64), "close_time": close_time,
          **values, "volume": np.full(len(times), 1000.0)},
-        fetched=[(int(times[0]), int(close_time[-1]))],
+        fetched=[(int(times[0]), int(fetched_until if fetched_until is not None else close_time[-1]))],
         source="baostock",
     )
 
 
-def _seed_market(local: LocalMarket) -> tuple[list[tuple[object, str]], str]:
+def _seed_market(local: LocalMarket, *, suspend_index: int | None = None) -> tuple[list[tuple[object, str]], str]:
     days = _session_days()
     session_index = days.index(SESSION_ISO)
     seeded_days = days[: session_index + 1]
     times = calendars.local_midnight("XSHG", np.array(seeded_days, dtype="datetime64[D]"))
+    session_close = int(calendars.session_closes(
+        "XSHG", calendars.trading_day("XSHG", np.array([np.datetime64(SESSION_ISO, "D")])))[0])
     listed_from = int(times[0])
     stocks = []
     for i in range(N_STOCKS):
@@ -98,7 +105,12 @@ def _seed_market(local: LocalMarket) -> tuple[list[tuple[object, str]], str]:
         base = 10.0 + i * 2.0
         drift = np.arange(len(times), dtype=float) * (0.01 + 0.002 * i)
         wave = np.sin(np.arange(len(times), dtype=float) / (5 + i)) * (0.15 + 0.05 * i)
-        _seed_series(local, index, times, base + drift + wave)
+        closes = base + drift + wave
+        if i == suspend_index:
+            # Missing bar on the session day; the fetch span still covers it (Baostock returned tradestatus=0).
+            _seed_series(local, index, times[:-1], closes[:-1], fetched_until=session_close)
+        else:
+            _seed_series(local, index, times, closes)
         local.market.actions.write(
             index.instrumentId, [], start=int(times[0]),
             end=int(calendars.local_midnight("XSHG", np.asarray([np.datetime64(days[session_index + 1], "D")]))[0]),
@@ -163,7 +175,9 @@ def _archive_metadata_digest() -> str:
 
 def test_migration_dry_run_is_read_only_and_execute_is_idempotent(tmp_path):
     script = _load_script()
+    assert script._default_user_dir(ROOT / "data/store/modules/quant") == ROOT / "user/module-files/quant"
     quant_dir = tmp_path / "quant-store"
+    assert script._default_user_dir(quant_dir) == tmp_path / "user"
     before = _archive_metadata_digest()
     dry = script.migrate(archive_dir=ARCHIVE, quant_data_dir=quant_dir, workspace_id=WORKSPACE, dry_run=True)
     assert dry["dryRun"] is True
@@ -313,3 +327,222 @@ def datetime_from_iso(text: str):
     from zoneinfo import ZoneInfo
 
     return datetime.fromisoformat(text + "T15:30:00").replace(tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(UTC)
+
+
+class _HybridForwardSource(_FakeForwardSource):
+    """Fake forward receipts/calendar plus the real MarketWatchSource suspension reader."""
+
+    def __init__(self, *, suspension_reader: MarketWatchSource, **kwargs):
+        super().__init__(**kwargs)
+        self._suspension_reader = suspension_reader
+
+    async def collect_suspensions(self, instrument_ids, day_iso, cutoff_iso):
+        return await self._suspension_reader.collect_suspensions(instrument_ids, day_iso, cutoff_iso)
+
+
+def test_migrated_quant_signal_reclassifies_trusted_baostock_suspension_in_replay_and_forward(tmp_path):
+    script = _load_script()
+    quant_dir = tmp_path / "quant-store"
+    migrated = script.migrate(archive_dir=ARCHIVE, quant_data_dir=quant_dir, workspace_id=WORKSPACE, dry_run=False)
+    lowvol_id = next(item["objectId"] for item in migrated["items"] if item["key"] == "lowvol")
+    local = LocalMarket(tmp_path / "market")
+    stocks, _next_day = _seed_market(local, suspend_index=0)
+    suspended_inst, suspended_symbol = stocks[0]
+    ctx = _UnifiedCtx(tmp_path / "ctx", local, quant_dir, workspace_id=WORKSPACE)
+    records = WorkRecords(quant_dir)
+    services = Services(ctx, records)
+    handle_actions(ctx, services)
+    try:
+        # Baostock explicitly reports tradestatus="0" for the suspended constituent on the session date.
+        baostock = BaostockSource(local.market)
+
+        async def suspended_query(name, *args):
+            assert name == "query_history_k_data_plus"
+            return (
+                ["date", "open", "high", "low", "close", "volume", "amount", "tradestatus"],
+                [[SESSION_ISO, "", "", "", "", "0", "", "0"]],
+            )
+
+        baostock.client.query = suspended_query  # type: ignore[method-assign]
+        suspended_record = local.market.identity.record(suspended_inst.instrumentId)
+        asyncio.run(baostock.history(
+            "baostock", Target(suspended_record, []), "bars", "1d", "last",
+            day_ns(SESSION_ISO), day_ns(SESSION_ISO) + DAY_NS,
+        ))
+        assert local.market.research.stored(suspended_inst.instrumentId, "suspensions") is not None
+
+        score = asyncio.run(ctx.call("quant.score_signal", {"objectId": lowvol_id, "sessionDate": SESSION_ISO}))
+        assert [item["symbol"] for item in score["missingStocks"]] == [suspended_symbol]
+        assert "bars" in score["missingStocks"][0]["fields"]
+        assert score["scoredCount"] == N_STOCKS - 1
+
+        all_days = _session_days()
+        clock = FakeClock(int(datetime_from_iso(SESSION_ISO).timestamp() * 1000))
+        store = DeskStore(tmp_path / "desk.sqlite3", now=clock)
+        store.open_desk()
+        suspension_reader = MarketWatchSource(ctx, workspace=WORKSPACE)
+        source = _HybridForwardSource(suspension_reader=suspension_reader,
+                                      sessions=_calendar_sessions_for(all_days), downloads=[])
+        provider = QuantSignalProvider(ctx, WORKSPACE)
+        desk = Desk(None, store)
+        desk.source = lambda _ws: source  # type: ignore[assignment]
+        desk.quant_provider = lambda _ws: provider  # type: ignore[assignment]
+        app = desk_module.routes(desk)
+        client = TestClient(app)
+        headers = {"x-talyx-workspace": WORKSPACE}
+        try:
+            created = client.post("/recipes/from-quant", headers=headers, json={
+                "quantObjectId": lowvol_id, "name": "停牌验证 中证500低波动", "topN": 3, "direction": "desc",
+            })
+            assert created.status_code == 200, created.text
+            recipe = created.json()
+            rid, binding = recipe["recipeId"], recipe["bindingId"]
+
+            preview = client.post("/recipes/preview", headers=headers, json={
+                "quantObjectId": lowvol_id, "name": "停牌预览 中证500低波动",
+                "topN": 3, "direction": "desc", "sessionDate": SESSION_ISO,
+            })
+            assert preview.status_code == 200, preview.text
+            preview_body = preview.json()
+            assert preview_body["status"] == "ready", preview_body
+            assert preview_body["tentative"] is False and preview_body["missingStocks"] == []
+            preview_exclusions = {item["symbol"]: item for item in preview_body["payload"]["exclusions"]}
+            assert preview_exclusions[suspended_symbol]["coverageClass"] == "confirmed_suspended"
+
+            replay = client.post("/runs", headers=headers, json={
+                "recipeId": rid, "mode": "replay", "requestId": "req-replay-suspended",
+                "sessionDate": SESSION_ISO,
+            })
+            assert replay.status_code == 200, replay.text
+            claimed = store.claim()
+            assert claimed is not None
+            asyncio.run(desk.execute(*claimed))
+            replay_job = store.job(WORKSPACE, claimed[1]["id"])
+            assert replay_job["state"] == "succeeded", replay_job
+            replay_snap = store.get_snapshot(WORKSPACE, replay_job["result"]["snapshotId"])
+            replay_payload = replay_snap["payload"]
+            assert replay_payload["tentative"] is False
+            assert replay_payload["outcome"] == "selected"
+            assert replay_payload["completeCount"] == N_STOCKS
+            assert len(replay_payload["targets"]) == 3
+            replay_exclusions = {item["symbol"]: item for item in replay_payload["exclusions"]}
+            assert replay_exclusions[suspended_symbol]["coverageClass"] == "confirmed_suspended"
+            assert replay_exclusions[suspended_symbol]["exclusionCode"] == "confirmed_suspended"
+            assert replay_payload["dataQuality"]["unknownMissingCount"] == 0
+            assert replay_payload["dataQuality"]["coverageByClass"]["confirmed_suspended"] == 1
+            assert replay_payload["dataQuality"]["missingStocks"] == []
+
+            enabled = client.post(f"/bindings/{binding}/enable", headers=headers, json={"revision": 1})
+            assert enabled.status_code == 200, enabled.text
+            forward = client.post("/runs", headers=headers, json={
+                "recipeId": rid, "mode": "forward", "requestId": "req-forward-suspended",
+                "sessionDate": SESSION_ISO,
+            })
+            assert forward.status_code == 200, forward.text
+            claimed = store.claim()
+            assert claimed is not None
+            asyncio.run(desk.execute(*claimed))
+            forward_job = store.job(WORKSPACE, claimed[1]["id"])
+            assert forward_job["state"] == "succeeded", forward_job
+            assert forward_job["result"]["tentative"] is False
+            forward_snap = store.get_snapshot(WORKSPACE, forward_job["result"]["snapshotId"])
+            forward_payload = forward_snap["payload"]
+            assert forward_payload["tentative"] is False and forward_payload["outcome"] == "selected"
+            assert forward_payload["completeCount"] == N_STOCKS
+            forward_exclusions = {item["symbol"]: item for item in forward_payload["exclusions"]}
+            assert forward_exclusions[suspended_symbol]["coverageClass"] == "confirmed_suspended"
+            assert forward_payload["dataQuality"]["missingStocks"] == []
+            assert forward_payload["dataQuality"]["unknownMissingCount"] == 0
+            assert store.get_backfill(WORKSPACE, binding, 1, SESSION_ISO) is None
+        finally:
+            store.close()
+    finally:
+        asyncio.run(services.close())
+        records.close()
+        asyncio.run(local.market.close())
+
+
+def test_quant_evaluate_suspension_evidence_is_trusted_and_never_guessed():
+    from modules.recommendation.backend.providers.quant_signal import (
+        build_quant_recipe,
+        collect_quant_suspension_evidence,
+        quant_evaluate,
+    )
+
+    info = {
+        "objectId": "sig_susp_unit", "name": "Suspended unit", "mode": "formula", "version": 1,
+        "projectDigest": "a" * 64, "formula": "CSRank($close)", "codeSource": None,
+        "entry": "signal.py", "settingsDigest": "b" * 64,
+        "settings": {
+            "mode": "formula", "formula": "CSRank($close)",
+            "data": {"symbols": ["600000.SH", "600001.SH", "600002.SH"]},
+            "run": {"filters": {"halted": True, "newListingDays": 60}}, "params": {},
+        },
+    }
+    recipe = build_quant_recipe(info, name="Suspended unit", top_n=2, direction="desc")
+    rows = [
+        {"instrumentId": "vi2_a", "symbol": "600000.SH", "name": "A", "rawScore": 2.0, "score": 2.0,
+         "eligible": True, "exclusionCode": None, "exclusionReason": None},
+        {"instrumentId": "vi2_b", "symbol": "600001.SH", "name": "B", "rawScore": 1.0, "score": 1.0,
+         "eligible": True, "exclusionCode": None, "exclusionReason": None},
+        {"instrumentId": "vi2_c", "symbol": "600002.SH", "name": "C", "rawScore": None, "score": None,
+         "eligible": False, "exclusionCode": "missing_bar_on_session", "exclusionReason": "No local bar."},
+    ]
+    score = {
+        "objectId": "sig_susp_unit", "sessionDate": "2026-12-15",
+        "dataCutoffAt": "2026-12-15T15:00:00+08:00", "calendarId": "XSHG",
+        "timezone": "Asia/Shanghai", "universeCount": 200, "rows": rows,
+        "missingStocks": [{"instrumentId": "vi2_c", "symbol": "600002.SH", "name": "C",
+                           "fields": ["bars"], "coverageClass": "unknown_missing"}],
+        "inputDigest": "in", "version": 1, "projectDigest": "a" * 64, "mode": "formula",
+    }
+    trusted = {"suspended": True, "evidence": {
+        "source": "baostock", "from": "2026-12-15", "to": "2026-12-15",
+        "receipt": {"sourceId": "baostock", "revision": 1, "fetchedAt": "2026-12-15T10:00:00Z"},
+    }}
+    untrusted = {"suspended": True, "evidence": {
+        "source": "absence_guess", "from": "2026-12-15", "to": "2026-12-15", "receipt": "fake",
+    }}
+    other_day = {"suspended": True, "evidence": {
+        "source": "baostock", "from": "2026-12-14", "to": "2026-12-14",
+        "receipt": {"sourceId": "baostock", "revision": 1, "fetchedAt": "2026-12-14T10:00:00Z"},
+    }}
+
+    _bundle, verdict, comp = quant_evaluate(recipe, score, allow_tentative=False)
+    assert verdict.ready is False and comp is None
+    assert verdict.unknown_missing_count == 1 and len(verdict.missing_stocks) == 1
+    _bundle, tentative_verdict, tentative_comp = quant_evaluate(recipe, score, allow_tentative=True)
+    assert tentative_verdict.tentative is True and tentative_comp is not None
+    assert len(tentative_verdict.missing_stocks) == 1
+
+    for evidence in (untrusted, other_day):
+        _bundle, rejected, rejected_comp = quant_evaluate(
+            recipe, score, allow_tentative=False, suspension_evidence={"vi2_c": evidence},
+        )
+        assert rejected.ready is False and rejected_comp is None
+        assert rejected.unknown_missing_count == 1
+        assert rejected.coverage_summary["confirmed_suspended"] == 0
+
+    _bundle, verdict_ok, comp_ok = quant_evaluate(
+        recipe, score, allow_tentative=False, suspension_evidence={"vi2_c": trusted},
+    )
+    assert verdict_ok.ready is True and verdict_ok.tentative is False and comp_ok is not None
+    assert verdict_ok.missing_stocks == () and verdict_ok.unknown_missing_count == 0
+    assert verdict_ok.coverage_summary["confirmed_suspended"] == 1
+    assert [record.coverage_class.value for record in verdict_ok.records if record.instrument_id == "vi2_c"] == [
+        "confirmed_suspended"
+    ]
+    assert {item["symbol"]: item["coverageClass"] for item in comp_ok.exclusions} == {
+        "600002.SH": "confirmed_suspended"
+    }
+
+    class _BrokenSource:
+        workspace = WORKSPACE
+
+        async def collect_suspensions(self, *_args):
+            raise RuntimeError("suspension read unavailable")
+
+    assert asyncio.run(collect_quant_suspension_evidence(_BrokenSource(), recipe, score,
+                                                        date(2026, 12, 15))) == {}
+    # A source without the capability (older/fake sources) also yields no guessed suspension evidence.
+    assert asyncio.run(collect_quant_suspension_evidence(object(), recipe, score, date(2026, 12, 15))) == {}

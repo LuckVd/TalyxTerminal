@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,7 +11,13 @@ from modules.market.backend.app import Market
 from modules.market.backend.jobs import Job, Jobs
 from modules.market.backend.sources.baostock import BaostockSource, day_ns
 from modules.market.backend.sources.base import Target
+from modules.recommendation.backend.forward import forward_ready
 from tests.fixtures.market.replay import ReplayEgress
+from tests.unit.test_recommendation_forward import (
+    _calendar_sessions_for,
+    _FakeForwardSource,
+    _sh_ns,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -65,14 +71,17 @@ def test_jobs_fill_item_skips_implicit_actions_when_explicit_actions_item_exists
     data = _FakeData()
 
     class _Research:
-        def __init__(self):
+        def __init__(self, fake_data):
+            self.data = fake_data
             self.calls = []
 
         async def fetch(self, instrument, kind, start, end, environment, *, include_previous_shares=False):
             self.calls.append((instrument["instrumentId"], kind["kind"], start, end))
+            if kind["kind"] == "actions":
+                await self.data.fill_actions(None, start, end, None, environment)
             return 0
 
-    market = SimpleNamespace(data=data, research=_Research())
+    market = SimpleNamespace(data=data, research=_Research(data))
     jobs = object.__new__(Jobs)
     jobs.market = market
     jobs._record_rate = lambda *_args: None
@@ -88,11 +97,12 @@ def test_jobs_fill_item_skips_implicit_actions_when_explicit_actions_item_exists
 
     data = _FakeData()
     market.data = data
+    market.research = _Research(data)
     both = _job([_bars_item(), _actions_item()])
     asyncio.run(jobs.fill_item(both, both.record["items"][0]))
     assert data.fill_calls == 1 and data.actions_calls == 0  # bars item left actions to the explicit item
     asyncio.run(jobs.fill_item(both, both.record["items"][1]))
-    assert data.fill_calls == 1 and data.actions_calls == 0
+    assert data.fill_calls == 1 and data.actions_calls == 1  # one bars fill + one explicit actions fill, zero duplicates
     assert market.research.calls == [("vi2_inst", "actions", None, None)]
 
 
@@ -181,6 +191,60 @@ def test_baostock_actions_incremental_query_starts_from_last_stored_factor(tmp_p
             await source.history("baostock", Target(record2, []), "actions", None, "last", start, end)
             first_adjust = [args for name, args in calls if name == "query_adjust_factor"]
             assert first_adjust[0][1] == "1990-01-01"
+
+            # Stored actions from another source never seed this source's incremental query.
+            seed = [{"exDate": str(prior_day), "kind": "factor", "ratio": "1",
+                     "dividendFactor": "0.99", "basis": "source", "knownAt": str(prior_day)}]
+            market.actions.write(iid2, seed, start=day_ns("2020-01-01"), end=day_ns("2026-06-02"),
+                                 source="tushare", revision=2)
+            calls.clear()
+            await source.history("baostock", Target(record2, []), "actions", None, "last", start, end)
+            other_source_adjust = [args for name, args in calls if name == "query_adjust_factor"]
+            assert len(other_source_adjust) == 1 and other_source_adjust[0][1] == "1990-01-01"
+
+            # A non-1990 incremental query that omits the seed row must automatically fall back to a full query.
+            iid3 = market.identity.upsert_listings(
+                "CN", [{"code": "600002.SH", "name": "白云机场", "assetClass": "equity", "calendarId": "XSHG"}],
+                source="baostock",
+            )[0]
+            record3 = market.identity.record(iid3)
+            market.actions.write(iid3, seed, start=day_ns("2020-01-01"), end=day_ns("2026-06-02"),
+                                 source="baostock", revision=1)
+            calls.clear()
+            fallback_calls: list[tuple] = []
+
+            async def fallback_query(name, *args):
+                calls.append((name, args))
+                if name == "query_adjust_factor":
+                    fallback_calls.append(args)
+                    if len(fallback_calls) == 1:
+                        return (
+                            ["code", "dividOperateDate", "foreAdjustFactor", "backAdjustFactor", "adjustFactor"],
+                            [["sh.600002", "2026-12-15", "0.9", "2.5", "2.5"]],
+                        )
+                    return (
+                        ["code", "dividOperateDate", "foreAdjustFactor", "backAdjustFactor", "adjustFactor"],
+                        [
+                            ["sh.600002", "2026-06-01", "0.9", "2.0", "2.0"],
+                            ["sh.600002", "2026-12-15", "0.9", "2.5", "2.5"],
+                        ],
+                    )
+                if name == "query_dividend_data":
+                    return (
+                        ["code", "dividPreNoticeDate", "dividAgmPumDate", "dividPlanAnnounceDate",
+                         "dividPlanDate", "dividRegistDate", "dividOperateDate", "dividPayDate",
+                         "dividStockMarketDate", "dividCashPsBeforeTax", "dividCashPsAfterTax",
+                         "dividStocksPs", "dividCashStock", "dividReserveToStockPs"],
+                        [],
+                    )
+                raise AssertionError(name)
+
+            source.client.query = fallback_query  # type: ignore[method-assign]
+            history3 = await source.history("baostock", Target(record3, []), "actions", None, "last", start, end)
+            assert [args[1] for args in fallback_calls] == ["2026-06-01", "1990-01-01"]
+            factor3 = [row for row in history3.extra["actions"] if row["kind"] == "factor"]
+            assert [row["exDate"] for row in factor3] == [str(start)]
+            assert factor3[0]["dividendFactor"] == "0.8"
         finally:
             await market.close()
 
@@ -197,7 +261,7 @@ def test_market_daily_update_script_daily_is_serial_incremental_and_bounded():
         "daily[510300.SH+159915.SZ] symbols",
     ]
     for _, request in daily:
-        assert request["data"] == [{"kind": "bars", "timeframe": "1d"}]  # bars job refreshes recent actions once
+        assert request["data"] == script.DATA == [{"kind": "bars", "timeframe": "1d"}, {"kind": "actions"}]
         assert request["start"] == "2026-12-02"
     for name, request in daily[:2]:
         assert request["index"] == {"symbol": name[6:15], "at": "2026-12-17"}  # current members at today's date
@@ -251,3 +315,31 @@ def test_market_daily_update_run_batch_is_strictly_serial(monkeypatch):
     assert ok is True
     assert peak == 1  # zero overlap: Baostock is strictly serial
     assert calls == ["step-0", "step-1", "step-2", "step-3"]
+
+
+def test_market_daily_update_daily_receipt_is_accepted_by_forward_ready():
+    script = _load_script()
+    today = datetime(2026, 12, 17, 18, 30, tzinfo=script.TZ)
+    daily = script.build_requests("daily", today)
+    name, request = daily[0]
+    assert name == "daily[000905.SH] members"
+    session = date(2026, 12, 17)
+    target = {
+        "index": {"symbol": request["index"]["symbol"], "venueId": "CN"},
+        "membersFrom": str(_sh_ns(2026, 12, 17, 0, 0, 0)),
+        "membersUntil": str(_sh_ns(2026, 12, 18, 0, 0, 0)),
+    }
+    job = {
+        "jobId": "job_daily_completed",
+        "state": "completed",
+        "createdAt": str(_sh_ns(2026, 12, 17, 20, 0, 0)),
+        "request": {"targets": [target], "kinds": request["data"], "start": request["start"],
+                    "environment": "production"},
+        "done": 500, "total": 500, "failed": 0, "rows": 1000, "bytes": 1000,
+        "interruption": None, "waitingFor": None,
+    }
+    source = _FakeForwardSource(sessions=_calendar_sessions_for(["2026-12-17"]), downloads=[job])
+    ready = asyncio.run(forward_ready(source, "lowvol-daily-v1", session_date=session))
+    assert ready["status"] == "ready", ready
+    assert ready["receipt"]["kinds"] == ["actions", "bars:1d"]
+    assert ready["receipt"]["jobId"] == "job_daily_completed"

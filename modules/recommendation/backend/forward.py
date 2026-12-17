@@ -856,7 +856,11 @@ async def run_forward_watch(
     is_quant = getattr(resolved, "source_kind", "builtin") == "quant_signal"
     computation: WatchComputation | None = None
     if is_quant:
-        from .providers.quant_signal import QuantSignalProvider, quant_evaluate
+        from .providers.quant_signal import (
+            QuantSignalProvider,
+            collect_quant_suspension_evidence,
+            quant_evaluate,
+        )
 
         provider = quant_provider
         if provider is None and hasattr(source, "score") and hasattr(source, "workspace"):
@@ -882,10 +886,12 @@ async def run_forward_watch(
             return _blocked_result(code="quant_signal_error", message=str(exc) or type(exc).__name__,
                                    workspace_id=workspace_id, binding_id=binding_id, revision=revision,
                                    recipe=resolved, session_date=target_day, session=session)
+        suspension_evidence = await collect_quant_suspension_evidence(source, resolved, score, target_day)
         await _check_cancelled(should_cancel, store, workspace_id, actor)
         await _emit(progress, {"phase": "validating", "message": "校验 Quant 评分与数据完整性"})  # i18n: ignore
         bundle, verdict, computation = await asyncio.to_thread(
             quant_evaluate, resolved, score, allow_tentative=allow_tentative,
+            suspension_evidence=suspension_evidence,
         )
     else:
         try:
