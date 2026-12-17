@@ -827,6 +827,19 @@ class Jobs:
         self.save_progress(job)
         self.notify(job)
 
+    @staticmethod
+    def _explicit_action_instruments(job: Job) -> set[str]:
+        cached = getattr(job, "_explicit_action_instruments_cache", None)
+        if cached is None:
+            cached = {
+                (entry.get("instrument") or {}).get("instrumentId") or entry.get("instrumentId")
+                for entry in job.record.get("items") or ()
+                if (entry.get("kind") or {}).get("kind") == "actions"
+            }
+            cached.discard(None)
+            job._explicit_action_instruments_cache = cached
+        return cached
+
     async def fill_item(self, job: Job, item: dict) -> int:
         kind = item["kind"]["kind"]
         data = self.market.data
@@ -853,7 +866,10 @@ class Jobs:
             if after_rows > before_rows:
                 await in_worker(self._record_rate, plan.source_id, after_rows - before_rows, fill_elapsed)
             if kind == "bars" and item["instrument"]["identityVersion"] == 2:
-                await data.fill_actions(plan, start, end, None, job.record["environment"])
+                # A job that already carries an explicit actions item for this instrument fills actions there;
+                # filling them again from the bars item duplicates Baostock's adjust/dividend queries serially.
+                if item["instrument"]["instrumentId"] not in self._explicit_action_instruments(job):
+                    await data.fill_actions(plan, start, end, None, job.record["environment"])
             return after_rows
         return await self.market.research.fetch(
             item["instrument"], item["kind"], job.record["start"], job.record["end"], job.record["environment"],
