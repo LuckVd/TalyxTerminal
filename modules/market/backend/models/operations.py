@@ -112,6 +112,7 @@ class ExportSelection2(Model):
         "market_cap",
         "categories",
         "st",
+        "suspensions",
         "dragon_tiger",
         "margin",
     ]

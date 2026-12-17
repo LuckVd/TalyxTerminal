@@ -139,6 +139,7 @@ class Research(Targets, Window, Page):
         "market_cap",
         "categories",
         "st",
+        "suspensions",
         "dragon_tiger",
         "margin",
         "sectors",

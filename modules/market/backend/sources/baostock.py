@@ -420,7 +420,7 @@ class BaostockSource(Source):
                       archive: tuple[str, int] | None = None) -> History:
         code = baostock_code(target.code_at(start))
         if kind == "actions":
-            return await self._actions(code, start, end)
+            return await self._actions(code, start, end, target.instrument.get("instrumentId"))
         if kind != "bars" or timeframe not in _FREQUENCY:
             raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=self.id)
         now = now_ns()
@@ -430,8 +430,24 @@ class BaostockSource(Source):
                 return empty_history("source_has_none")
             chunk_end = min(stop, start + _DAILY_SPAN)
             fields = "date,open,high,low,close,volume,amount,tradestatus"
-            _f, rows = await self.client.query("query_history_k_data_plus", code, fields, _date_text(start),
-                                               _date_text(chunk_end - 1), "d", "3")
+            _fields, rows = await self.client.query("query_history_k_data_plus", code, fields, _date_text(start),
+                                                    _date_text(chunk_end - 1), "d", "3")
+            status_at = _fields.index("tradestatus") if isinstance(_fields, list) and "tradestatus" in _fields else -1
+            suspended = []
+            for row in rows:
+                if len(row) <= 1 or not row[0]:
+                    continue
+                status = row[status_at] if -len(row) <= status_at < len(row) else row[-1]
+                if status == "0":
+                    try:
+                        moment = day_ns(row[0])
+                    except (ValueError, TypeError):
+                        continue
+                    if start <= moment < chunk_end:
+                        suspended.append(moment)
+            if suspended:
+                await in_worker(self.market.research.record_suspensions,
+                                target.instrument["instrumentId"], suspended, self.id)
             rows = [r for r in rows if len(r) >= 7 and r[-1] == "1" and r[4]]
             columns = self._daily(rows)
             history = History(bars.window(columns, start, chunk_end),
@@ -486,10 +502,23 @@ class BaostockSource(Source):
         columns = bars.sort_unique(columns)
         return bars.take(columns, columns["close_time"] <= now_ns())
 
-    async def _actions(self, code: str, start: int, end: int) -> History:
+    async def _actions(self, code: str, start: int, end: int, instrument_id: str | None = None) -> History:
         """Ex-dates with Baostock's own factor, split from its dividend details: ``factor`` rows carry the
-        stock-dividend ratio and the remaining (cash) factor; cash and stock dividend rows are kept for reading."""
-        _f, factors = await self.client.query("query_adjust_factor", code, "1990-01-01", _date_text(now_ns()))
+        stock-dividend ratio and the remaining (cash) factor; cash and stock dividend rows are kept for reading.
+
+        The adjust-factor query starts from the last stored factor event before ``start`` (or 1990 for a first
+        fetch), so incremental nightly fills do not re-query the whole history each day; the prior event seeds
+        the cumulative-factor chain needed for the first new event's multiplier."""
+        now = now_ns()
+        query_from = "1990-01-01"
+        if instrument_id:
+            stored = self.market.actions.read(instrument_id)
+            prior = [int(row["exDate"]) for row in stored.get("rows", [])
+                     if row.get("kind") == "factor" and int(row["exDate"]) < start]
+            if prior:
+                query_from = _date_text(max(prior))
+        query_until = _date_text(min(max(end, start), now))
+        _f, factors = await self.client.query("query_adjust_factor", code, query_from, query_until)
         rows: list[dict] = []
         previous = None
         events = []

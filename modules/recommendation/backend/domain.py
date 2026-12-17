@@ -647,10 +647,10 @@ def classify_decision(attempts: list[dict]) -> dict:
             "reason": skipped.get("reason"), "explicitCash": False}
 
 
-# No trusted suspension source exists yet: Market has no approved public suspension query (M0 gap A2, proposal P3
-# unapproved), so nothing may be confirmed suspended in M1.1 — readiness blocks on ``unknown_missing`` instead. When a
-# source is approved, add its id here; the structural checks below stay.
-SUSPENSION_EVIDENCE_SOURCES: frozenset[str] = frozenset()
+# Trusted suspension evidence sources: Baostock's daily ``tradestatus == "0"`` rows persisted by Market and exposed
+# through the readonly ``market.read_research(data="suspensions")`` action. Missing rows without this explicit
+# evidence remain ``unknown_missing``; the structural checks below stay enforced.
+SUSPENSION_EVIDENCE_SOURCES: frozenset[str] = frozenset({"baostock"})
 
 
 def _suspension_evidence_is_trusted(evidence: dict) -> bool:

@@ -286,7 +286,7 @@ class PublicActions(PublicData):
             for key in ("from", "until"):
                 if key in row:
                     row["start" if key == "from" else "end"] = row.pop(key)
-            rows.append(clocks(row, {"knownAt"}))
+            rows.append(clocks(row, {"knownAt", "fetchedAt"}))
         fields = (
             list(rows[0])
             if rows

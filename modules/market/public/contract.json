@@ -572,7 +572,7 @@
    ]
   },
   "read_research": {
-   "description": "Reference data as one table: actions (splits with ratio, cash dividends with amount; exDate, recordDate and\npayDate are exchange-local dates), members of an index (code at the time, current symbol, name, start and end of\neach membership, both inclusive; index.at for one day's members, start/end for everyone who was in the index in\nthat window; weight is percent when published), classification (sector, industry; with start/end or at, where\na source keeps dated answers (A shares) each row runs from when it was known until it changed, read on the\nwindow's first day and each quarter end, so a change shows at most a quarter late; elsewhere the source's rows,\nstart empty when the source gives none), shares,\nfinancials (source concept names in metrics; FY or FQ),\nmarket_cap, earnings_dates, factors, dragon_tiger, margin, sectors (CN industry/concept boards via boardKind,\nor one board's constituent stocks via sector), breadth (advancing/declining/flat & turnover for market),\ncrypto_categories, crypto_global (total cap & BTC dominance). asOf hides what was published after that time.\nEach meta item has the revision of what it read, which moves when the source answered differently or more was\nstored (as a series' revision does). Pages by size: follow nextCursor.",
+   "description": "Reference data as one table: actions (splits with ratio, cash dividends with amount; exDate, recordDate and\npayDate are exchange-local dates), members of an index (code at the time, current symbol, name, start and end of\neach membership, both inclusive; index.at for one day's members, start/end for everyone who was in the index in\nthat window; weight is percent when published), classification (sector, industry; with start/end or at, where\na source keeps dated answers (A shares) each row runs from when it was known until it changed, read on the\nwindow's first day and each quarter end, so a change shows at most a quarter late; elsewhere the source's rows,\nstart empty when the source gives none), shares,\nfinancials (source concept names in metrics; FY or FQ),\nmarket_cap, earnings_dates, factors, suspensions (A-share suspended trading days observed from Baostock,\nwith the trusted evidence span and fetch receipt), dragon_tiger, margin, sectors (CN industry/concept boards via boardKind,\nor one board's constituent stocks via sector), breadth (advancing/declining/flat & turnover for market),\ncrypto_categories, crypto_global (total cap & BTC dominance). asOf hides what was published after that time.\nEach meta item has the revision of what it read, which moves when the source answered differently or more was\nstored (as a series' revision does). Pages by size: follow nextCursor.",
    "effects": [
     "read"
    ],
@@ -7846,6 +7846,7 @@
       "market_cap",
       "categories",
       "st",
+      "suspensions",
       "dragon_tiger",
       "margin",
       "sectors",

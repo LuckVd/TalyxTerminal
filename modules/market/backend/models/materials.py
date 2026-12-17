@@ -478,6 +478,7 @@ class ResearchReadOutput(Model):
         "market_cap",
         "categories",
         "st",
+        "suspensions",
         "dragon_tiger",
         "margin",
     ]
@@ -506,6 +507,7 @@ class Kind(Model):
         "market_cap",
         "categories",
         "st",
+        "suspensions",
         "dragon_tiger",
         "margin",
     ]

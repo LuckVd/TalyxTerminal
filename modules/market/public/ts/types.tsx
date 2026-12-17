@@ -1339,7 +1339,7 @@ end?: (string | null)
  */
 symbols?: ([Symbol, ...(Symbol)[]] | null)
 index?: (Index | null)
-data: ("actions" | "factors" | "members" | "classification" | "shares" | "financials" | "earnings_dates" | "market_cap" | "categories" | "st" | "dragon_tiger" | "margin" | "sectors" | "breadth" | "crypto_categories" | "crypto_global")
+data: ("actions" | "factors" | "members" | "classification" | "shares" | "financials" | "earnings_dates" | "market_cap" | "categories" | "st" | "suspensions" | "dragon_tiger" | "margin" | "sectors" | "breadth" | "crypto_categories" | "crypto_global")
 /**
  * Market scope for classification, sectors, breadth, crypto_categories, and crypto_global.
  */

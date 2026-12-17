@@ -319,6 +319,74 @@ class MarketWatchSource:
         # Old queued/interrupted work can be resumed; the replay sample of 120 jobs is insufficient here.
         return await self._read_downloads(complete=True)
 
+    async def _collect_suspensions(self, mapped_ids: list[str], instruments: dict[str, dict[str, Any]],
+                                   bars_map: dict[str, dict[str, Any]], day_iso: str,
+                                   cutoff_iso: str) -> dict[str, dict[str, Any]]:
+        """Read trusted suspension evidence for instruments missing a bar (or showing zero volume) on the session."""
+        suspect: list[str] = []
+        for iid in mapped_ids:
+            if iid not in instruments:
+                continue
+            bars = bars_map.get(iid) or {}
+            dates = bars.get("dates") or []
+            if day_iso not in dates:
+                suspect.append(iid)
+                continue
+            try:
+                index = dates.index(day_iso)
+                volume = (bars.get("volume") or [])[index]
+            except (ValueError, IndexError):
+                suspect.append(iid)
+                continue
+            if not isinstance(volume, (int, float)) or isinstance(volume, bool) or volume != volume or volume <= 0:
+                suspect.append(iid)
+        if not suspect:
+            return {}
+        result = await self._read_research_all({
+            "data": "suspensions",
+            "symbols": suspect,
+            "start": day_iso,
+            "end": day_iso,
+            "asOf": cutoff_iso,
+            "limit": 1000,
+        })
+        meta_by_id: dict[str, dict[str, Any]] = {}
+        for meta in result.get("meta") or []:
+            if isinstance(meta, dict) and meta.get("instrumentId"):
+                meta_by_id[str(meta["instrumentId"])] = meta
+        evidence: dict[str, dict[str, Any]] = {}
+        for row in result.get("rows") or []:
+            if not isinstance(row, dict):
+                continue
+            iid = str(row.get("instrumentId") or "")
+            start_day = row.get("start")
+            end_day = row.get("end")
+            if not iid or not start_day or not end_day:
+                continue
+            meta = meta_by_id.get(iid) or {}
+            source = str(row.get("sourceId") or ((meta.get("source") or {}).get("sourceId") or ""))
+            if not source:
+                continue
+            receipt = {
+                "sourceId": source,
+                "revision": meta.get("revision"),
+                "fetchedAt": row.get("fetchedAt"),
+                "identityRevision": meta.get("identityRevision"),
+                "documentId": iid,
+            }
+            if not receipt["fetchedAt"]:
+                receipt["fetchedAt"] = meta.get("fetchedAt")
+            evidence[iid] = {
+                "suspended": True,
+                "evidence": {
+                    "source": source,
+                    "from": str(start_day),
+                    "to": str(end_day),
+                    "receipt": receipt,
+                },
+            }
+        return evidence
+
     async def _read_downloads(self, *, complete: bool = False) -> tuple[dict[str, Any], ...]:
         jobs: list[dict[str, Any]] = []
         cursor: str | None = None
@@ -609,6 +677,20 @@ class MarketWatchSource:
                 details={"before": pre_members_rev, "after": post_rev},
             )
 
+        suspension_evidence: dict[str, dict[str, Any]] = {}
+        try:
+            suspension_evidence = await self._collect_suspensions(
+                mapped_ids, instruments, bars_map, day_iso, cutoff_iso,
+            )
+        except DomainError as exc:
+            if exc.code == "attempt_cancelled":
+                raise
+            self.last_errors["suspensions"] = exc.code
+        except Exception:  # noqa: BLE001 - absence of evidence must block as unknown_missing, never guess
+            self.last_errors["suspensions"] = "unavailable"
+        if self._suspension_evidence:
+            suspension_evidence = {**suspension_evidence, **self._suspension_evidence}
+
         last_dates = [b["lastBarDate"] for b in bars_map.values() if b.get("lastBarDate")]
         data_through = max(last_dates) if last_dates else None
         return WatchInputBundle(
@@ -626,7 +708,7 @@ class MarketWatchSource:
             classifications=cls_map,
             shares=shares_map,
             market_downloads=downloads,
-            suspension_evidence=dict(self._suspension_evidence),
+            suspension_evidence=dict(suspension_evidence),
             data_through=data_through,
             input_revisions={
                 "members": pre_members_rev,

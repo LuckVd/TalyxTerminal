@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from typing import Any
 
 from talyx_sdk.i18n import t
@@ -29,9 +30,9 @@ from .routing import in_worker
 from .store import DocumentStore
 
 KINDS = ("actions", "factors", "members", "classification", "shares", "financials", "earnings_dates", "market_cap",
-         "categories", "st", "dragon_tiger", "margin")
+         "categories", "st", "suspensions", "dragon_tiger", "margin")
 STORED = ("members", "classification", "shares", "financials", "earnings_dates", "market_cap", "categories",
-          "st", "dragon_tiger", "margin")
+          "st", "suspensions", "dragon_tiger", "margin")
 COLUMNS = {
     "actions": ("instrumentId", "exDate", "kind", "ratio", "amount", "currency", "recordDate", "payDate", "knownAt",
                 "sourceId"),
@@ -45,6 +46,7 @@ COLUMNS = {
     "market_cap": ("instrumentId", "date", "value", "currency", "knownAt"),
     "categories": ("instrumentId", "category", "name", "knownAt"),
     "st": ("instrumentId", "date", "isST", "knownAt"),
+    "suspensions": ("instrumentId", "from", "until", "knownAt", "sourceId", "fetchedAt"),
     "dragon_tiger": ("instrumentId", "date", "code", "tradeId", "reason", "buyAmount", "sellAmount", "netAmount",
                      "dealAmount", "close", "changePct", "turnoverRate", "buySeats", "sellSeats", "knownAt"),
     "margin": ("instrumentId", "date", "code", "financingBalance", "financingBuy", "financingRepay", "financingNetBuy",
@@ -59,6 +61,7 @@ class Research:
         self.documents = {kind: DocumentStore(market.root / "research", kind) for kind in (*STORED, "weights")}
         self.on_financials_commit = None
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._suspension_lock = threading.Lock()
 
     # ── sources and storage ─────────────────────────────────────────────────
 
@@ -74,6 +77,39 @@ class Research:
         self.documents["financials"].write(instrument_id, document)
         if self.on_financials_commit is not None:
             self.on_financials_commit(instrument_id)
+
+    def record_suspensions(self, instrument_id: str, days, source: str = "baostock",
+                           fetched_at: int | None = None) -> bool:
+        """Persist explicitly observed suspended trading days (``tradestatus == "0"``) for an instrument.
+
+        Each observed day is stored as its own inclusive interval with the day's local midnight as ``knownAt``
+        (so point-in-time reads up to that session's close see it) and the fetch instant as ``fetchedAt``.
+        Re-recording the same day is a no-op and never moves the document revision.
+        """
+        starts = sorted({int(day) for day in days})
+        if not starts:
+            return False
+        fetched = int(fetched_at if fetched_at is not None else now_ns())
+        with self._suspension_lock:
+            doc = self.documents["suspensions"].read(instrument_id)
+            rows = [dict(row) for row in ((doc or {}).get("rows") or [])]
+            seen = {int(row["from"]) for row in rows if row.get("from") is not None}
+            added = False
+            for start in starts:
+                if start in seen:
+                    continue
+                rows.append({"from": str(start), "until": str(start + DAY_NS - 1),
+                             "knownAt": str(start), "sourceId": source, "fetchedAt": str(fetched)})
+                seen.add(start)
+                added = True
+            if not added and doc is not None:
+                return False
+            rows.sort(key=lambda row: int(row["from"]))
+            revision = int(doc["revision"]) + 1 if doc is not None and added else (int(doc["revision"]) if doc else 1)
+            value = {"source": (doc or {}).get("source") or source, "fetchedAt": fetched,
+                     "revision": revision, "rows": rows}
+            self.documents["suspensions"].write(instrument_id, value)
+            return True
 
     async def _commit(self, instrument_id: str, kind: str, document: dict) -> None:
         """Keep this instrument's fetch lock until its accepted answer is on disk, even when the job is stopped."""
@@ -169,6 +205,9 @@ class Research:
             await self.market.data.fill_actions(plan, start or ns_of_date("1970-01-02"), end or now_ns(), None,
                                                 environment)
             return len((await in_worker(self.market.actions.read, instrument["instrumentId"]))["rows"])
+        if name == "suspensions":
+            doc = await in_worker(self.stored, instrument["instrumentId"], name)
+            return len(doc["rows"]) if doc else 0
         if name not in STORED:
             raise MarketError("invalid_input", t("{name} is not a research kind", name=name))
         if name == "classification" and self._market_sources(instrument["venueId"], name):
@@ -400,6 +439,8 @@ class Research:
     async def _doc(self, instrument, kind, fill, environment, coverage, start=None, end=None) -> dict | None:
         problem = None
         doc = self.stored(instrument["instrumentId"], kind)
+        if kind == "suspensions":
+            fill = False  # Market-side evidence written while fetching daily bars; never fetched on read
         source = self.source_for(instrument, kind) if fill else None
         in_parts = source is not None and hasattr(self.market.registry.entry(source).source, "research_parts")
         if (doc is None or in_parts) and fill:
@@ -513,6 +554,29 @@ class Research:
             if at is not None:
                 rows = [row for row in rows if (row["from"] is None or int(row["from"]) <= at)
                         and (row["until"] is None or at < int(row["until"]))]
+        elif kind == "suspensions":
+            kept = []
+            for row in rows:
+                if start is not None and int(row["until"]) < start:
+                    continue
+                if end is not None and int(row["from"]) >= end:
+                    continue
+                kept.append(row)
+            kept.sort(key=lambda row: int(row["from"]))
+            merged: list[dict[str, Any]] = []
+            for row in kept:
+                if (merged and merged[-1].get("sourceId") == row.get("sourceId")
+                        and int(row["from"]) <= int(merged[-1]["until"]) + 1):
+                    last = merged[-1]
+                    merged[-1] = {
+                        **last,
+                        "until": str(max(int(last["until"]), int(row["until"]))),
+                        "knownAt": str(max(int(last["knownAt"]), int(row["knownAt"]))),
+                        "fetchedAt": str(max(int(last.get("fetchedAt") or 0), int(row.get("fetchedAt") or 0))),
+                    }
+                else:
+                    merged.append({**row})
+            rows = merged
         elif kind in ("shares", "market_cap", "earnings_dates"):
             if start is not None:
                 rows = [row for row in rows if int(row["date"]) >= start]

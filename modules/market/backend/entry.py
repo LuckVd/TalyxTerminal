@@ -452,7 +452,8 @@ async def read_research(input: inputs.Research, call: Call) -> outputs.Research:
     window's first day and each quarter end, so a change shows at most a quarter late; elsewhere the source's rows,
     start empty when the source gives none), shares,
     financials (source concept names in metrics; FY or FQ),
-    market_cap, earnings_dates, factors, dragon_tiger, margin, sectors (CN industry/concept boards via boardKind,
+    market_cap, earnings_dates, factors, suspensions (A-share suspended trading days observed from Baostock,
+    with the trusted evidence span and fetch receipt), dragon_tiger, margin, sectors (CN industry/concept boards via boardKind,
     or one board's constituent stocks via sector), breadth (advancing/declining/flat & turnover for market),
     crypto_categories, crypto_global (total cap & BTC dominance). asOf hides what was published after that time.
     Each meta item has the revision of what it read, which moves when the source answered differently or more was
