@@ -202,6 +202,8 @@ class DeskStore(Store):
                 latest_by_key[key] = job
             for job in latest_by_key.values():
                 if job['state'] in {'blocked', 'failed'}:
+                    if job['state'] == 'blocked' and (job.get('result') or {}).get('waitingMarket'):
+                        continue  # post-close waiting for market data is a normal state, not an unresolved issue
                     unresolved[(job['bindingId'], job['revision'], job['mode'], job['sessionDate'])] = job
             return {'recipes': recipes, 'bindings': bindings, 'history': history, 'jobs': jobs,
                     'notifications': bool(preferences and preferences[0]), 'notices': notices,

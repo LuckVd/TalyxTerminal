@@ -854,6 +854,13 @@ class Desk:
                 symbol = idx.get("symbol") if isinstance(idx, dict) else (idx if isinstance(idx, str) else None)
                 if symbol == recipe.index_symbol:
                     return True
+                if isinstance(idx, dict):
+                    idx_venue = idx.get("venueId") or idx.get("market")
+                    if idx_venue is not None and str(idx_venue) == recipe.market:
+                        # Other indices on the same serial source (e.g. 000300.SH / ALL.SH on Baostock) must wait.
+                        return True
+                if target.get("market") is not None and str(target.get("market")) == recipe.market:
+                    return True
                 inst = target.get("instrument")
                 if isinstance(inst, dict):
                     inst_symbol = inst.get("symbol") or inst.get("displaySymbol")

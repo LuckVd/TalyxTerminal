@@ -24,7 +24,7 @@ _WINDOW_BUFFER_TRADING_DAYS = 25
 _CALENDAR_LOOKBACK_DAYS = 560
 _CLS_LOOKBACK_DAYS = 540
 _DEFAULT_CONCURRENCY = 8
-_TERMINAL_TASK_STATES = frozenset({"completed", "failed", "cancelled"})
+_TERMINAL_TASK_STATES = frozenset({"completed", "failed", "cancelled", "interrupted"})
 
 
 @runtime_checkable
@@ -133,7 +133,9 @@ class MarketWatchSource:
                     body = task.get("result")
                     if isinstance(body, dict):
                         result = dict(body)
-                        if result.get("state") not in _TERMINAL_TASK_STATES:
+                        # Only a result that omits its inner state defaults to completed; explicit interrupted /
+                        # failed / cancelled / running states from market.fetch must pass through untouched.
+                        if not result.get("state"):
                             result["state"] = "completed"
                         result["taskId"] = task_id
                         return result

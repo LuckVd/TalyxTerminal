@@ -175,6 +175,21 @@ def test_market_watch_fetch_gap_failed_cancelled_timeout_and_task_cancel():
                                       date(2026, 12, 15), [{"symbol": "600000.SH", "fields": ["bars"]}])
         assert missing["ok"] is False and missing["code"] == "fetch_timeout"
 
+    async def scenario_interrupted():
+        interrupted_task = {"taskId": "t_int", "state": "completed",
+                            "result": {"jobId": "job-int", "state": "interrupted",
+                                       "failureCount": 0, "failures": []}}
+        ctx = _TaskCtx([interrupted_task], fetch_result={"taskId": "t_int"})
+        source = MarketWatchSource(ctx, workspace=WORKSPACE, task_poll_interval=0.001, task_timeout=1.0)
+        result = await source.fetch_gap({"symbols": ["600000.SH"]})
+        assert result["state"] == "interrupted" and result["taskId"] == "t_int"
+        assert result["jobId"] == "job-int"
+        check_source = MarketWatchSource(_TaskCtx([interrupted_task], fetch_result={"taskId": "t_int"}),
+                                         workspace=WORKSPACE, task_poll_interval=0.001, task_timeout=1.0)
+        missing = await fetch_missing(_ResultSource(None, fetch_gap=check_source.fetch_gap), LOWVOL_DAILY_V1,
+                                      date(2026, 12, 15), [{"symbol": "600000.SH", "fields": ["bars"]}])
+        assert missing["ok"] is False and missing["code"] == "fetch_interrupted"
+
     async def scenario_outer_cancel():
         ctx = _TaskCtx([], fetch_result={"taskId": "t_outer"})
         source = MarketWatchSource(ctx, workspace=WORKSPACE, task_poll_interval=0.02, task_timeout=5.0)
@@ -188,6 +203,7 @@ def test_market_watch_fetch_gap_failed_cancelled_timeout_and_task_cancel():
     asyncio.run(scenario_failed())
     asyncio.run(scenario_cancelled())
     asyncio.run(scenario_timeout())
+    asyncio.run(scenario_interrupted())
     asyncio.run(scenario_outer_cancel())
 
 
@@ -386,7 +402,9 @@ def test_no_download_all_night_runs_fallback_backfill_at_0200(tmp_path, monkeypa
         assert probe is not None and probe[1]["sessionDate"] == day_iso
         await desk.execute(*probe)
         assert store.job(WORKSPACE, probe[1]["id"])["state"] == "blocked"
-        assert store.dashboard(WORKSPACE)["notices"] == []
+        dashboard = store.dashboard(WORKSPACE)
+        assert dashboard["notices"] == []
+        assert dashboard["unresolvedCount"] == 0 and dashboard["unresolvedIssues"] == []
         target = store.get_backfill(WORKSPACE, binding, 1, day_iso)
         assert target is not None and target["state"] == "pending"
         assert target["nextAtMs"] == _ms(_sh_dt(2026, 12, 16, 2, 0))
@@ -543,6 +561,55 @@ def test_backfill_reuses_recorded_download_key_when_forward_was_never_enqueued(t
         assert claimed[2].get("backfill") is True
 
     asyncio.run(scenario())
+    store.close()
+
+
+def test_dashboard_keeps_real_blocked_job_unresolved_but_hides_waiting_market(tmp_path):
+    clock = FakeClock(_ms(_sh_dt(2026, 12, 15, 18, 0)))
+    store, binding = _enabled_store(tmp_path / "desk.sqlite3", clock)
+    store.enqueue(WORKSPACE, "real-blocked", binding, 1, "forward", "2026-12-15",
+                  {"recipeId": "lowvol-daily-v1", "manual": True})
+    store.claim()
+    store.finish(WORKSPACE, "real-blocked", "blocked", "readiness",
+                 {"blockingCodes": ["coverage_unexplained"]})
+    dashboard = store.dashboard(WORKSPACE)
+    assert dashboard["unresolvedCount"] == 1 and len(dashboard["unresolvedIssues"]) == 1
+    store.enqueue(WORKSPACE, "waiting-blocked", binding, 1, "forward", "2026-12-16",
+                  {"recipeId": "lowvol-daily-v1", "postClose": True})
+    store.claim()
+    store.finish(WORKSPACE, "waiting-blocked", "blocked", "readiness",
+                 {"blockingCodes": ["signal_stale"], "waitingMarket": True})
+    dashboard = store.dashboard(WORKSPACE)
+    assert dashboard["unresolvedCount"] == 1 and len(dashboard["unresolvedIssues"]) == 1
+    assert dashboard["unresolvedIssues"][0]["id"] == "real-blocked"
+    store.close()
+
+
+def test_active_other_cn_index_or_market_download_blocks_but_other_market_does_not(tmp_path):
+    sessions = _calendar_sessions_for(_trading_days(date(2026, 11, 1), 80))
+    day = date(2026, 12, 15)
+    clock = FakeClock(_ms(_sh_dt(2026, 12, 16, 2, 0)))
+    store, _binding = _enabled_store(tmp_path / "desk.sqlite3", clock)
+    desk = Desk(None, store)
+    recipe = LOWVOL_DAILY_V1
+    source = _PostCloseSource(sessions)
+
+    def active_job(targets):
+        return {"jobId": "active-other", "state": "running", "done": 0, "total": 1, "failed": 0,
+                "request": {"targets": targets, "targetCount": len(targets),
+                            "kinds": [{"kind": "bars", "timeframe": "1d"}]}}
+
+    source.downloads = (active_job([{"index": {"symbol": "000300.SH", "venueId": "CN"}}]),)
+    assert asyncio.run(desk._has_related_active_download(source, recipe, day)) is True
+
+    source.downloads = (active_job([{"market": "CN"}]),)
+    assert asyncio.run(desk._has_related_active_download(source, recipe, day)) is True
+
+    source.downloads = (active_job([{"index": {"symbol": "^GSPC", "venueId": "US"}}]),)
+    assert asyncio.run(desk._has_related_active_download(source, recipe, day)) is False
+
+    source.downloads = (active_job([{"market": "US"}]),)
+    assert asyncio.run(desk._has_related_active_download(source, recipe, day)) is False
     store.close()
 
 
