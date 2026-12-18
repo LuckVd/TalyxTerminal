@@ -145,11 +145,21 @@ export function SnapshotBoard({
     return activeRows[0] ?? null;
   }, [pickedId, allWatchInspectable, activeRows]);
 
-  useEffect(() => {
-    if (pickedId) {
-      tableBoxRef.current?.querySelector('tr[data-picked="true"]')?.scrollIntoView({ block: "nearest" });
+  const scrollRowIntoTable = (rowId: string) => {
+    const box = tableBoxRef.current;
+    if (!box) return;
+    const row = box.querySelector<HTMLElement>(`tr[data-row-id="${CSS?.escape ? CSS.escape(rowId) : rowId}"]`);
+    if (!row) return;
+    const headHeight = box.querySelector("thead")?.getBoundingClientRect().height ?? 0;
+    const boxRect = box.getBoundingClientRect();
+    const rowRect = row.getBoundingClientRect();
+    const topLimit = boxRect.top + headHeight;
+    if (rowRect.top < topLimit) {
+      box.scrollTop -= topLimit - rowRect.top;
+    } else if (rowRect.bottom > boxRect.bottom) {
+      box.scrollTop += rowRect.bottom - boxRect.bottom;
     }
-  }, [pickedId]);
+  };
 
   const toggleSort = (key: SortKey) => {
     if (sortBy === key) {
@@ -168,7 +178,10 @@ export function SnapshotBoard({
     const currentIdx = activeRows.findIndex(row => row.instrumentId === pickedStock?.instrumentId);
     const nextIdx = currentIdx < 0 ? 0 : Math.max(0, Math.min(activeRows.length - 1, currentIdx + delta));
     const next = activeRows[nextIdx];
-    if (next) setPickedId(next.instrumentId);
+    if (next) {
+      setPickedId(next.instrumentId);
+      requestAnimationFrame(() => scrollRowIntoTable(next.instrumentId));
+    }
   };
 
   const onTableKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -181,10 +194,14 @@ export function SnapshotBoard({
       stepSelection(-1);
     } else if (event.key === "Home") {
       event.preventDefault();
-      setPickedId(activeRows[0]!.instrumentId);
+      const firstId = activeRows[0]!.instrumentId;
+      setPickedId(firstId);
+      requestAnimationFrame(() => scrollRowIntoTable(firstId));
     } else if (event.key === "End") {
       event.preventDefault();
-      setPickedId(activeRows[activeRows.length - 1]!.instrumentId);
+      const lastId = activeRows[activeRows.length - 1]!.instrumentId;
+      setPickedId(lastId);
+      requestAnimationFrame(() => scrollRowIntoTable(lastId));
     }
   };
 
@@ -332,15 +349,15 @@ export function SnapshotBoard({
             action={query ? <TxButton size="sm" onClick={() => setQuery("")}>{t("Clear filter")}</TxButton> : undefined}
           />
         ) : (
-          <div className="rec-table-wrap">
+          <div className="rec-table-wrap rec-watch-table">
             <TxTable density="compact" stickyHead>
               <thead>
                 <tr>
                   {!narrow && <TxTh numeric sort={sortDir("rank")} onClick={() => toggleSort("rank")}>{t("Rank")}</TxTh>}
                   <TxTh sort={sortDir("symbol")} onClick={() => toggleSort("symbol")}>{t("Stock")}</TxTh>
                   <TxTh numeric sort={sortDir("score")} onClick={() => toggleSort("score")} title={matchScoreNote()}>{t("Match score")}</TxTh>
-                  {!narrow && <TxTh numeric>{metricColumnLabel(recipe)}</TxTh>}
-                  {!narrow && <TxTh>{t("Industry")}</TxTh>}
+                  {!narrow && <TxTh numeric className="rec-col-metric">{metricColumnLabel(recipe)}</TxTh>}
+                  {!narrow && <TxTh className="rec-col-industry">{t("Industry")}</TxTh>}
                   {!narrow && <TxTh numeric>{t("Close")}</TxTh>}
                   {!narrow && !first && <TxTh numeric sort={sortDir("rankChange")} onClick={() => toggleSort("rankChange")}>{t("vs previous")}</TxTh>}
                 </tr>
@@ -351,6 +368,7 @@ export function SnapshotBoard({
                   return (
                     <tr
                       key={row.instrumentId}
+                      data-row-id={row.instrumentId}
                       className="rec-row"
                       data-picked={picked ? "true" : undefined}
                       aria-selected={picked}
@@ -364,8 +382,8 @@ export function SnapshotBoard({
                         {narrow && row.rank != null && <div className="rec-sub">#{row.rank}</div>}
                       </TxTd>
                       <TxTd numeric><span className="rec-match-score">{matchScoreLabel(row, payload)}</span></TxTd>
-                      {!narrow && <TxTd numeric className="tx-num">{metricValueText(row)}</TxTd>}
-                      {!narrow && <TxTd className="rec-sub">{row.industry ?? "—"}</TxTd>}
+                      {!narrow && <TxTd numeric className="tx-num rec-col-metric">{metricValueText(row)}</TxTd>}
+                      {!narrow && <TxTd className="rec-sub rec-col-industry">{row.industry ?? "—"}</TxTd>}
                       {!narrow && <TxTd numeric className="tx-num">{fixed(row.rawClose, 2)}</TxTd>}
                       {!narrow && !first && (
                         <TxTd numeric>
@@ -913,7 +931,7 @@ export function SnapshotBoard({
                   <dd className="tx-num">{percent(pickedStock.weight)}</dd>
                 </>
               )}
-              {pickedStock.rawVolatility != null && (
+              {pickedStock.rawVolatility != null && !(effectiveChannel === "watch" && recipe?.factor?.kind === "rolling_return_std") && (
                 <>
                   <dt>{t("Raw volatility")}</dt>
                   <dd className="tx-num">

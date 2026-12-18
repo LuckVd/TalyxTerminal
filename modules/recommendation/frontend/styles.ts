@@ -9,6 +9,7 @@ export const recommendationStyles = `
   height: 100%;
   min-height: 0;
   min-width: 0;
+  overflow: hidden;
   background: var(--tx-bg);
   color: var(--tx-text);
   font-family: var(--tx-font);
@@ -38,6 +39,7 @@ export const recommendationStyles = `
   flex: 1 1 auto;
   min-height: 0;
   min-width: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
 }
@@ -235,6 +237,7 @@ export const recommendationStyles = `
   flex: 1 1 auto;
   min-height: 0;
   min-width: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
 }
@@ -258,6 +261,7 @@ export const recommendationStyles = `
   height: 100%;
   min-height: 0;
   min-width: 0;
+  overflow: hidden;
 }
 .rec-subbar {
   flex: none;
@@ -272,6 +276,29 @@ export const recommendationStyles = `
 .rec-table-wrap {
   width: 100%;
   overflow-x: auto;
+}
+.rec-watch-table th:nth-child(1),
+.rec-watch-table td:nth-child(1) {
+  width: 4.25rem;
+}
+.rec-watch-table th:nth-child(2),
+.rec-watch-table td:nth-child(2) {
+  width: 15rem;
+}
+.rec-watch-table th:nth-child(3),
+.rec-watch-table td:nth-child(3) {
+  width: 6.5rem;
+}
+.rec-watch-table .rec-col-metric {
+  width: 8rem;
+  padding-right: var(--tx-space-5);
+}
+.rec-watch-table .rec-col-industry {
+  padding-left: var(--tx-space-2);
+}
+.rec-watch-table th:last-child,
+.rec-watch-table td:last-child {
+  width: 6.5rem;
 }
 .rec-table-scroll {
   flex: 1 1 auto;
