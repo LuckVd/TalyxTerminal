@@ -470,8 +470,13 @@ def _evaluate_receipt(
     target_count = request.get("targetCount")
     if not isinstance(targets, (list, tuple)) or not targets:
         return None, ("download_target_mismatch", "download has no targets")
-    if target_count is not None and (isinstance(target_count, bool) or not isinstance(target_count, int)
-                                     or target_count != len(targets)):
+    is_symbol_batch = all(isinstance(t, dict) and "instrument" in t and "index" not in t for t in targets)
+    if target_count is not None and (
+        isinstance(target_count, bool)
+        or not isinstance(target_count, int)
+        or target_count < len(targets)
+        or (not is_symbol_batch and target_count != len(targets))
+    ):
         return None, ("download_target_mismatch", "download targetCount does not match its targets")
     matching_targets = [
         t for t in targets

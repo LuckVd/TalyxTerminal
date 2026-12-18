@@ -574,18 +574,20 @@ def test_custom_recipe_validation_copy_edit_persistence_and_independent_runs(tmp
     with pytest.raises(DomainError):
         build_custom_recipe("lowvol-daily-v1", recipe_id="custom-a", recipe_version="1.0.0", name="A",
                             overrides={"topN": 501})
+    from modules.recommendation.backend.recipes import CSI300_LOW_TURNOVER_V1, CSI300_MOMENTUM_12_1_V1
     with pytest.raises(DomainError):
         build_custom_recipe("csi300-momentum-12-1-v1", recipe_id="custom-a", recipe_version="1.0.0", name="A",
-                            overrides={"lookbackWindow": 10})  # skipBars 20 >= lookback
+                            overrides={"lookbackWindow": 10}, source=CSI300_MOMENTUM_12_1_V1)  # skipBars 20 >= lookback
 
     store_path = tmp_path / "desk.sqlite3"
     store = DeskStore(store_path); store.open_desk()
     r1 = build_custom_recipe("lowvol-daily-v1", recipe_id="custom-one", recipe_version="1.0.0", name="我的小盘低波",
                              overrides={"indexSymbol": "000300.SH", "lookbackWindow": 120, "topN": 10})
     r2 = build_custom_recipe("csi300-low-turnover-v1", recipe_id="custom-two", recipe_version="1.0.0", name="我的低换手",
-                             overrides={"indexSymbol": "000300.SH", "lookbackWindow": 20, "topN": 8, "turnoverWindow": 15})
+                             overrides={"indexSymbol": "000300.SH", "lookbackWindow": 20, "topN": 8, "turnoverWindow": 15},
+                             source=CSI300_LOW_TURNOVER_V1)
     store.save_custom_recipe(WORKSPACE, r1, template_id="lowvol-daily-v1")
-    store.save_custom_recipe(WORKSPACE, r2, template_id="csi300-low-turnover-v1")
+    store.save_custom_recipe(WORKSPACE, r2, template_id="lowvol-daily-v1")
     rev1 = ensure_watch_binding(store, WORKSPACE, r1)
     rev2 = ensure_watch_binding(store, WORKSPACE, r2)
     assert (rev1, rev2) == (1, 1)
@@ -600,8 +602,7 @@ def test_custom_recipe_validation_copy_edit_persistence_and_independent_runs(tmp
     assert listed["custom-two"].turnover_window == 15 and listed["custom-two"].top_n == 8
     assert watch_config(WORKSPACE, listed["custom-one"]).binding_id != watch_config(WORKSPACE, listed["custom-two"]).binding_id
     # Built-ins remain intact and unchanged
-    assert set(RECIPES) == {"lowvol-daily-v1", "csi500-lowvol-lowturn-v1", "csi300-lowvol-v1",
-                            "csi300-low-turnover-v1", "csi300-momentum-12-1-v1"}
+    assert set(RECIPES) == {"lowvol-daily-v1"}
     # Edit creates a new immutable binding revision and a new recipe version; old revision history preserved
     edited = build_custom_recipe("custom-one", recipe_id="custom-one", recipe_version="1.1.0", name="我的小盘低波 v2",
                                  overrides={"indexSymbol": "000300.SH", "lookbackWindow": 60, "topN": 12}, source=listed["custom-one"])
@@ -633,7 +634,7 @@ def test_recipe_routes_crud_preview_and_custom_run(tmp_path, monkeypatch, fwd_fi
         resp = client.get("/dashboard", headers=headers)
         assert resp.status_code == 200
         data = resp.json()
-        assert len(data["templates"]) == 5
+        assert len(data["templates"]) == 1
         created = client.post("/recipes", headers=headers, json={
             "templateId": "lowvol-daily-v1", "name": "自定义中证500低波",
             "overrides": {"indexSymbol": "000905.SH", "lookbackWindow": 120, "topN": 5},
@@ -752,10 +753,10 @@ def test_two_custom_strategies_restart_and_run_independently(tmp_path):
     store = DeskStore(path); store.open_desk()
     r1 = build_custom_recipe("lowvol-daily-v1", recipe_id="custom-one", recipe_version="1.0.0", name="自定义低波A",
                              overrides={"indexSymbol": "000300.SH", "lookbackWindow": 100, "topN": 5})
-    r2 = build_custom_recipe("csi300-lowvol-v1", recipe_id="custom-two", recipe_version="1.0.0", name="自定义低波B",
+    r2 = build_custom_recipe("lowvol-daily-v1", recipe_id="custom-two", recipe_version="1.0.0", name="自定义低波B",
                              overrides={"indexSymbol": "000300.SH", "lookbackWindow": 60, "topN": 7})
     store.save_custom_recipe(WORKSPACE, r1, template_id="lowvol-daily-v1")
-    store.save_custom_recipe(WORKSPACE, r2, template_id="csi300-lowvol-v1")
+    store.save_custom_recipe(WORKSPACE, r2, template_id="lowvol-daily-v1")
     ensure_watch_binding(store, WORKSPACE, r1)
     ensure_watch_binding(store, WORKSPACE, r2)
     store.close()
@@ -1132,6 +1133,8 @@ def _retry_store(tmp_path, clock, *, recipes=(LOWVOL_DAILY_V1,)):
     store = DeskStore(path, now=clock); store.open_desk()
     bindings = {}
     for recipe in recipes:
+        if recipe.recipe_id not in RECIPES:
+            store.save_custom_recipe(WORKSPACE, recipe, template_id="lowvol-daily-v1")
         ensure_watch_binding(store, WORKSPACE, recipe)
         binding = watch_config(WORKSPACE, recipe).binding_id
         store.record_revision_validation(WORKSPACE, binding, 1, {"parity": "passed"})
@@ -1276,7 +1279,8 @@ def test_retry_restart_exception_cancel_unrecoverable_manual_and_other_strategy(
     day_iso = day.isoformat()
     t0 = _sh_dt(day.year, day.month, day.day, 15, 15)
     clock = FakeClock(int(t0.astimezone(UTC).timestamp() * 1000))
-    recipe2 = RECIPES["csi300-lowvol-v1"]
+    from modules.recommendation.backend.recipes import CSI300_LOWVOL_V1
+    recipe2 = CSI300_LOWVOL_V1
     path, store, bindings = _retry_store(tmp_path, clock, recipes=(LOWVOL_DAILY_V1, recipe2))
     binding = bindings["lowvol-daily-v1"]
     monkeypatch.setattr(desk_module, "_now_utc",

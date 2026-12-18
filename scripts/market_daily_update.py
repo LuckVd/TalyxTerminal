@@ -34,18 +34,23 @@ LOG = os.path.join(ROOT, "output", "logs", "market-update.log")
 LOCK = os.path.join(ROOT, "output", "logs", "market-update.lock")
 SERIES = os.path.join(ROOT, "data", "store", "modules", "market", "series")
 
-DAILY_INDEX = ["000905.SH", "000300.SH"]
+DAILY_INDEX = ["000905.SH"]
 DAILY_SYMBOLS = ["510300.SH", "159915.SZ"]
 WEEKLY_INDEX = "ALL.SH"
 DATA = [{"kind": "bars", "timeframe": "1d"}, {"kind": "actions"}]
 FULL_ACTIONS_START = "2018-01-01"
 POLL_SECONDS = 20
-# Nightly active-pool update must finish inside one hour (theoretical incremental budget:
-# ~802 instruments x (1 bars page + 1 adjust-factor page) = ~1604 requests at 30 RPM ≈ 54 min).
-DAILY_DEADLINE = 3600
+# Nightly active-pool update (CSI 500 + 2 ETFs, strictly serial on Baostock).
+# Real-world Baostock latency + adjust_factor/dividend queries take ~2-2.7h; give 3h budget inside systemd's 4h cap.
+DAILY_DEADLINE = 3 * 3600
 MAINTENANCE_DEADLINE = 3 * 3600
 WEEKLY_DEADLINE = 9 * 3600
 US_DEADLINE = 4 * 3600
+TAIL_RETRY_MAX_ROUNDS = 2
+TAIL_RETRY_MAX_SYMBOLS = 30
+TAIL_RETRY_WAIT_SECONDS = 5
+TRANSIENT_FAILURE_CODES = frozenset({"source_unavailable", "timeout", "rate_limited"})
+JOBS_DIR = os.path.join(ROOT, "data", "store", "modules", "market", "jobs")
 TZ = timezone(timedelta(hours=8))
 
 
@@ -66,9 +71,46 @@ async def run_call(session, tool: str, args: dict):
         return {"raw": text}
 
 
+def _extract_transient_failed_symbols(body: dict) -> list[str]:
+    """Collect unique symbols that failed with a transient error code from a completed market_fetch result."""
+    failures = body.get("failures") or []
+    failure_count = int(body.get("failureCount") or 0)
+    if failure_count <= 0:
+        return []
+    # If result truncated failures (>20), inspect the persisted local job JSON when available.
+    job_id = body.get("jobId")
+    items_source = failures
+    if isinstance(job_id, str) and job_id and failure_count > len(failures):
+        job_path = os.path.join(JOBS_DIR, f"{job_id}.json")
+        if os.path.isfile(job_path):
+            try:
+                with open(job_path, encoding="utf-8") as handle:
+                    record = json.load(handle)
+                items_source = [
+                    {"target": item.get("target"), "problem": item.get("problem")}
+                    for item in (record.get("items") or [])
+                    if item.get("state") == "failed"
+                ]
+            except (OSError, ValueError):
+                items_source = failures
+    symbols: list[str] = []
+    seen: set[str] = set()
+    for entry in items_source:
+        if not isinstance(entry, dict):
+            continue
+        code = ((entry.get("problem") or {}).get("code") or "").strip()
+        if code and code not in TRANSIENT_FAILURE_CODES:
+            continue
+        target = str(entry.get("target") or "").strip()
+        if target and target not in seen:
+            seen.add(target)
+            symbols.append(target)
+    return symbols
+
+
 async def fetch_and_wait(session, name: str, request: dict, deadline_seconds: float,
-                         state: dict | None = None) -> bool:
-    """Start one fetch and poll its task to completion. Returns True when completed."""
+                         state: dict | None = None, *, retry_tail: bool = True) -> bool:
+    """Start one fetch and poll its task to completion. Optionally runs strictly serial tail retries for transient failures."""
     started = time.monotonic()
     log(f"{name} start deadline={round(deadline_seconds)}s")
     task = await run_call(session, "market_fetch", request)
@@ -82,7 +124,7 @@ async def fetch_and_wait(session, name: str, request: dict, deadline_seconds: fl
         if state_name == "completed":
             body = status.get("result") or {}
             took = round(time.monotonic() - started)
-            failures = body.get("failureCount")
+            failures = int(body.get("failureCount") or 0)
             log(f"{name} completed instruments={body.get('instruments')} "
                 f"completed={body.get('completed')} failures={failures} "
                 f"rows={body.get('rows')} took={took}s")
@@ -96,7 +138,42 @@ async def fetch_and_wait(session, name: str, request: dict, deadline_seconds: fl
                     "failures": failures,
                     "rows": body.get("rows"),
                     "took": took,
+                    "jobId": body.get("jobId"),
                 }
+            if failures > 0 and retry_tail and request.get("data"):
+                retry_symbols = _extract_transient_failed_symbols(body)
+                for attempt in range(1, TAIL_RETRY_MAX_ROUNDS + 1):
+                    if not retry_symbols or len(retry_symbols) > TAIL_RETRY_MAX_SYMBOLS:
+                        break
+                    remaining = deadline_seconds - (time.monotonic() - started)
+                    if remaining <= 60:
+                        log(f"{name} tail-retry skipped: remaining deadline {round(remaining)}s too small")
+                        break
+                    log(f"{name} tail-retry round={attempt} symbols={len(retry_symbols)}: {','.join(retry_symbols[:10])}")
+                    if TAIL_RETRY_WAIT_SECONDS > 0:
+                        await asyncio.sleep(TAIL_RETRY_WAIT_SECONDS)
+                    retry_req: dict = {"symbols": retry_symbols, "data": request["data"]}
+                    if request.get("start"):
+                        retry_req["start"] = request["start"]
+                    if request.get("end"):
+                        retry_req["end"] = request["end"]
+                    retry_state: dict = {}
+                    retry_done = await fetch_and_wait(
+                        session, f"{name} retry#{attempt}", retry_req,
+                        remaining - TAIL_RETRY_WAIT_SECONDS, retry_state, retry_tail=False,
+                    )
+                    if not retry_done:
+                        break
+                    retry_failures = int((retry_state.get("stats") or {}).get("failures") or 0)
+                    if retry_failures == 0:
+                        log(f"{name} tail-retry round={attempt} recovered all {len(retry_symbols)} symbol(s)")
+                        if state is not None and "stats" in state:
+                            state["stats"]["failures"] = 0
+                            state["stats"]["tailRecovered"] = len(retry_symbols)
+                        break
+                    retry_symbols = _extract_transient_failed_symbols(retry_state.get("rawBody") or {})
+            if state is not None:
+                state["rawBody"] = body
             return True
         if state_name in ("failed", "cancelled") or status.get("error"):
             log(f"{name} {state_name} after {round(time.monotonic() - started)}s: "

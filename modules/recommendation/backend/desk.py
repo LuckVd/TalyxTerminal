@@ -137,7 +137,9 @@ def summary(result: dict) -> dict:
         if isinstance(symbol, str) and symbol and symbol not in missing:
             missing.append(symbol)
     out = {"snapshotId": result.get("snapshotId"), "reused": bool(result.get("reused")),
-           "blockingCodes": list(result.get("blockingCodes") or []), "missingSymbols": missing[:30],
+           "blockingCodes": list(result.get("blockingCodes") or []),
+           "missingSymbols": missing[:30],
+           "missingCount": len(missing),
            "outcome": payload.get("outcome"), "sessionDate": payload.get("sessionDate") or result.get("sessionDate"),
            "tentative": bool(result.get("tentative") or payload.get("tentative")),
            "missingStocks": list(result.get("missingStocks") or payload.get("missingStocks") or [])[:50],

@@ -218,15 +218,15 @@ def test_lowvol_daily_v1_digest_locked_and_five_recipes_registered():
     for forbidden_key in ("skipBars", "turnoverWindow", "turnoverMinPeriods", "turnoverLog", "sharesKind", "splitAdjustShares"):
         assert forbidden_key not in lowvol_factor_spec
 
-    expected_ids = {
-        "lowvol-daily-v1",
-        "csi500-lowvol-lowturn-v1",
-        "csi300-lowvol-v1",
-        "csi300-low-turnover-v1",
-        "csi300-momentum-12-1-v1",
-    }
-    assert set(RECIPES.keys()) == expected_ids
-    assert len({r.digest() for r in RECIPES.values()}) == 5
+    assert set(RECIPES.keys()) == {"lowvol-daily-v1"}
+    all_specs = (
+        LOWVOL_DAILY_V1,
+        CSI500_LOWVOL_LOWTURN_V1,
+        CSI300_LOWVOL_V1,
+        CSI300_LOW_TURNOVER_V1,
+        CSI300_MOMENTUM_12_1_V1,
+    )
+    assert len({r.digest() for r in all_specs}) == 5
 
     # Verify constituent counts, universes, TopN, directions, and factor kinds
     assert get_recipe("lowvol-daily-v1").expected_constituent_count == 500
@@ -533,7 +533,7 @@ def test_desk_dashboard_five_recipes_unique_bindings_and_no_history_mislink(tmp_
         )
         store.create_binding(WS, hist_cfg)
 
-        # Register watch bindings for all 5 recipes and check idempotency
+        # Register watch bindings for active built-in recipes and check idempotency
         for recipe in RECIPES.values():
             rev1 = ensure_watch_binding(store, WS, recipe)
             rev2 = ensure_watch_binding(store, WS, recipe)
@@ -541,22 +541,16 @@ def test_desk_dashboard_five_recipes_unique_bindings_and_no_history_mislink(tmp_
 
         dash = store.dashboard(WS)
         recipes_by_id = {r["recipeId"]: r for r in dash["recipes"]}
-        assert len(recipes_by_id) == 5
+        assert len(recipes_by_id) == 1
         assert set(recipes_by_id) == set(RECIPES)
 
-        # All 5 watch binding IDs are unique and distinct from the imported history binding
         watch_bids = [r["bindingId"] for r in dash["recipes"]]
-        assert len(set(watch_bids)) == 5
+        assert len(set(watch_bids)) == 1
         assert hist_bid not in set(watch_bids)
 
-        # Only #8 links to its imported Quant history; none of the 4 new recipes mislink to #8
+        # #8 links to its imported Quant history; a custom recipe never mislinks to #8
         assert recipes_by_id["lowvol-daily-v1"]["historyBindingId"] == hist_bid
-        for new_id in (
-            "csi500-lowvol-lowturn-v1",
-            "csi300-lowvol-v1",
-            "csi300-low-turnover-v1",
-            "csi300-momentum-12-1-v1",
-        ):
-            assert recipes_by_id[new_id]["historyBindingId"] is None
+        assert ensure_watch_binding(store, WS, CSI300_LOWVOL_V1) == 1
+        assert watch_config(WS, CSI300_LOWVOL_V1).binding_id != hist_bid
     finally:
         store.close()

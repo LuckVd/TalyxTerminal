@@ -482,6 +482,11 @@ def test_forward_ready_unqualified_receipt_matrix(monkeypatch):
         ("created_before_close", _make_download_job(created_at_ns=before_close_ns)),
         ("created_yesterday_with_covering_end", _make_download_job(created_at_ns=yesterday_ns, end="2026-06-15")),
         ("below_lower_bound_clue_ok", _make_download_job(created_at_ns=after_close_ns, done=999, total=999, failed=0)),
+        ("summarized_symbol_batch_clue_ok", _make_download_job(
+            created_at_ns=after_close_ns,
+            target={"instrument": {"instrumentId": "vi2_1", "symbol": "000155.SZ", "venueId": "CN"}},
+            target_count=10, done=20, total=20, failed=0,
+        )),
         ("next_day_0200_fetch", _make_download_job(created_at_ns=_sh_ns(2026, 6, 16, 2, 0, 0))),
     ]
     for label, job in ready_cases:

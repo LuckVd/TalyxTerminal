@@ -669,6 +669,6 @@ def test_market_daily_update_timeout_stops_followup_requests_and_supports_shares
 
     today = datetime(2026, 12, 17, 18, 30, tzinfo=script.TZ)
     requests = script.build_requests("shares", today)
-    assert [name for name, _ in requests] == ["shares[000905.SH] members", "shares[000300.SH] members"]
+    assert [name for name, _ in requests] == ["shares[000905.SH] members"]
     assert all(request["data"] == [{"kind": "shares"}] for _, request in requests)
     assert all(request["start"] == "2024-01-01" for _, request in requests)

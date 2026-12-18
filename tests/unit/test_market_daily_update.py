@@ -257,41 +257,77 @@ def test_market_daily_update_script_daily_is_serial_incremental_and_bounded():
     daily = script.build_requests("daily", today)
     assert [name for name, _ in daily] == [
         "daily[000905.SH] members",
-        "daily[000300.SH] members",
         "daily[510300.SH+159915.SZ] symbols",
     ]
     for _, request in daily:
         assert request["data"] == script.DATA == [{"kind": "bars", "timeframe": "1d"}, {"kind": "actions"}]
         assert request["start"] == "2026-12-02"
-    for name, request in daily[:2]:
-        assert request["index"] == {"symbol": name[6:15], "at": "2026-12-17"}  # current members at today's date
-    assert daily[2][1]["symbols"] == ["510300.SH", "159915.SZ"]
-    assert script.DAILY_DEADLINE <= 3600
+    assert daily[0][1]["index"] == {"symbol": "000905.SH", "at": "2026-12-17"}
+    assert daily[1][1]["symbols"] == ["510300.SH", "159915.SZ"]
+    assert script.DAILY_DEADLINE == 3 * 3600
 
-    # Weekly/rebalance maintenance owns the full actions review + index shares backfill.
+    # Weekly/rebalance maintenance owns the full actions review + index shares backfill for the active CSI 500 pool.
     maintenance = script.build_requests("maintenance", today)
     assert [name for name, _ in maintenance] == [
         "maintenance[000905.SH] actions",
-        "maintenance[000300.SH] actions",
         "maintenance[000905.SH] shares",
-        "maintenance[000300.SH] shares",
     ]
-    assert [req["data"] for _, req in maintenance[:2]] == [[{"kind": "actions"}], [{"kind": "actions"}]]
-    assert all(req["start"] == "2018-01-01" for _, req in maintenance[:2])
-    assert all(req["data"] == [{"kind": "shares"}] and req["start"] == "2024-01-01" for _, req in maintenance[2:])
+    assert maintenance[0][1]["data"] == [{"kind": "actions"}] and maintenance[0][1]["start"] == "2018-01-01"
+    assert maintenance[1][1]["data"] == [{"kind": "shares"}] and maintenance[1][1]["start"] == "2024-01-01"
     assert all(req["index"]["at"] == "2026-12-17" for _, req in maintenance)
 
     weekly = script.build_requests("weekly", today)
     assert weekly[0][1]["data"] == [{"kind": "bars", "timeframe": "1d"}, {"kind": "actions"}]
     assert weekly[0][1]["start"] == "2018-01-01"
 
-    # Theoretical normal incremental night (500 CSI500 + 300 CSI300 + 2 ETF, strictly serial at 30 RPM):
-    # each instrument needs 1 bars page + 1 adjust-factor page => ~1604 requests ÷ 30 RPM ≈ 54 min <= 60 min.
-    instruments = 500 + 300 + 2
-    requests = instruments * 2
-    theoretical_seconds = requests / 30 * 60
-    assert theoretical_seconds <= 3600
-    assert theoretical_seconds == 3208.0
+
+def test_market_daily_update_tail_retry_recovers_transient_failures(monkeypatch):
+    script = _load_script()
+    monkeypatch.setattr(script, "log", lambda _message: None)
+    monkeypatch.setattr(script, "TAIL_RETRY_WAIT_SECONDS", 0)
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_call(_session, tool, args):
+        calls.append((tool, args))
+        if tool == "market_fetch":
+            return {"taskId": f"t_{len(calls)}"}
+        if tool == "platform_tasks_get":
+            if len([c for c in calls if c[0] == "market_fetch"]) == 1:
+                return {
+                    "state": "completed",
+                    "result": {
+                        "jobId": "job_main",
+                        "instruments": 500,
+                        "completed": 498,
+                        "failureCount": 3,
+                        "failureCounts": {"source_unavailable": 3},
+                        "failures": [
+                            {"target": "000155.SZ", "kind": "bars:1d", "problem": {"code": "source_unavailable"}},
+                            {"target": "000155.SZ", "kind": "actions", "problem": {"code": "source_unavailable"}},
+                            {"target": "000400.SZ", "kind": "bars:1d", "problem": {"code": "source_unavailable"}},
+                        ],
+                        "rows": 1000,
+                    },
+                }
+            return {
+                "state": "completed",
+                "result": {"jobId": "job_retry", "instruments": 2, "completed": 2, "failureCount": 0, "rows": 20},
+            }
+        raise AssertionError(tool)
+
+    monkeypatch.setattr(script, "run_call", fake_call)
+    state: dict = {}
+    ok = asyncio.run(script.fetch_and_wait(
+        None, "daily[000905.SH] members",
+        {"index": {"symbol": "000905.SH", "at": "2026-12-18"}, "data": script.DATA, "start": "2026-12-03"},
+        3600, state,
+    ))
+    assert ok is True
+    fetch_reqs = [args for tool, args in calls if tool == "market_fetch"]
+    assert len(fetch_reqs) == 2
+    assert fetch_reqs[1]["symbols"] == ["000155.SZ", "000400.SZ"]
+    assert state["stats"]["failures"] == 0
+    assert state["stats"]["tailRecovered"] == 2
 
 
 def test_market_daily_update_run_batch_is_strictly_serial(monkeypatch):
