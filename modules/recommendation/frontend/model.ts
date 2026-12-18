@@ -121,6 +121,8 @@ export type Job = {
     blockingCodes?: string[];
     blockingReasons?: { code?: string; message?: string }[];
     missingSymbols?: string[];
+    missingCount?: number;
+    waitingMarket?: boolean;
     reused?: boolean;
     decisionCount?: number;
     simulationCount?: number;

@@ -5,12 +5,13 @@ import {
 } from "@talyx/sdk";
 import { t } from "./i18n";
 import {
-  channelLabel, coverageClassLabel, directionLabel, exitReasonLabel, matchScoreNote, missingFieldLabel, modeLabel,
+  channelLabel, coverageClassLabel, dataQualityStatusLabel, directionLabel, evidenceStatusLabel,
+  exitReasonLabel, matchScoreNote, metricColumnLabel, missingFieldLabel, modeLabel,
   outcomeLabel, scoreMeaning, strategyRationaleText, watchStatusLabel,
 } from "./labels";
 import {
   actualMetrics, classifyRankChange, fixed, formatMarketCap, formatRankDeltaNumber, isComparableDiff, isLiveSnapshot,
-  lists, matchScoreLabel, percent, searchRank, selectionReason, stamp,
+  lists, matchScoreLabel, percent, searchRank, stamp,
   type Channel, type Order, type Payload, type Recipe, type Snapshot, type SnapshotEvent, type SortKey, type Stock, type Summary,
 } from "./model";
 
@@ -24,6 +25,7 @@ interface SnapshotBoardProps {
   narrow: boolean;
   onLookupInstrument?: (instrumentId: string) => void;
   today?: string;
+  nowIso?: string;
 }
 
 type WatchViewFilter = "selected" | "entered" | "retained" | "ranking";
@@ -47,7 +49,7 @@ function renderDeltaCell(row: Stock, first: boolean) {
 }
 
 export function SnapshotBoard({
-  snapshot, summary, recipe, channel, splitWidth, onSplitWidth, narrow, onLookupInstrument, today,
+  snapshot, summary, recipe, channel, splitWidth, onSplitWidth, narrow, onLookupInstrument, today, nowIso,
 }: SnapshotBoardProps) {
   const payload: Payload = snapshot.payload ?? {};
   const effectiveChannel: Channel = payload.channel ?? summary?.channel ?? channel;
@@ -66,9 +68,19 @@ export function SnapshotBoard({
   const comparable = isComparableDiff(diff);
   const tentative = Boolean(payload.tentative || payload.dataQuality?.status === "tentative");
   const missingStocks = payload.missingStocks ?? [];
-  const metricText = (row: Stock) => {
+  const nextBackfillFuture = (() => {
+    if (!payload.nextBackfillAt) return null;
+    const parsed = Date.parse(payload.nextBackfillAt);
+    const refNow = nowIso ? Date.parse(nowIso) : Date.now();
+    if (!Number.isFinite(parsed)) return null;
+    if (Number.isFinite(refNow) && parsed <= refNow) return null;
+    return stamp(payload.nextBackfillAt);
+  })();
+  const metricValueText = (row: Stock) => {
     const metrics = actualMetrics(recipe, row);
-    return metrics.length ? metrics.map(item => `${item.label} ${item.value}`).join(" · ") : "—";
+    if (!metrics.length) return "—";
+    if (metrics.length === 1) return metrics[0]!.value;
+    return metrics.map(item => item.value).join(" · ");
   };
 
   const [watchFilter, setWatchFilter] = useState<WatchViewFilter>("selected");
@@ -202,7 +214,9 @@ export function SnapshotBoard({
     return actualWeights.filter(([name]) => name.toLowerCase().includes(term));
   }, [actualWeights, query]);
 
-  const metaStrip = (
+  // Only non-watch historical import channels (decision / simulation) show a compact provenance strip;
+  // daily watch keeps its metadata in the unified top bar + right-hand inspector to maximize table height.
+  const metaStrip = effectiveChannel === "watch" ? null : (
     <div className="rec-meta-strip">
       <span className="rec-meta-item">
         <span className="rec-meta-label">{t("Session")}</span>
@@ -216,51 +230,6 @@ export function SnapshotBoard({
         <span className="rec-meta-label">{t("Outcome")}</span>
         <span className="rec-meta-value">{outcomeLabel(effectiveOutcome)}</span>
       </span>
-      {effectiveChannel === "watch" && (
-        <>
-          <span className="rec-meta-item">
-            <span className="rec-meta-label">{t("Data cutoff")}</span>
-            <span className="rec-meta-value tx-num">{stamp(payload.dataCutoffAt)}</span>
-          </span>
-          <span className="rec-meta-item">
-            <span className="rec-meta-label">{t("Coverage")}</span>
-            <span className="rec-meta-value tx-num">
-              {payload.rankedCount ?? grouped.ranking.length}/{payload.universeCount ?? "—"}
-              {" · "}
-              {t("Top {count}", { count: payload.selectedCount ?? grouped.selected.length })}
-              {(payload.excludedCount ?? grouped.excluded.length) > 0
-                ? ` · ${t("Excluded {count}", { count: payload.excludedCount ?? grouped.excluded.length })}`
-                : ""}
-            </span>
-          </span>
-          {payload.dataThrough && (
-            <span className="rec-meta-item">
-              <span className="rec-meta-label">{t("Market through")}</span>
-              <span className="rec-meta-value tx-num">{payload.dataThrough}</span>
-            </span>
-          )}
-          {first ? (
-            <span className="rec-meta-item">
-              <span className="rec-meta-label">{t("Comparison")}</span>
-              <span className="rec-meta-value">{t("First observation")}</span>
-            </span>
-          ) : comparable ? (
-            <span className="rec-meta-item">
-              <span className="rec-meta-label">{t("vs {date}", { date: diff?.previousSessionDate ?? "—" })}</span>
-              <span className={diff?.historyGap ? "rec-meta-warn tx-num" : "rec-meta-value tx-num"}>
-                {t("+{entered} / -{exited} / ={retained}", {
-                  entered: diff?.enteredCount ?? grouped.entered.length,
-                  exited: diff?.exitedCount ?? grouped.exited.length,
-                  retained: diff?.retainedCount ?? grouped.retained.length,
-                })}
-                {diff?.historyGap && diff.gapTradingDays?.length
-                  ? ` (${t("gap {count}d", { count: diff.gapTradingDays.length })})`
-                  : ""}
-              </span>
-            </span>
-          ) : null}
-        </>
-      )}
       {effectiveChannel === "decision" && (
         <>
           <span className="rec-meta-item">
@@ -297,51 +266,14 @@ export function SnapshotBoard({
           </span>
         </>
       )}
-      {(!live || effectiveChannel !== "watch") && (
-        <span className="rec-meta-item">
-          <span
-            className="rec-badge"
-            data-tone={effectiveChannel === "watch"
-              ? (tentative ? "warn" : payload.realtime === false ? "replay" : live ? "live" : "replay")
-              : undefined}
-            title={
-              effectiveChannel === "watch"
-                ? t("This list is a historical replay for {date} and does not represent today's live publication.", { date: sessionDate })
-                : effectiveChannel === "decision"
-                  ? t("Shows the original strategy's recorded rebalance targets and weights. Independent daily watch lists never fabricate weights.")
-                  : t("Shows backtest order and fill records from the verified ledger. No real trading account or live order exists.")
-            }
-          >
-            <TxIcon name={effectiveChannel === "watch" ? "history" : "info"} />
-            {effectiveChannel === "watch"
-              ? (tentative
-                ? t("Tentative list")
-                : payload.realtime === false && effectiveMode === "forward"
-                  ? t("Historical revision")
-                  : effectiveMode === "forward" && effectiveValidity === "current"
-                    ? t("Live forward list")
-                    : t("Historical replay snapshot ({mode})", { mode: modeLabel(effectiveMode, effectiveValidity) }))
-              : effectiveChannel === "decision"
-                ? t("Original strategy decision channel (separate from daily watch)")
-                : t("Simulated execution ledger (separate from daily watch and strategy decision)")}
-          </span>
+      <span className="rec-meta-item">
+        <span className="rec-badge">
+          <TxIcon name="info" />
+          {effectiveChannel === "decision"
+            ? t("Original strategy decision channel (separate from daily watch)")
+            : t("Simulated execution ledger (separate from daily watch and strategy decision)")}
         </span>
-      )}
-      {effectiveChannel === "watch" && tentative && (
-        <span className="rec-meta-item">
-          <span className="rec-badge" data-tone="warn">{t("Tentative")}</span>
-        </span>
-      )}
-      {effectiveChannel === "watch" && payload.revisionKind === "data_revision" && (
-        <span className="rec-meta-item">
-          <span className="rec-badge" data-tone="replay">{t("Data revision")}</span>
-        </span>
-      )}
-      {effectiveChannel === "watch" && payload.realtime === false && !tentative && (
-        <span className="rec-meta-item">
-          <span className="rec-badge" data-tone="muted">{t("Historical revision")}</span>
-        </span>
-      )}
+      </span>
       <span className="rec-meta-note">{t("Research only; no live broker or order routing")}</span>
     </div>
   );
@@ -372,31 +304,6 @@ export function SnapshotBoard({
         />
       </div>
 
-      {tentative && (
-        <div className="rec-tentative" role="status">
-          <div className="rec-tentative-head">
-            <span className="rec-badge" data-tone="warn">{t("Tentative")}</span>
-            <span className="rec-tentative-text">
-              {t("Tentative · {complete}/{total} data complete · missing {missing} · next backfill {time}", {
-                complete: payload.completeCount ?? (payload.universeCount ?? 0) - missingStocks.length,
-                total: payload.universeCount ?? 0,
-                missing: missingStocks.length,
-                time: payload.nextBackfillAt ? stamp(payload.nextBackfillAt) : "—",
-              })}
-            </span>
-          </div>
-          {missingStocks.length > 0 && (
-            <div className="rec-missing-list">
-              {missingStocks.slice(0, 12).map(item => (
-                <span key={item.instrumentId ?? item.symbol ?? "missing"} className="rec-chip" data-tone="warn">
-                  {item.symbol ?? item.instrumentId ?? "—"}{(item.fields ?? []).length > 0 ? ` · ${(item.fields ?? []).map(missingFieldLabel).join("/")}` : ""}
-                </span>
-              ))}
-              {missingStocks.length > 12 && <span className="rec-sub">… +{missingStocks.length - 12}</span>}
-            </div>
-          )}
-        </div>
-      )}
       {revisionKind === "data_revision" && (
         <div className="rec-revision-note">
           <span className="rec-badge" data-tone="replay">{t("Data revision")}</span>
@@ -432,9 +339,10 @@ export function SnapshotBoard({
                   {!narrow && <TxTh numeric sort={sortDir("rank")} onClick={() => toggleSort("rank")}>{t("Rank")}</TxTh>}
                   <TxTh sort={sortDir("symbol")} onClick={() => toggleSort("symbol")}>{t("Stock")}</TxTh>
                   <TxTh numeric sort={sortDir("score")} onClick={() => toggleSort("score")} title={matchScoreNote()}>{t("Match score")}</TxTh>
-                  {!narrow && <TxTh>{t("Actual metric")}</TxTh>}
-                  <TxTh>{t("Why selected")}</TxTh>
-                  {!narrow && <TxTh numeric sort={sortDir("rankChange")} onClick={() => toggleSort("rankChange")}>{t("vs previous")}</TxTh>}
+                  {!narrow && <TxTh numeric>{metricColumnLabel(recipe)}</TxTh>}
+                  {!narrow && <TxTh>{t("Industry")}</TxTh>}
+                  {!narrow && <TxTh numeric>{t("Close")}</TxTh>}
+                  {!narrow && !first && <TxTh numeric sort={sortDir("rankChange")} onClick={() => toggleSort("rankChange")}>{t("vs previous")}</TxTh>}
                 </tr>
               </thead>
               <tbody>
@@ -456,11 +364,12 @@ export function SnapshotBoard({
                         {narrow && row.rank != null && <div className="rec-sub">#{row.rank}</div>}
                       </TxTd>
                       <TxTd numeric><span className="rec-match-score">{matchScoreLabel(row, payload)}</span></TxTd>
-                      {!narrow && <TxTd className="rec-sub">{metricText(row)}</TxTd>}
-                      <TxTd className="rec-reason">{selectionReason(recipe, row)}</TxTd>
-                      {!narrow && (
+                      {!narrow && <TxTd numeric className="tx-num">{metricValueText(row)}</TxTd>}
+                      {!narrow && <TxTd className="rec-sub">{row.industry ?? "—"}</TxTd>}
+                      {!narrow && <TxTd numeric className="tx-num">{fixed(row.rawClose, 2)}</TxTd>}
+                      {!narrow && !first && (
                         <TxTd numeric>
-                          {first ? <span className="rec-delta" data-kind="first">{t("First")}</span> : renderDeltaCell(row, first)}
+                          {renderDeltaCell(row, first)}
                         </TxTd>
                       )}
                     </tr>
@@ -924,12 +833,15 @@ export function SnapshotBoard({
           </>
         }
         footer={
-          pickedStock && onLookupInstrument ? (
-            <TxButton size="sm" variant="quiet" onClick={() => onLookupInstrument(pickedStock.instrumentId)}>
-              <TxIcon name="history" />
-              {t("Lookup stock history")}
-            </TxButton>
-          ) : undefined
+          <div className="rec-inspector-foot">
+            {pickedStock && onLookupInstrument ? (
+              <TxButton size="sm" variant="quiet" onClick={() => onLookupInstrument(pickedStock.instrumentId)}>
+                <TxIcon name="history" />
+                {t("Lookup stock history")}
+              </TxButton>
+            ) : null}
+            <span className="rec-inspector-note">{t("Research only; no live broker or order routing")}</span>
+          </div>
         }
       >
         {pickedStock ? (
@@ -1060,13 +972,6 @@ export function SnapshotBoard({
                 </>
               )}
             </dl>
-            {effectiveChannel === "watch" && (
-              <div className="rec-meaning">
-                <div>{strategyRationaleText(recipe)}</div>
-                <div>{scoreMeaning(recipe)}</div>
-                <div>{matchScoreNote()}</div>
-              </div>
-            )}
           </TxSection>
         ) : (
           <TxSection title={t("Selection")}>
@@ -1076,6 +981,14 @@ export function SnapshotBoard({
 
         {tentative && missingStocks.length > 0 && (
           <TxSection title={t("Missing stocks and fields")}>
+            <p className="rec-sub">
+              {t("{complete}/{total} data complete · missing {missing}", {
+                complete: payload.completeCount ?? (payload.universeCount ?? 0) - missingStocks.length,
+                total: payload.universeCount ?? 0,
+                missing: missingStocks.length,
+              })}
+              {nextBackfillFuture ? ` · ${t("Next auto backfill {time}", { time: nextBackfillFuture })}` : ""}
+            </p>
             <div className="rec-missing-list">
               {missingStocks.map(item => (
                 <span key={item.instrumentId ?? item.symbol ?? "missing"} className="rec-chip" data-tone="warn">
@@ -1088,14 +1001,22 @@ export function SnapshotBoard({
 
         <TxSection title={t("Data quality and coverage")}>
           <dl className="rec-kv">
+            <dt>{t("Mode / Validity")}</dt>
+            <dd>
+              {tentative
+                ? t("Tentative")
+                : payload.realtime === false && effectiveMode === "forward"
+                  ? t("Historical revision")
+                  : live ? t("Live today") : modeLabel(effectiveMode, effectiveValidity)}
+            </dd>
             <dt>{t("Data quality")}</dt>
             <dd>
               <span className="rec-badge" data-tone={payload.dataQuality?.status && payload.dataQuality.status !== "passed" ? "warn" : undefined}>
-                {payload.dataQuality?.status ?? "—"}
+                {dataQualityStatusLabel(payload.dataQuality?.status)}
               </span>
             </dd>
             <dt>{t("Evidence")}</dt>
-            <dd>{payload.evidenceStatus ?? "—"}</dd>
+            <dd>{evidenceStatusLabel(payload.evidenceStatus)}</dd>
             <dt>{t("Universe")}</dt>
             <dd className="tx-num">
               {payload.dataQuality?.validInputCount ?? payload.rankedCount ?? grouped.ranking.length}
@@ -1118,6 +1039,18 @@ export function SnapshotBoard({
             )}
             <dt>{t("Observed at")}</dt>
             <dd className="tx-num">{stamp(payload.observedAt ?? snapshot.publishedAtMs)}</dd>
+            {!first && comparable && (
+              <>
+                <dt>{t("vs {date}", { date: diff?.previousSessionDate ?? "—" })}</dt>
+                <dd className="tx-num">
+                  {t("+{entered} / -{exited} / ={retained}", {
+                    entered: diff?.enteredCount ?? grouped.entered.length,
+                    exited: diff?.exitedCount ?? grouped.exited.length,
+                    retained: diff?.retainedCount ?? grouped.retained.length,
+                  })}
+                </dd>
+              </>
+            )}
             <dt>{t("Revision")}</dt>
             <dd className="tx-num">r{snapshot.revisionNo}</dd>
           </dl>
@@ -1130,6 +1063,11 @@ export function SnapshotBoard({
 
         {recipe && effectiveChannel === "watch" && (
           <TxSection title={t("Recipe provenance")} collapsible defaultOpen={false}>
+            <div className="rec-meaning">
+              <div>{strategyRationaleText(recipe)}</div>
+              <div>{scoreMeaning(recipe)}</div>
+              <div>{matchScoreNote()}</div>
+            </div>
             <dl className="rec-kv">
               <dt>{t("Recipe")}</dt>
               <dd className="tx-num">{recipe.recipeId} v{recipe.recipeVersion}</dd>

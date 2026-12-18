@@ -142,9 +142,15 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { SnapshotBoard } from "./SnapshotBoard";
 import type { Snapshot } from "./model";
 
-describe("tentative list surface", () => {
-  it("shows 暂定 banner text, missing stocks and keeps missing stock out of exits", () => {
-    const ranking = rankingOf(20).map((row, i) => ({ ...row, matchScore: Math.round((100 * (20 - i - 1)) / 19 * 10) / 10 }));
+describe("tentative list surface and Scheme B layout", () => {
+  it("keeps tentative missing details in inspector, uses dynamic metric/industry/close columns, and keeps missing stock out of exits", () => {
+    const ranking = rankingOf(20).map((row, i) => ({
+      ...row,
+      rawVolatility: 0.015 + i * 0.001,
+      industry: "电子",
+      rawClose: 12.34,
+      matchScore: Math.round((100 * (20 - i - 1)) / 19 * 10) / 10,
+    }));
     const payload: Payload = {
       channel: "watch", mode: "forward", validity: "current", outcome: "selected",
       sessionDate: "2026-12-15", strategyName: "测试策略", recipeId: "lowvol-daily-v1",
@@ -158,16 +164,68 @@ describe("tentative list surface", () => {
     const snapshot: Snapshot = { snapshotId: "s1", revisionNo: 1, validity: "current", payload };
     const html = renderToStaticMarkup(createElement(SnapshotBoard, {
       snapshot, recipe: baseRecipe(), channel: "watch", splitWidth: 360, onSplitWidth: () => {},
-      narrow: false, summary: undefined,
+      narrow: false, summary: undefined, nowIso: "2026-12-15T20:00:00+08:00",
     }));
-    expect(html).toContain("Tentative · 499/500 data complete · missing 1 · next backfill");
+    // No redundant top meta-strip or yellow tentative banner above table; missing details live cleanly in inspector.
+    expect(html).not.toContain("rec-meta-strip");
+    expect(html).not.toContain("rec-tentative");
+    expect(html).toContain("499/500 data complete · missing 1");
+    expect(html).toContain("Next auto backfill");
     expect(html).toContain("600999.SH");
     expect(html).toContain("Daily bars/Share capital");
     expect(html).toContain("Match score");
-    expect(html).toContain("Why selected");
-    expect(html).toContain("Actual metric");
+    expect(html).toContain("250d volatility");
+    expect(html).toContain("Industry");
+    expect(html).toContain("Close");
+    expect(html).not.toContain("Why selected");
     expect(html).toContain("Tentative list: missing stocks are not reported as exits.");
-    expect(html).toContain("Match score only reflects");
+    // Expired backfill timestamps are omitted instead of displaying stale past times.
+    const staleHtml = renderToStaticMarkup(createElement(SnapshotBoard, {
+      snapshot, recipe: baseRecipe(), channel: "watch", splitWidth: 360, onSplitWidth: () => {},
+      narrow: false, summary: undefined, nowIso: "2026-12-18T22:00:00+08:00",
+    }));
+    expect(staleHtml).not.toContain("Next auto backfill");
+  });
+
+  it("TodayView hides strategy switcher when only 1 strategy exists, merges same-day backfill+gap notices, and displays missingCount", () => {
+    const recipe = baseRecipe();
+    const dashboard: Dashboard = {
+      today: "2026-12-18", now: "2026-12-18T22:00:00+08:00", recipes: [recipe],
+      bindings: [{
+        bindingId: "b", activation: "enabled", currentRevision: 1, activeRevision: 1,
+        verified: true, recipeId: recipe.recipeId, baselineRunId: "run",
+      }],
+      history: [],
+      backfills: [{
+        workspaceId: "ws", bindingId: "b", revision: 1, recipeId: recipe.recipeId,
+        sessionDate: "2026-12-18", state: "pending", attempts: 0,
+        nextAtMs: Date.parse("2026-12-19T02:00:00+08:00"),
+        lastError: "500 stocks stale",
+      }],
+      jobs: [{
+        id: "j1", bindingId: "b", revision: 1, mode: "forward", sessionDate: "2026-12-18",
+        state: "blocked", stage: "readiness", createdAtMs: 1000, finishedAtMs: 2000, cancellable: false,
+        result: {
+          blockingCodes: ["signal_stale", "coverage_unexplained"],
+          missingSymbols: ["000009.SZ", "000021.SZ"],
+          missingCount: 500,
+          waitingMarket: true,
+        },
+      }],
+      continuous: { status: "ok", blockingCodes: [], reasons: [] },
+      notifications: false,
+    };
+    const html = renderToStaticMarkup(createElement(TodayView, {
+      dashboard, recipeId: recipe.recipeId, onSelectRecipe: () => {}, channel: "watch", onSelectChannel: () => {},
+      selectedSnapshotId: null, onSelectSnapshot: () => {}, snapshot: null, snapshotLoading: false,
+      snapshotError: null, onRetrySnapshot: () => {}, onStartRun: async () => {}, onCancelJob: async () => {},
+      onToggleBinding: async () => {}, actionBusy: false, splitWidth: 360, onSplitWidth: () => {},
+      narrow: false, onLookupInstrument: () => {}, onOpenManage: () => {},
+    }));
+    expect(html).not.toContain("rec-roster");
+    expect((html.match(/class="rec-notice[" ]/g) ?? []).length).toBe(1);
+    expect(html).toContain("Waiting for post-close market data (2026-12-18)");
+    expect(html).toContain("Missing symbols (500): 000009.SZ, 000021.SZ");
   });
 });
 

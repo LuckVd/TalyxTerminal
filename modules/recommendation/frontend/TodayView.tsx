@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from "react";
 import {
-  TxAlert, TxButton, TxEmpty, TxIcon, TxIconButton, TxSegmented, TxSelect, TxSkeleton, TxStatus, TxSwitch,
+  TxButton, TxEmpty, TxIcon, TxIconButton, TxSegmented, TxSelect, TxSkeleton, TxStatus, TxSwitch, TxAlert,
 } from "@talyx/sdk";
 import { t } from "./i18n";
 import {
@@ -54,6 +54,12 @@ function jobProgressText(job: Job): string {
   return progress.message || phase;
 }
 
+function isFutureMs(ms?: number | null, nowIso?: string): boolean {
+  if (ms == null || !Number.isFinite(ms)) return false;
+  const now = nowIso ? Date.parse(nowIso) : Date.now();
+  return Number.isFinite(now) ? ms > now : ms > Date.now();
+}
+
 export function TodayView({
   dashboard, recipeId, onSelectRecipe, channel, onSelectChannel,
   selectedSnapshotId, onSelectSnapshot, snapshot, snapshotLoading, snapshotError, onRetrySnapshot,
@@ -102,13 +108,11 @@ export function TodayView({
       : undefined,
     [dashboard.jobs, activeRecipe, channel, shownSummary],
   );
-  const unresolvedCount = dashboard.unresolvedCount ?? dashboard.jobs.filter(job => job.state === "blocked" || job.state === "failed").length;
   const newerAvailable = Boolean(
     selectedSnapshotId && defaultSummary && shownSummary && defaultSummary.snapshotId !== shownSummary.snapshotId
     && defaultSummary.sessionDate >= shownSummary.sessionDate
     && sortSummariesNewest([defaultSummary, shownSummary])[0]?.snapshotId === defaultSummary.snapshotId,
   );
-
 
   useEffect(() => {
     if (channel !== "watch" && !hasHistoryBinding) onSelectChannel("watch");
@@ -124,43 +128,42 @@ export function TodayView({
     const best = bestSnapshot(watchRows);
     const busy = dashboard.jobs.find(job => job.bindingId === recipe.bindingId && isBusy(job));
     const gap = latestGap(dashboard.jobs, recipe.bindingId, best);
-    return { recipe, binding, best, busy, gap };
+    const hardGap = gap && !gap.result?.waitingMarket;
+    return { recipe, binding, best, busy, gap: hardGap ? gap : undefined };
   }), [recipes, bindingMap, dashboard.history, dashboard.jobs]);
 
   const live = shownSummary ? isLiveSnapshot(shownSummary, dashboard.today) : false;
   const verified = Boolean(watchBinding?.verified);
   const autoEnabled = watchBinding?.activation === "enabled";
   const workState = activeRecipe ? dashboard.workStates?.[activeRecipe.bindingId] : undefined;
+  const isWaitingGap = Boolean(gapJob && gapJob.state === "blocked" && gapJob.result?.waitingMarket);
+  const isHardGap = Boolean(gapJob && !isWaitingGap);
 
   const statusPill = useMemo((): { tone: string; text: string } => {
     if (activeBusyJob) {
-      return { tone: "busy", text: `${jobProgressText(activeBusyJob)} · ${jobPhaseLabel(activeBusyJob.progress?.phase || activeBusyJob.stage)}` };
+      return { tone: "busy", text: jobProgressText(activeBusyJob) };
     }
-    if (gapJob && (gapJob.state === "blocked" || gapJob.state === "failed")) {
-      return { tone: "warn", text: t("Needs attention") };
-    }
+    if (isHardGap) return { tone: "warn", text: t("Needs attention") };
     if (!verified) return { tone: "muted", text: t("Trial run required") };
-    if (shownSummary?.tentative) return { tone: "warn", text: t("Tentative list") };
+    if (shownSummary?.tentative) return { tone: "warn", text: t("Tentative") };
     if (shownSummary && (shownSummary.revisionKind === "data_revision" || shownSummary.realtime === false)) {
       return { tone: "replay", text: t("Historical revision") };
     }
-    if (!autoEnabled) {
-      const session = workState?.session;
-      if (session === "closed") return { tone: "muted", text: t("Market closed · auto paused") };
-      if (session === "waiting_market") return { tone: "muted", text: t("Waiting for close · auto paused") };
-      return { tone: "muted", text: t("Auto paused · manual run available") };
+    if (shownSummary && live) return { tone: "live", text: t("Live today") };
+    if (shownSummary) {
+      return {
+        tone: "replay",
+        text: shownSummary.mode === "forward" && shownSummary.validity === "current"
+          ? t("Previous period") : t("Historical replay"),
+      };
     }
+    if (!autoEnabled) return { tone: "muted", text: t("Paused") };
     const session = workState?.session;
     if (session === "waiting_market") return { tone: "muted", text: t("Waiting for market close") };
     if (session === "closed") return { tone: "muted", text: t("Market closed") };
     if (session === "calendar_unknown") return { tone: "warn", text: t("Trading calendar unavailable") };
-    if (shownSummary && live) return { tone: "live", text: t("Generated") };
-    if (shownSummary) {
-      return { tone: "replay", text: shownSummary.mode === "forward" && shownSummary.validity === "current"
-        ? t("Previous period") : t("Trial list") };
-    }
     return { tone: "muted", text: t("Not generated") };
-  }, [activeBusyJob, gapJob, verified, autoEnabled, workState, shownSummary, live]);
+  }, [activeBusyJob, isHardGap, verified, autoEnabled, workState, shownSummary, live]);
 
   const action = todayPrimaryAction({
     verified,
@@ -187,8 +190,19 @@ export function TodayView({
             : action.kind === "closed" ? t("Market closed")
               : action.kind === "unavailable" ? t("Target date unavailable")
                 : t("Running");
-  const nextCheck = workState?.nextCheckAt || dashboard.nextCheckAt;
-  const lastUpdated = shownSummary ? stamp(shownSummary.publishedAtMs) : (snapshot ? stamp(snapshot.publishedAtMs) : "—");
+
+  const snapPayload = snapshot?.payload;
+  const coverageText = snapPayload && channel === "watch"
+    ? `${snapPayload.rankedCount ?? (snapPayload.ranking?.length ?? "—")}/${snapPayload.universeCount ?? "—"}`
+    : null;
+  const lastUpdated = shownSummary ? stamp(shownSummary.publishedAtMs) : (snapshot ? stamp(snapshot.publishedAtMs) : null);
+  const matchingBackfill = activeBackfill && (!gapJob || activeBackfill.sessionDate === gapJob.sessionDate)
+    ? activeBackfill : undefined;
+  const noticeBackfillTime = matchingBackfill && isFutureMs(matchingBackfill.nextAtMs, dashboard.now)
+    ? stamp(matchingBackfill.nextAtMs) : null;
+  const showBackfillNotice = Boolean(
+    activeBackfill && (activeBackfill.lastError || (activeBackfill.missingStocks?.length ?? 0) > 0),
+  );
 
   if (recipes.length === 0) {
     return (
@@ -202,71 +216,306 @@ export function TodayView({
     );
   }
 
+  // Unified single-slot notice strip (at most ONE notice ever renders between toolbar and Split)
+  const renderNotice = () => {
+    if (activeBusyJob) {
+      return (
+        <div className="rec-notice rec-notice-row" data-tone="info" role="status">
+          <TxStatus tone="busy" label={jobProgressText(activeBusyJob)} />
+          <span className="rec-sub">
+            {activeBusyJob.progress?.updatedAtMs ? `${t("Last progress")} ${stamp(activeBusyJob.progress.updatedAtMs)}` : ""}
+            {activeBusyJob.queuePosition ? ` · ${t("Queue position {position}", { position: activeBusyJob.queuePosition })}` : ""}
+          </span>
+          <span className="tx-spacer" />
+          {activeBusyJob.cancellable && (
+            <TxButton size="sm" variant="quiet" disabled={actionBusy} onClick={() => void onCancelJob(activeBusyJob.id)}>
+              <TxIcon name="stop" />
+              {t("Cancel")}
+            </TxButton>
+          )}
+        </div>
+      );
+    }
+
+    if (newerAvailable && defaultSummary) {
+      return (
+        <div className="rec-notice rec-notice-row" data-tone="watch" role="status">
+          <TxIcon name="info" />
+          <span className="rec-notice-title">{t("A new list is available for {date}", { date: defaultSummary.sessionDate })}</span>
+          <span className="rec-sub">
+            {t("You are viewing a fixed historical date ({date}); nothing jumps automatically.", { date: shownSummary?.sessionDate ?? "—" })}
+          </span>
+          <span className="tx-spacer" />
+          <TxButton size="sm" variant="primary" onClick={() => onSelectSnapshot(null)}>
+            {t("View new list")}
+          </TxButton>
+        </div>
+      );
+    }
+
+    if (gapJob) {
+      const missingList = gapJob.result?.missingSymbols ?? [];
+      const totalMissing = gapJob.result?.missingCount ?? missingList.length;
+      const nextStep = blockingNextStep(
+        gapJob.result?.blockingCodes ?? [],
+        gapJob.sessionDate,
+        dashboard.suggestedReplayDate || dashboard.today,
+      );
+      const tone = isWaitingGap ? "info" : (gapJob.state === "blocked" ? "watch" : "failed");
+      const headline = isWaitingGap
+        ? t("Waiting for post-close market data ({date})", { date: gapJob.sessionDate })
+        : gapJob.state === "blocked"
+          ? t("Data gate blocked on {date} — no snapshot published, no exits reported", { date: gapJob.sessionDate })
+          : t("Run failed on {date}", { date: gapJob.sessionDate });
+      return (
+        <div className="rec-notice" data-tone={tone}>
+          <details className="rec-notice-details">
+            <summary className="rec-notice-summary">
+              <TxIcon name={isWaitingGap ? "history" : "alert"} />
+              <span className="rec-notice-title">{headline}</span>
+              {noticeBackfillTime && (
+                <span className="rec-sub">
+                  {"· "}
+                  {t("Next auto backfill {time}", { time: noticeBackfillTime })}
+                </span>
+              )}
+              {shownSummary && (
+                <span className="rec-sub">
+                  {"· "}
+                  {shownSummary.tentative
+                    ? t("Showing tentative list ({date}) below", { date: shownSummary.sessionDate })
+                    : t("Showing prior snapshot ({date}) below", { date: shownSummary.sessionDate })}
+                </span>
+              )}
+              <span className="tx-spacer" />
+              <span className="rec-notice-toggle">{t("Details")}</span>
+            </summary>
+            <div className="rec-notice-body">
+              {gapJob.result?.blockingCodes && gapJob.result.blockingCodes.length > 0 && (
+                <div className="rec-chips">
+                  {gapJob.result.blockingCodes.map(code => (
+                    <span key={code} className="rec-chip" data-tone={isWaitingGap ? undefined : "warn"}>
+                      {blockingCodeLabel(code)} ({code})
+                    </span>
+                  ))}
+                </div>
+              )}
+              {missingList.length > 0 && (
+                <div className="rec-notice-line">
+                  {t("Missing symbols ({count}): {symbols}", {
+                    count: totalMissing,
+                    symbols: missingList.slice(0, 12).join(", "),
+                  })}
+                  {totalMissing > 12 ? ` …` : ""}
+                </div>
+              )}
+              {gapJob.result?.message && (
+                <div className="rec-notice-line">{gapJob.result.message}</div>
+              )}
+              {nextStep && (
+                <div className="rec-notice-line rec-sub">{nextStep}</div>
+              )}
+              <div className="rec-action-row">
+                <TxButton size="sm" variant="quiet" onClick={onOpenManage}>
+                  {t("Inspect jobs")}
+                </TxButton>
+              </div>
+            </div>
+          </details>
+        </div>
+      );
+    }
+
+    if (!verified && activeRecipe) {
+      return (
+        <div className="rec-notice rec-notice-row" data-tone="info">
+          <TxIcon name="info" />
+          <span className="rec-sub">
+            {t("Run a historical replay on {date} to verify this strategy, then enable automatic post-close updates.", {
+              date: dashboard.suggestedReplayDate || dashboard.today,
+            })}
+          </span>
+        </div>
+      );
+    }
+
+    if (showBackfillNotice && activeBackfill) {
+      const nextTime = isFutureMs(activeBackfill.nextAtMs, dashboard.now) ? stamp(activeBackfill.nextAtMs) : null;
+      return (
+        <div className="rec-notice" data-tone="info">
+          <details className="rec-notice-details">
+            <summary className="rec-notice-summary">
+              <TxIcon name="history" />
+              <span className="rec-notice-title">{t("Backfill pending for {date}", { date: activeBackfill.sessionDate })}</span>
+              {nextTime && (
+                <span className="rec-sub">
+                  {"· "}
+                  {t("Next auto backfill {time}", { time: nextTime })}
+                </span>
+              )}
+              <span className="tx-spacer" />
+              <span className="rec-notice-toggle">{t("Details")}</span>
+            </summary>
+            <div className="rec-notice-body">
+              <div className="rec-notice-line">
+                {t("Missing stocks are still being collected in the background. Next attempt: {time}.", {
+                  time: activeBackfill.nextAtMs ? stamp(activeBackfill.nextAtMs) : "—",
+                })}
+                {activeBackfill.lastError ? ` · ${activeBackfill.lastError}` : ""}
+              </div>
+              <div className="rec-action-row">
+                <TxButton size="sm" variant="quiet" onClick={onOpenManage}>
+                  {t("Inspect jobs")}
+                </TxButton>
+              </div>
+            </div>
+          </details>
+        </div>
+      );
+    }
+
+    return null;
+  };
+
   return (
     <div className="rec-body">
-      <div className="rec-roster" role="tablist" aria-label={t("Strategy overview")}>
-        {rosterRows.map(({ recipe, binding, best, busy, gap }) => {
-          const isCurrent = activeRecipe?.recipeId === recipe.recipeId;
-          const rowLive = best ? isLiveSnapshot(best, dashboard.today) : false;
-          const dotTone = gap ? "warn" : busy ? "busy" : best ? (rowLive ? "live" : "replay") : "muted";
-          const title = [
-            shortStrategyName(recipe),
-            best ? `${rowLive ? t("Live today") : t("Historical replay")} ${best.sessionDate}` : t("No snapshot yet"),
-            activationLabel(binding?.activation),
-            binding?.verified ? t("Verified") : t("Unverified"),
-          ].filter(Boolean).join(" · ");
-          return (
-            <div
-              key={recipe.recipeId}
-              role="tab"
-              tabIndex={0}
-              aria-selected={isCurrent}
-              title={title}
-              className="rec-roster-row"
-              data-active={isCurrent ? "true" : undefined}
-              onClick={() => { if (!isCurrent) onSelectRecipe(recipe.recipeId); }}
-              onKeyDown={event => {
-                if ((event.key === "Enter" || event.key === " ") && !isCurrent) {
-                  event.preventDefault();
-                  onSelectRecipe(recipe.recipeId);
-                }
-              }}
-            >
-              <span className="rec-roster-dot" data-tone={dotTone} aria-hidden="true" />
-              <span className="rec-roster-name">{shortStrategyName(recipe)}</span>
-              <span className="rec-roster-date tx-num">{best?.sessionDate ?? "—"}</span>
-            </div>
-          );
-        })}
-      </div>
+      {recipes.length > 1 && (
+        <div className="rec-roster" role="tablist" aria-label={t("Strategy overview")}>
+          {rosterRows.map(({ recipe, binding, best, busy, gap }) => {
+            const isCurrent = activeRecipe?.recipeId === recipe.recipeId;
+            const rowLive = best ? isLiveSnapshot(best, dashboard.today) : false;
+            const dotTone = gap ? "warn" : busy ? "busy" : best ? (rowLive ? "live" : "replay") : "muted";
+            const title = [
+              shortStrategyName(recipe),
+              best ? `${rowLive ? t("Live today") : t("Historical replay")} ${best.sessionDate}` : t("No snapshot yet"),
+              activationLabel(binding?.activation),
+              binding?.verified ? t("Verified") : t("Unverified"),
+            ].filter(Boolean).join(" · ");
+            return (
+              <div
+                key={recipe.recipeId}
+                role="tab"
+                tabIndex={0}
+                aria-selected={isCurrent}
+                title={title}
+                className="rec-roster-row"
+                data-active={isCurrent ? "true" : undefined}
+                onClick={() => { if (!isCurrent) onSelectRecipe(recipe.recipeId); }}
+                onKeyDown={event => {
+                  if ((event.key === "Enter" || event.key === " ") && !isCurrent) {
+                    event.preventDefault();
+                    onSelectRecipe(recipe.recipeId);
+                  }
+                }}
+              >
+                <span className="rec-roster-dot" data-tone={dotTone} aria-hidden="true" />
+                <span className="rec-roster-name">{shortStrategyName(recipe)}</span>
+                <span className="rec-roster-date tx-num">{best?.sessionDate ?? "—"}</span>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {activeRecipe && (
-        <section className="rec-hero" aria-label={t("Today's picks summary")}>
-          <div className="rec-hero-main">
-            <div className="rec-hero-title-row">
-              <h2 className="rec-hero-title">{activeRecipe.strategyName || shortStrategyName(activeRecipe)}</h2>
-              <span className="rec-badge" data-tone={statusPill.tone}>{statusPill.text}</span>
+        <div className="rec-bar" role="toolbar" aria-label={t("Daily picks controls")}>
+          <div className="rec-bar-main">
+            <h2
+              className="rec-bar-title"
+              title={[activeRecipe.strategyName, strategyRationaleText(activeRecipe)].filter(Boolean).join(" — ")}
+            >
+              {shortStrategyName(activeRecipe)}
+            </h2>
+
+            <span className="rec-bar-sep" aria-hidden="true" />
+
+            <div className="rec-control-group">
+              <TxIconButton
+                size="sm"
+                variant="outline"
+                icon="arrow-left"
+                label={t("Older session")}
+                disabled={currentIdx < 0 || currentIdx >= channelSummaries.length - 1}
+                onClick={() => {
+                  const older = channelSummaries[currentIdx + 1];
+                  if (older) onSelectSnapshot(older.snapshotId);
+                }}
+              />
+              <TxSelect
+                className="rec-select-date"
+                aria-label={t("Trading session")}
+                value={shownSummary?.snapshotId ?? ""}
+                disabled={channelSummaries.length === 0}
+                onChange={event => onSelectSnapshot(event.target.value || null)}
+              >
+                {channelSummaries.length === 0 ? (
+                  <option value="">{t("No sessions")}</option>
+                ) : (
+                  channelSummaries.map(row => (
+                    <option key={row.snapshotId} value={row.snapshotId}>
+                      {`${row.sessionDate} · ${row.tentative
+                        ? t("Tentative")
+                        : row.revisionKind === "data_revision" || row.realtime === false
+                          ? t("Historical revision")
+                          : isLiveSnapshot(row, dashboard.today)
+                            ? t("Live today")
+                            : row.mode === "forward" && row.validity === "current"
+                              ? t("Previous period")
+                              : modeLabel(row.mode, row.validity)}`}
+                    </option>
+                  ))
+                )}
+              </TxSelect>
+              <TxIconButton
+                size="sm"
+                variant="outline"
+                icon="arrow-right"
+                label={t("Newer session")}
+                disabled={currentIdx <= 0}
+                onClick={() => {
+                  const newer = channelSummaries[currentIdx - 1];
+                  if (newer) onSelectSnapshot(newer.snapshotId);
+                }}
+              />
             </div>
-            <p className="rec-hero-rationale">{strategyRationaleText(activeRecipe)}</p>
-            <div className="rec-hero-meta">
-              <span className="rec-meta-item">
-                <span className="rec-meta-label">{t("Trading day")}</span>
-                <span className="rec-meta-value tx-num">{shownSummary?.sessionDate ?? workState?.today ?? dashboard.today}</span>
-              </span>
-              <span className="rec-meta-item">
-                <span className="rec-meta-label">{t("Updated at")}</span>
-                <span className="rec-meta-value tx-num">{lastUpdated}</span>
-              </span>
-              {shownSummary && (
+
+            <span
+              className="rec-badge"
+              data-tone={statusPill.tone}
+              title={shownSummary?.tentative && snapPayload?.missingStocks?.length
+                ? t("Missing {count} stock(s); see details in inspector", { count: snapPayload.missingStocks.length })
+                : undefined}
+            >
+              {statusPill.text}
+            </span>
+
+            {hasHistoryBinding ? (
+              <TxSegmented<Channel>
+                size="sm"
+                label={t("Snapshot channel")}
+                value={channel}
+                onChange={onSelectChannel}
+                options={[
+                  { value: "watch", label: channelLabel("watch") },
+                  { value: "decision", label: channelLabel("decision") },
+                  { value: "simulation", label: channelLabel("simulation") },
+                ]}
+              />
+            ) : null}
+          </div>
+
+          <div className="rec-bar-actions">
+            <div className="rec-bar-meta">
+              {coverageText && (
                 <span className="rec-meta-item">
-                  <span className="rec-meta-label">{t("List status")}</span>
-                  <span className="rec-meta-value">
-                    {shownSummary.tentative
-                      ? t("Tentative")
-                      : shownSummary.revisionKind === "data_revision" || shownSummary.realtime === false
-                        ? t("Historical revision")
-                        : shownSummary.mode === "replay" ? t("Trial list") : live ? t("Complete") : t("Previous period")}
-                  </span>
+                  <span className="rec-meta-label">{t("Coverage")}</span>
+                  <span className="rec-meta-value tx-num">{coverageText}</span>
+                </span>
+              )}
+              {lastUpdated && (
+                <span className="rec-meta-item">
+                  <span className="rec-meta-label">{t("Updated at")}</span>
+                  <span className="rec-meta-value tx-num">{lastUpdated}</span>
                 </span>
               )}
               {verified && targetLoading && (
@@ -281,25 +530,14 @@ export function TodayView({
                   <span className="rec-meta-warn">{t("Target date unavailable")}</span>
                 </span>
               )}
-              {verified && targetInfo && (
+              {verified && targetInfo?.sessionDate && (!shownSummary || targetInfo.sessionDate !== shownSummary.sessionDate) && (
                 <span className="rec-meta-item">
                   <span className="rec-meta-label">{t("Run target")}</span>
-                  <span className="rec-meta-value tx-num">
-                    {targetInfo.sessionDate ?? "—"}
-                    {targetInfo.sessionDate && shownSummary && targetInfo.sessionDate !== shownSummary.sessionDate
-                      ? ` (${t("differs from shown {date}", { date: shownSummary.sessionDate })})` : ""}
-                  </span>
-                </span>
-              )}
-              {!activeBusyJob && nextCheck && (
-                <span className="rec-meta-item">
-                  <span className="rec-meta-label">{t("Next check")}</span>
-                  <span className="rec-meta-value tx-num">{stamp(nextCheck)}</span>
+                  <span className="rec-meta-value tx-num">{targetInfo.sessionDate}</span>
                 </span>
               )}
             </div>
-          </div>
-          <div className="rec-hero-actions">
+
             <label className="rec-auto-switch">
               <span className="rec-meta-label">{t("Auto after close")}</span>
               <TxSwitch
@@ -323,210 +561,10 @@ export function TodayView({
               {primaryLabel}
             </TxButton>
           </div>
-        </section>
-      )}
-
-      {activeBackfill && (activeBackfill.lastError || (activeBackfill.missingStocks?.length ?? 0) > 0) && (
-        <div className="rec-banner">
-          <TxAlert tone="watch" title={t("Backfill pending for {date}", { date: activeBackfill.sessionDate })}>
-            {t("Missing stocks are still being collected in the background. Next attempt: {time}.", {
-              time: activeBackfill.nextAtMs ? stamp(activeBackfill.nextAtMs) : "—",
-            })}
-            {activeBackfill.lastError ? <> · {activeBackfill.lastError}</> : null}
-          </TxAlert>
         </div>
       )}
 
-      {!verified && activeRecipe && (
-        <div className="rec-banner">
-          <span className="rec-empty-inline">
-            {t("Run a historical replay on {date} to verify this strategy, then enable automatic post-close updates.", { date: dashboard.suggestedReplayDate || dashboard.today })}
-            {" · "}
-            {t("First use: run a trial on the most recent complete trading day. After it passes, use manual runs or turn on auto.")}
-          </span>
-        </div>
-      )}
-
-      {activeBusyJob && (
-        <div className="rec-banner rec-progress-banner" role="status">
-          <div className="rec-control-group">
-            <TxStatus tone="busy" label={jobProgressText(activeBusyJob)} />
-            <span className="rec-sub">
-              {jobProgressText(activeBusyJob)}
-              {activeBusyJob.progress?.updatedAtMs ? ` · ${t("Last progress")} ${stamp(activeBusyJob.progress.updatedAtMs)}` : ""}
-              {activeBusyJob.queuePosition ? ` · ${t("Queue position {position}", { position: activeBusyJob.queuePosition })}` : ""}
-            </span>
-          </div>
-          {activeBusyJob.cancellable && (
-            <TxButton size="sm" disabled={actionBusy} onClick={() => void onCancelJob(activeBusyJob.id)}>
-              <TxIcon name="stop" />
-              {t("Cancel")}
-            </TxButton>
-          )}
-        </div>
-      )}
-
-      <div className="rec-controls" role="toolbar" aria-label={t("Daily picks controls")}>
-        <div className="rec-control-group">
-          <TxIconButton
-            size="sm"
-            variant="outline"
-            icon="arrow-left"
-            label={t("Older session")}
-            disabled={currentIdx < 0 || currentIdx >= channelSummaries.length - 1}
-            onClick={() => {
-              const older = channelSummaries[currentIdx + 1];
-              if (older) onSelectSnapshot(older.snapshotId);
-            }}
-          />
-          <TxSelect
-            className="rec-select-date"
-            aria-label={t("Trading session")}
-            value={shownSummary?.snapshotId ?? ""}
-            disabled={channelSummaries.length === 0}
-            onChange={event => onSelectSnapshot(event.target.value || null)}
-          >
-            {channelSummaries.length === 0 ? (
-              <option value="">{t("No sessions")}</option>
-            ) : (
-              channelSummaries.map(row => (
-                <option key={row.snapshotId} value={row.snapshotId}>
-                  {`${row.sessionDate} · ${row.tentative
-                    ? t("Tentative")
-                    : row.revisionKind === "data_revision" || row.realtime === false
-                      ? t("Historical revision")
-                      : isLiveSnapshot(row, dashboard.today)
-                        ? t("Live today")
-                        : row.mode === "forward" && row.validity === "current"
-                          ? t("Previous period")
-                          : modeLabel(row.mode, row.validity)}`}
-                </option>
-              ))
-            )}
-          </TxSelect>
-          <TxIconButton
-            size="sm"
-            variant="outline"
-            icon="arrow-right"
-            label={t("Newer session")}
-            disabled={currentIdx <= 0}
-            onClick={() => {
-              const newer = channelSummaries[currentIdx - 1];
-              if (newer) onSelectSnapshot(newer.snapshotId);
-            }}
-          />
-        </div>
-
-        {shownSummary && (
-          <span className="rec-badge" data-tone={shownSummary.tentative ? "warn" : live ? "live" : "replay"}>
-            <TxIcon name={live ? "check-circle" : "history"} />
-            {shownSummary.tentative
-              ? t("Tentative")
-              : shownSummary.revisionKind === "data_revision" || shownSummary.realtime === false
-                ? t("Historical revision")
-                : live ? t("Live today") : t("Historical replay")}
-            {shownSummary.validity === "expired" ? ` · ${t("Expired")}` : ""}
-          </span>
-        )}
-
-        {hasHistoryBinding ? (
-          <TxSegmented<Channel>
-            size="sm"
-            label={t("Snapshot channel")}
-            value={channel}
-            onChange={onSelectChannel}
-            options={[
-              { value: "watch", label: channelLabel("watch") },
-              { value: "decision", label: channelLabel("decision") },
-              { value: "simulation", label: channelLabel("simulation") },
-            ]}
-          />
-        ) : null}
-
-        <span className="tx-spacer" />
-        {unresolvedCount > 0 && (
-          <TxButton size="sm" variant="quiet" onClick={onOpenManage}>
-            <TxIcon name="alert" />
-            {t("{count} items need attention", { count: unresolvedCount })}
-          </TxButton>
-        )}
-      </div>
-
-      {newerAvailable && defaultSummary && (
-        <div className="rec-banner">
-          <TxAlert
-            tone="watch"
-            title={t("A new list is available for {date}", { date: defaultSummary.sessionDate })}
-            actions={
-              <TxButton size="sm" variant="primary" onClick={() => onSelectSnapshot(null)}>
-                {t("View new list")}
-              </TxButton>
-            }
-          >
-            {t("You are viewing a fixed historical date ({date}); nothing jumps automatically.", { date: shownSummary?.sessionDate ?? "—" })}
-          </TxAlert>
-        </div>
-      )}
-
-      {gapJob && !activeBusyJob && (
-        <div className="rec-banner">
-          <TxAlert
-            tone={gapJob.state === "blocked" ? "watch" : "failed"}
-            title={
-              gapJob.state === "blocked"
-                ? t("Data gate blocked on {date} — no snapshot published, no exits reported", { date: gapJob.sessionDate })
-                : t("Run failed on {date}", { date: gapJob.sessionDate })
-            }
-            actions={
-              <>
-                <TxButton size="sm" disabled={actionBusy} onClick={primaryAction}>
-                  {verified ? t("Run once again") : t("Run historical replay")}
-                </TxButton>
-                <TxButton size="sm" variant="quiet" onClick={onOpenManage}>
-                  {t("Inspect jobs")}
-                </TxButton>
-              </>
-            }
-          >
-            {gapJob.result?.blockingCodes && gapJob.result.blockingCodes.length > 0 && (
-              <>
-                {gapJob.result.blockingCodes.map(code => `${blockingCodeLabel(code)} (${code})`).join(" · ")}
-              </>
-            )}
-            {gapJob.result?.missingSymbols && gapJob.result.missingSymbols.length > 0 && (
-              <>
-                {gapJob.result?.blockingCodes?.length ? " — " : ""}
-                {t("Missing symbols ({count}): {symbols}", {
-                  count: gapJob.result.missingSymbols.length,
-                  symbols: gapJob.result.missingSymbols.slice(0, 12).join(", "),
-                })}
-              </>
-            )}
-            {gapJob.result?.message && (
-              <>
-                {(gapJob.result?.blockingCodes?.length || gapJob.result?.missingSymbols?.length) ? " — " : ""}
-                {gapJob.result.message}
-              </>
-            )}
-            {shownSummary && (
-              <>
-                {" · "}
-                {shownSummary.tentative
-                  ? t("Showing tentative list ({date}) read-only below.", { date: shownSummary.sessionDate })
-                  : t("Showing prior valid snapshot ({date}) read-only below.", { date: shownSummary.sessionDate })}
-              </>
-            )}
-            {(() => {
-              const nextStep = blockingNextStep(
-                gapJob.result?.blockingCodes ?? [],
-                gapJob.sessionDate,
-                dashboard.suggestedReplayDate || dashboard.today,
-              );
-              return nextStep ? <>{` · ${nextStep}`}</> : null;
-            })()}
-          </TxAlert>
-        </div>
-      )}
+      {renderNotice()}
 
       {!shownSummary ? (
         <div className="rec-center">
@@ -586,6 +624,7 @@ export function TodayView({
           narrow={narrow}
           onLookupInstrument={onLookupInstrument}
           today={dashboard.today}
+          nowIso={dashboard.now}
         />
       ) : (
         <div className="rec-center">

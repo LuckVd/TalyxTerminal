@@ -261,6 +261,39 @@ export function poolLabel(indexSymbol?: string): string {
   return indexSymbol ?? "—";
 }
 
+export function dataQualityStatusLabel(status?: string): string {
+  switch (status) {
+    case "passed": return t("Passed");
+    case "tentative": return t("Tentative");
+    case "blocked": return t("Blocked");
+    default: return status ?? "—";
+  }
+}
+
+export function evidenceStatusLabel(status?: string): string {
+  switch (status) {
+    case "verified": return t("Verified");
+    case "tentative": return t("Tentative");
+    case "blocked": return t("Blocked");
+    default: return status ?? "—";
+  }
+}
+
+export function metricColumnLabel(recipe?: Recipe): string {
+  switch (recipe?.factor?.kind) {
+    case "rolling_return_std":
+      return t("{days}d volatility", { days: recipe.factor.lookbackWindow });
+    case "mean_turnover":
+      return t("{days}d turnover", { days: recipe.factor.turnoverWindow ?? 20 });
+    case "momentum_skip":
+      return t("Period return");
+    case "quant_signal":
+      return t("Factor score");
+    default:
+      return t("Actual metric");
+  }
+}
+
 export function strategyRationaleText(recipe?: Recipe): string {
   if (!recipe) return "";
   const pool = recipe.universe.indexSymbol === "000905.SH" ? "中证500"

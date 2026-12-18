@@ -79,14 +79,20 @@ export function QuantSignalChoices({
   return (
     <div className="rec-quant-list" role="listbox" aria-label={t("Quant signals")}>
       {signals.map(signal => (
-        <button
-          type="button"
+        <div
           key={signal.objectId}
           role="option"
+          tabIndex={0}
           aria-selected={selectedId === signal.objectId}
           className="rec-binding-row rec-quant-choice"
           data-selected={selectedId === signal.objectId ? "true" : "false"}
           onClick={() => onSelect?.(signal)}
+          onKeyDown={event => {
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              onSelect?.(signal);
+            }
+          }}
         >
           <span className="rec-binding-copy">
             <span className="rec-binding-name">{signal.name}</span>
@@ -100,7 +106,7 @@ export function QuantSignalChoices({
               {t("Version {version}", { version: signal.version })}
             </span>
           </span>
-        </button>
+        </div>
       ))}
     </div>
   );
@@ -732,7 +738,10 @@ export function ManageView({
                                   ))}
                                   {missing.length > 0 && (
                                     <span className="rec-chip" data-tone="warn">
-                                      {t("Missing {count}: {symbols}", { count: missing.length, symbols: missing.slice(0, 6).join(", ") })}
+                                      {t("Missing {count}: {symbols}", {
+                                        count: job.result?.missingCount ?? missing.length,
+                                        symbols: missing.slice(0, 6).join(", "),
+                                      })}
                                     </span>
                                   )}
                                   {job.result?.message ? (

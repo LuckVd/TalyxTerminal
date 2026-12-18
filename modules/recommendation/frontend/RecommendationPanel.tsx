@@ -339,6 +339,12 @@ export function RecommendationPanel({ ctx, stateRef }: RecommendationPanelProps)
         />
         <div className="rec-nav-end">
           {busyCount > 0 && <TxStatus tone="busy" label={t("{count} running", { count: busyCount })} />}
+          {blockedCount > 0 && tab !== "manage" && (
+            <TxButton size="sm" variant="quiet" onClick={() => setTab("manage")}>
+              <TxIcon name="alert" />
+              {t("{count} items need attention", { count: blockedCount })}
+            </TxButton>
+          )}
           <TxIconButton
             size="sm"
             variant="tool"
