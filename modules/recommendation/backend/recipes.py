@@ -21,6 +21,8 @@ SUPPORTED_FACTOR_KINDS = frozenset({
     "momentum_skip",
     "lowvol_lowturn_composite",
     "quant_signal",
+    "high_proximity",     # Close(t) / Max(Close, lookback) - 1  (52-week-high proximity, 2026-12-20 style study)
+    "return_skew",        # Skew(daily return, lookback)         (low-skew / anti-lottery, 2026-12-20 style study)
 })
 SUPPORTED_SHARES_KINDS = frozenset({"outstanding", "float"})
 SUPPORTED_RANK_DIRECTIONS = frozenset({"asc", "desc"})
@@ -563,11 +565,6 @@ CSI300_MOMENTUM_12_1_V1 = DailyWatchRecipe(
 )
 
 
-RECIPES: dict[str, DailyWatchRecipe] = {
-    LOWVOL_DAILY_V1.recipe_id: LOWVOL_DAILY_V1,
-}
-
-
 def get_recipe(recipe_id: str) -> DailyWatchRecipe:
     recipe = RECIPES.get(recipe_id)
     if recipe is None:
@@ -584,6 +581,140 @@ def list_recipes() -> list[dict[str, Any]]:
 # Custom strategies are persisted per workspace by DeskStore as canonical specifications built from one of the five
 # implemented templates. Only parameter combinations the pure engine already supports are allowed; this phase does not
 # accept arbitrary code or new factor operators.
+
+# ── Registered recipe #6: CSI 500 52-week-high proximity (csi500-high-250-v1) ─────────────────────────────────
+
+CSI500_HIGH_250_V1 = DailyWatchRecipe(
+    recipe_id="csi500-high-250-v1",
+    recipe_version="1.0.0",
+    strategy_name="中证500 52周新高 Top20（趋势突破）",
+    display_name="中证500 52周新高·独立日频观察榜 (csi500-high-250-v1)",
+    derived_from={
+        "strategyObjectId": "recipe:csi500-high-250-v1",
+        "baselineRunId": "study-20261220-ten-styles:csi500-high-250-v1",
+        "studyScript": "scripts/style_study.py",
+        "studyReport": "output/ten-styles-study-20261220/report.md",
+        "studyPeriod": "2019-01-02~2026-12-18",
+        "studyResult": "net CAGR +13.59% / Sharpe 0.66 / MaxDD -33.51% / excess vs EW-pool +4.46% / IC t=2.57",
+        "originalFormula": "$close/Max($close, 250)-1",
+        "originalCadence": "daily",
+        "derivedCadence": "daily",
+    },
+    market="CN",
+    timezone="Asia/Shanghai",
+    calendar_id="XSHG",
+    universe_kind="index",
+    index_symbol="000905.SH",
+    factor_kind="high_proximity",
+    formula="$close/Max($close, 250)-1",
+    lookback_window=250,
+    warmup_bars=250,
+    adjustment="split_dividend",
+    adjustment_anchor="session_date",
+    leave_out_halted=True,
+    leave_out_new_listings=True,
+    leave_out_illiquid=False,
+    new_listing_days=60,
+    extremes="mad3",
+    mad_scale=1.4826,
+    mad_k=3.0,
+    scale="zscore",
+    zscore_ddof=1,
+    neutralize="industry+size",
+    size_basis="raw_close_x_outstanding_shares",
+    rank_direction="desc",
+    top_n=20,
+    tie_break=("symbol", "instrumentId"),
+    signal_edge="close",
+    reused_from_original=(
+        {"item": "factorOperator", "detail": "收盘价相对近 250 个交易日最高收盘价的距离：Close(t)/Max(Close, 250)-1，越接近 0 表示越接近 52 周新高（George & Hwang 2004 的 52 周新高效应）"},  # i18n: ignore
+        {"item": "preprocessing", "detail": "复用交易所日历对齐总回报复权价、停牌/次新 60 日过滤、MAD3 → Z-Score → CSRC 行业+市值中性化管线"},  # i18n: ignore
+        {"item": "pointInTimeAdjustment", "detail": "复权锚定观测日 D（split_dividend），严格满足 G07 无前视与 G08 数据门禁"},  # i18n: ignore
+    ),
+    derived_changes=(
+        {"item": "trendBreakoutStyle", "detail": "趋势突破风格：高距离分值降序取 Top 20，与低波/低换手等防御风格互补（日收益相关 0.67，月度选股重合 13%）"},  # i18n: ignore
+        {"item": "styleRiskDisclosure", "detail": "风险提示：趋势风格历史最大回撤 -33.5%（2019-2026，中证500 池），换到沪深300 池不成立（回撤 -58.9%），仅在预登记的中证500 池通过门槛；仅作观察榜，不生成目标权重"},  # i18n: ignore
+        {"item": "watchOnlyNoPositions", "detail": "独立日频观察榜，仅输出排名、入选名单与日间变化，不生成目标权重或交易指令"},  # i18n: ignore
+    ),
+    original_only_omitted=(
+        {"item": "positionSizingAndExecution", "detail": "独立研究配方无关联 Quant 历史持仓或模拟成交账本，不归属模拟回测收益"},  # i18n: ignore
+    ),
+    expected_constituent_count=500,
+)
+
+
+# ── Registered recipe #7: CSI 500 low return skewness (csi500-low-skew-v1) ──────────────────────────────────────
+
+CSI500_LOW_SKEW_V1 = DailyWatchRecipe(
+    recipe_id="csi500-low-skew-v1",
+    recipe_version="1.0.0",
+    strategy_name="中证500 低偏度 Top20（反彩票）",
+    display_name="中证500 低偏度·独立日频观察榜 (csi500-low-skew-v1)",
+    derived_from={
+        "strategyObjectId": "recipe:csi500-low-skew-v1",
+        "baselineRunId": "study-20261220-ten-styles:csi500-low-skew-v1",
+        "studyScript": "scripts/style_study.py",
+        "studyReport": "output/ten-styles-study-20261220/report.md",
+        "studyPeriod": "2019-01-02~2026-12-18",
+        "studyResult": "net CAGR +11.85% / Sharpe 0.66 / MaxDD -30.16% / excess vs EW-pool +2.71% / IC t=3.16",
+        "originalFormula": "Skew($close/Ref($close,1)-1, 120)",
+        "originalCadence": "daily",
+        "derivedCadence": "daily",
+    },
+    market="CN",
+    timezone="Asia/Shanghai",
+    calendar_id="XSHG",
+    universe_kind="index",
+    index_symbol="000905.SH",
+    factor_kind="return_skew",
+    formula="Skew($close/Ref($close,1)-1, 120)",
+    lookback_window=120,
+    warmup_bars=120,
+    adjustment="split_dividend",
+    adjustment_anchor="session_date",
+    leave_out_halted=True,
+    leave_out_new_listings=True,
+    leave_out_illiquid=False,
+    new_listing_days=60,
+    extremes="mad3",
+    mad_scale=1.4826,
+    mad_k=3.0,
+    scale="zscore",
+    zscore_ddof=1,
+    neutralize="industry+size",
+    size_basis="raw_close_x_outstanding_shares",
+    rank_direction="asc",
+    top_n=20,
+    tie_break=("symbol", "instrumentId"),
+    signal_edge="close",
+    reused_from_original=(
+        {"item": "factorOperator", "detail": "近 120 个交易日日收益率偏度 Skew(ret, 120)，升序选取：偏度越低越少「彩票型」暴涨暴跌，对应 A 股彩票偏好被高估、低偏度股票后续收益更高的现象"},  # i18n: ignore
+        {"item": "preprocessing", "detail": "复用交易所日历对齐总回报复权价、停牌/次新 60 日过滤、MAD3 → Z-Score → CSRC 行业+市值中性化管线"},  # i18n: ignore
+        {"item": "pointInTimeAdjustment", "detail": "复权锚定观测日 D（split_dividend），严格满足 G07 无前视与 G08 数据门禁"},  # i18n: ignore
+    ),
+    derived_changes=(
+        {"item": "antiLotteryStyle", "detail": "反彩票风格：低偏度升序取 Top 20；在沪深300 池同样通过门槛（净年化 +9.0% / Sharpe 0.56 / 回撤 -30.5%），是十风格里唯一换池后仍稳健的策略"},  # i18n: ignore
+        {"item": "styleRiskDisclosure", "detail": "风险提示：与 #8 低波榜日收益相关 0.87，防御属性相近；历史最大回撤 -30.2%，不因年化较高就当作低风险产品"},  # i18n: ignore
+        {"item": "watchOnlyNoPositions", "detail": "独立日频观察榜，仅输出排名、入选名单与日间变化，不生成目标权重或交易指令"},  # i18n: ignore
+    ),
+    original_only_omitted=(
+        {"item": "positionSizingAndExecution", "detail": "独立研究配方无关联 Quant 历史持仓或模拟成交账本，不归属模拟回测收益"},  # i18n: ignore
+    ),
+    expected_constituent_count=500,
+)
+
+
+RECIPES: dict[str, DailyWatchRecipe] = {
+    LOWVOL_DAILY_V1.recipe_id: LOWVOL_DAILY_V1,
+    # 2026-12-20 十风格回测（scripts/style_study.py，output/ten-styles-study-20261220/report.md）通过事先固定晋级门槛的 4 条：
+    # 净年化超额等权池 >0、Sharpe ≥0.50、最大回撤 ≥-35%、月度 Rank IC t ≥2、两个子区间超额 >-3%、G07 防前视 bit-exact。
+    # 其余 6 个风格（中期动量、红利、短期反转、小市值、地量缩量、非流动性）未通过，保留在研究报告里，不接入荐股。
+    CSI300_LOWVOL_V1.recipe_id: CSI300_LOWVOL_V1,
+    CSI300_LOW_TURNOVER_V1.recipe_id: CSI300_LOW_TURNOVER_V1,
+    CSI500_HIGH_250_V1.recipe_id: CSI500_HIGH_250_V1,
+    CSI500_LOW_SKEW_V1.recipe_id: CSI500_LOW_SKEW_V1,
+}
+
 
 ALLOWED_POOLS: dict[str, dict[str, Any]] = {
     "000905.SH": {"name": "中证500", "expectedConstituentCount": 500},
@@ -690,6 +821,10 @@ def _custom_formula(template: DailyWatchRecipe, *, lookback: int, skip_bars: int
                     turnover_window: int | None) -> str:
     if template.factor_kind == "rolling_return_std":
         return f"Std($close/Ref($close,1)-1, {lookback})"
+    if template.factor_kind == "high_proximity":
+        return f"$close/Max($close, {lookback})-1"
+    if template.factor_kind == "return_skew":
+        return f"Skew($close/Ref($close,1)-1, {lookback})"
     if template.factor_kind == "momentum_skip":
         return f"Ref($close,{skip_bars})/Ref($close,{lookback})-1"
     if template.factor_kind == "mean_turnover":

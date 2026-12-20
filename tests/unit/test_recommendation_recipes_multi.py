@@ -29,10 +29,13 @@ from modules.recommendation.backend.recipes import (
     CSI300_LOW_TURNOVER_V1,
     CSI300_LOWVOL_V1,
     CSI300_MOMENTUM_12_1_V1,
+    CSI500_HIGH_250_V1,
+    CSI500_LOW_SKEW_V1,
     CSI500_LOWVOL_LOWTURN_V1,
     LOWVOL_DAILY_V1,
     RECIPES,
     DailyWatchRecipe,
+    build_custom_recipe,
     get_recipe,
 )
 from modules.recommendation.backend.watch import render_watch_markdown, run_watch_day
@@ -211,22 +214,36 @@ def _synth_recipe(base: DailyWatchRecipe, *, n_stocks: int = 24, top_n: int = 5)
     )
 
 
-def test_lowvol_daily_v1_digest_locked_and_five_recipes_registered():
+def test_lowvol_daily_v1_digest_locked_and_registered_recipes():
     # Hard backward-compatibility contract: existing #8 digest must NEVER drift
     assert LOWVOL_DAILY_V1.digest() == LOCKED_LOWVOL_DAILY_V1_DIGEST
     lowvol_factor_spec = LOWVOL_DAILY_V1.specification()["factor"]
     for forbidden_key in ("skipBars", "turnoverWindow", "turnoverMinPeriods", "turnoverLog", "sharesKind", "splitAdjustShares"):
         assert forbidden_key not in lowvol_factor_spec
 
-    assert set(RECIPES.keys()) == {"lowvol-daily-v1"}
+    # Registered since 2026-12-20: #8 plus the four styles that passed the pre-registered promotion gate
+    # in the ten-style study (low-vol CSI300, low-turnover CSI300, 52-week-high CSI500, low-skew CSI500).
+    expected_ids = {
+        "lowvol-daily-v1",
+        "csi300-lowvol-v1",
+        "csi300-low-turnover-v1",
+        "csi500-high-250-v1",
+        "csi500-low-skew-v1",
+    }
+    assert set(RECIPES.keys()) == expected_ids
     all_specs = (
         LOWVOL_DAILY_V1,
         CSI500_LOWVOL_LOWTURN_V1,
         CSI300_LOWVOL_V1,
         CSI300_LOW_TURNOVER_V1,
         CSI300_MOMENTUM_12_1_V1,
+        CSI500_HIGH_250_V1,
+        CSI500_LOW_SKEW_V1,
     )
-    assert len({r.digest() for r in all_specs}) == 5
+    assert len({r.digest() for r in all_specs}) == 7
+    assert len({r.digest() for r in RECIPES.values()}) == len(expected_ids)
+    # Recipes that did NOT pass the gate (momentum) stay defined for the builder but are not registered.
+    assert "csi300-momentum-12-1-v1" not in RECIPES
 
     # Verify constituent counts, universes, TopN, directions, and factor kinds
     assert get_recipe("lowvol-daily-v1").expected_constituent_count == 500
@@ -245,6 +262,18 @@ def test_lowvol_daily_v1_digest_locked_and_five_recipes_registered():
     assert CSI300_MOMENTUM_12_1_V1.index_symbol == "000300.SH" and CSI300_MOMENTUM_12_1_V1.expected_constituent_count == 300
     assert CSI300_MOMENTUM_12_1_V1.top_n == 15 and CSI300_MOMENTUM_12_1_V1.rank_direction == "desc"
     assert CSI300_MOMENTUM_12_1_V1.factor_skip_bars == 20 and CSI300_MOMENTUM_12_1_V1.warmup_bars == 250
+
+    assert CSI500_HIGH_250_V1.index_symbol == "000905.SH" and CSI500_HIGH_250_V1.expected_constituent_count == 500
+    assert CSI500_HIGH_250_V1.factor_kind == "high_proximity" and CSI500_HIGH_250_V1.lookback_window == 250
+    assert CSI500_HIGH_250_V1.top_n == 20 and CSI500_HIGH_250_V1.rank_direction == "desc" and CSI500_HIGH_250_V1.warmup_bars == 250
+    assert CSI500_LOW_SKEW_V1.index_symbol == "000905.SH" and CSI500_LOW_SKEW_V1.expected_constituent_count == 500
+    assert CSI500_LOW_SKEW_V1.factor_kind == "return_skew" and CSI500_LOW_SKEW_V1.lookback_window == 120
+    assert CSI500_LOW_SKEW_V1.top_n == 20 and CSI500_LOW_SKEW_V1.rank_direction == "asc" and CSI500_LOW_SKEW_V1.warmup_bars == 120
+    for recipe in (CSI500_HIGH_250_V1, CSI500_LOW_SKEW_V1):
+        assert recipe.neutralize == "industry+size" and recipe.adjustment == "split_dividend"
+        assert recipe.source_kind == "builtin" and recipe.specification()["factor"]["kind"] == recipe.factor_kind
+    with pytest.raises(DomainError):
+        dataclasses.replace(CSI500_HIGH_250_V1, factor_kind="max_drawdown")
 
     # Validation guards on new recipe parameters
     with pytest.raises(DomainError) as exc_skip:
@@ -385,6 +414,95 @@ def test_new_factor_operators_numerical_accuracy_and_markdown(tmp_path):
             assert rec.recipe_id in md and "原始因子值" in md
     finally:
         store.close()
+
+
+def test_high_proximity_and_return_skew_operators_numerical_accuracy(tmp_path):
+    """2026-12-20 style study operators: Close(t)/Max(Close, 250)-1 (desc) and Skew(ret, 120) (asc)."""
+    days = _trading_days(date(2025, 1, 2), 290)
+    day_idx = 270
+    bundle = _synthetic_multi_bundle(days, day_idx, n_stocks=24, seed=203, split_stock_idx=3, split_day_offset=-5, split_ratio=1.5)
+    iid0 = "vi2_multi_0000"
+    c0 = bundle.bars[iid0]["close"]  # no corporate action on stock 0 → adjusted close == raw close
+
+    # 1) high_proximity: distance below the 250-session rolling maximum of the adjusted close
+    rec_high = _synth_recipe(CSI500_HIGH_250_V1, n_stocks=24, top_n=5)
+    comp_high = compute_daily_watch(bundle, rec_high)
+    assert comp_high.outcome is Outcome.SELECTED and comp_high.ranked_count == 24 and comp_high.selected_count == 5
+    by_iid_high = {r["instrumentId"]: r for r in comp_high.ranking}
+    expected_high = c0[day_idx] / max(c0[day_idx - 249 : day_idx + 1]) - 1.0
+    assert by_iid_high[iid0]["rawValue"] == pytest.approx(expected_high, rel=1e-12)
+    assert by_iid_high[iid0]["rawVolatility"] is None
+    assert by_iid_high[iid0]["rawValue"] <= 0.0
+    high_scores = [r["score"] for r in comp_high.ranking]
+    assert high_scores == sorted(high_scores, reverse=True)  # desc: closest to the high first
+    # The split stock must be evaluated on its split-adjusted series: adjust_close_pit anchors at the session date, so
+    # bars before the 1.5x split (at day_idx-5) are scaled DOWN to the post-split share basis (× 1/1.5).
+    iid3 = "vi2_multi_0003"
+    c3_adj = [c * (1.0 / 1.5) for c in bundle.bars[iid3]["close"][: day_idx - 5]] + list(bundle.bars[iid3]["close"][day_idx - 5 :])
+    expected_high3 = c3_adj[day_idx] / max(c3_adj[day_idx - 249 : day_idx + 1]) - 1.0
+    assert by_iid_high[iid3]["rawValue"] == pytest.approx(expected_high3, rel=1e-9)
+
+    # 2) return_skew: pandas sample skewness of daily returns over 120 sessions
+    rec_skew = _synth_recipe(CSI500_LOW_SKEW_V1, n_stocks=24, top_n=5)
+    comp_skew = compute_daily_watch(bundle, rec_skew)
+    assert comp_skew.outcome is Outcome.SELECTED and comp_skew.ranked_count == 24 and comp_skew.selected_count == 5
+    by_iid_skew = {r["instrumentId"]: r for r in comp_skew.ranking}
+    s0 = pd.Series(c0, dtype=np.float64)
+    expected_skew = float((s0 / s0.shift(1) - 1.0).rolling(120, min_periods=60).skew().iloc[-1])
+    assert by_iid_skew[iid0]["rawValue"] == pytest.approx(expected_skew, rel=1e-12)
+    assert by_iid_skew[iid0]["rawVolatility"] is None
+    skew_scores = [r["score"] for r in comp_skew.ranking]
+    assert skew_scores == sorted(skew_scores)  # asc: lowest skew first
+
+    # Warm-up floors mirror the study: skew needs >= 60 returns (61 bars), proximity needs >= 125 bars in its
+    # window; a shorter series yields NaN (excluded upstream by the readiness gate) rather than a guessed value.
+    from modules.recommendation.backend.watch_engine import _compute_raw_factor
+    short = pd.Series(c0[day_idx - 50 :], index=days[day_idx - 50 : day_idx + 1])  # 51 bars
+    assert not math.isfinite(_compute_raw_factor(short, rec_skew))
+    assert not math.isfinite(_compute_raw_factor(short, rec_high))
+
+    # Selection reasons are style-specific
+    from modules.recommendation.backend.watch_engine import selection_reason_text
+    assert "52 周新高" in selection_reason_text(rec_high, 1)
+    assert "偏度" in selection_reason_text(rec_skew, 1)
+
+    # run_watch_day + markdown render end to end for both new recipes
+    store = DeskStore(tmp_path / "ops-styles.sqlite3")
+    store.open_desk()
+    try:
+        for rec in (rec_high, rec_skew):
+            rev = ensure_watch_binding(store, WS, rec)
+            bid = watch_config(WS, rec).binding_id
+            res = run_watch_day(
+                store, workspace_id=WS, binding_id=bid, revision=rev,
+                session_date=bundle.session_date, recipe=rec, bundle=bundle,
+                mode=Mode.REPLAY, observed_at="2026-12-20T10:00:00Z",
+            )
+            assert res["published"] is True
+            md = render_watch_markdown(res)
+            assert rec.strategy_name in md
+    finally:
+        store.close()
+
+
+def test_style_study_templates_build_custom_recipes():
+    """The two new registered recipes are valid builder templates with window-aware formulas."""
+    high = build_custom_recipe("csi500-high-250-v1", recipe_id="custom-high", recipe_version="1.0.0", name="新高60日",
+                               overrides={"lookbackWindow": 60, "topN": 10, "indexSymbol": "000300.SH"})
+    assert high.factor_kind == "high_proximity" and high.lookback_window == 60 and high.warmup_bars == 60
+    assert high.formula == "$close/Max($close, 60)-1" and high.top_n == 10 and high.index_symbol == "000300.SH"
+    assert high.expected_constituent_count == 300 and high.rank_direction == "desc"
+    skew = build_custom_recipe("csi500-low-skew-v1", recipe_id="custom-skew", recipe_version="1.0.0", name="低偏度60日",
+                               overrides={"lookbackWindow": 60, "topN": 8})
+    assert skew.factor_kind == "return_skew" and skew.lookback_window == 60
+    assert skew.formula == "Skew($close/Ref($close,1)-1, 60)" and skew.top_n == 8 and skew.rank_direction == "asc"
+    # Templates cannot borrow knobs of other kinds
+    with pytest.raises(DomainError):
+        build_custom_recipe("csi500-high-250-v1", recipe_id="custom-bad", recipe_version="1.0.0", name="x",
+                            overrides={"skipBars": 5})
+    with pytest.raises(DomainError):
+        build_custom_recipe("csi500-low-skew-v1", recipe_id="custom-bad2", recipe_version="1.0.0", name="x",
+                            overrides={"turnoverWindow": 20})
 
 
 @pytest.mark.parametrize("base_recipe", [CSI500_LOWVOL_LOWTURN_V1, CSI300_LOW_TURNOVER_V1, CSI300_MOMENTUM_12_1_V1])
@@ -541,15 +659,17 @@ def test_desk_dashboard_five_recipes_unique_bindings_and_no_history_mislink(tmp_
 
         dash = store.dashboard(WS)
         recipes_by_id = {r["recipeId"]: r for r in dash["recipes"]}
-        assert len(recipes_by_id) == 1
+        assert len(recipes_by_id) == len(RECIPES)
         assert set(recipes_by_id) == set(RECIPES)
 
         watch_bids = [r["bindingId"] for r in dash["recipes"]]
-        assert len(set(watch_bids)) == 1
+        assert len(set(watch_bids)) == len(RECIPES)
         assert hist_bid not in set(watch_bids)
 
-        # #8 links to its imported Quant history; a custom recipe never mislinks to #8
+        # #8 links to its imported Quant history; the 2026-12 styles never mislink to #8
         assert recipes_by_id["lowvol-daily-v1"]["historyBindingId"] == hist_bid
+        for style_id in ("csi300-lowvol-v1", "csi300-low-turnover-v1", "csi500-high-250-v1", "csi500-low-skew-v1"):
+            assert recipes_by_id[style_id]["historyBindingId"] is None
         assert ensure_watch_binding(store, WS, CSI300_LOWVOL_V1) == 1
         assert watch_config(WS, CSI300_LOWVOL_V1).binding_id != hist_bid
     finally:

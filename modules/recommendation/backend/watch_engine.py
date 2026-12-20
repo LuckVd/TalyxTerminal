@@ -1852,6 +1852,24 @@ def _compute_raw_factor(
         return _compute_mean_turnover(
             aligned_volume, aligned_shares, window=tw, min_periods=min_p, use_log=recipe.turnover_log,
         )
+    if recipe.factor_kind == "high_proximity":
+        # Close(t) / Max(Close, lookback) - 1: distance below the 52-week high (0 = at the high). Same window /
+        # min_periods conventions as the 2026-12-20 style study (scripts/style_study_panel.py::high_proximity).
+        window = recipe.lookback_window
+        roll_max = aligned_close.rolling(window, min_periods=max(20, window // 2)).max()
+        v_close = float(aligned_close.iloc[-1])
+        v_max = float(roll_max.iloc[-1])
+        if not (math.isfinite(v_close) and v_close > 0 and math.isfinite(v_max) and v_max > 0):
+            return float("nan")
+        value = v_close / v_max - 1.0
+        return value if math.isfinite(value) else float("nan")
+    if recipe.factor_kind == "return_skew":
+        # Skew(daily return, lookback): sample skewness (pandas adjusted Fisher-Pearson, same as the study).
+        window = recipe.lookback_window
+        returns = aligned_close / aligned_close.shift(1) - 1.0
+        rolled = returns.rolling(window, min_periods=max(20, window // 2)).skew()
+        value = float(rolled.iloc[-1])
+        return value if math.isfinite(value) else float("nan")
     raise DomainError(code="invalid_recipe", message="unsupported factor kind",
                       details={"factorKind": recipe.factor_kind})
 
@@ -2412,6 +2430,10 @@ def selection_reason_text(recipe: DailyWatchRecipe, rank: int, top_n: int | None
         return f"行业与市值调整后 12–1 动量相对居前，进入前 {limit}（第 {rank} 名）"
     if recipe.factor_kind == "lowvol_lowturn_composite":
         return f"行业与市值调整后低波与低换手综合居前，进入前 {limit}（第 {rank} 名）"
+    if recipe.factor_kind == "high_proximity":
+        return f"行业与市值调整后距离 52 周新高最近，进入前 {limit}（第 {rank} 名）"
+    if recipe.factor_kind == "return_skew":
+        return f"行业与市值调整后收益偏度较低，进入前 {limit}（第 {rank} 名）"
     return f"进入前 {limit}（第 {rank} 名）"
 
 

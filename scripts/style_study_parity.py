@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Real-data parity: production ``_compute_raw_factor`` + production cross-sectional primitives vs the style-study
+panel, for the recipes registered from the 2026-12-20 ten-style study.
+
+Read-only. For one stored session ``D`` it rebuilds every eligible constituent's adjusted-close window exactly the way
+``compute_daily_watch`` does (``adjust_close_pit`` anchored at ``D``, reindexed on the exchange calendar), evaluates the
+production raw operator, then runs the production MAD3 → Z-Score → industry+size neutralization and ranking, and compares
+the outcome with ``scripts/style_study_panel.py``'s panel path (the path that produced the backtest).
+
+    .venv/bin/python -m scripts.style_study_parity [--session 2026-12-18] [--recipe csi500-high-250-v1 ...]
+
+Exit status is non-zero when any recipe's Top-N order differs from the study panel.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from modules.recommendation.backend import recipes as recipe_registry
+from modules.recommendation.backend.recipes import DailyWatchRecipe
+from modules.recommendation.backend.watch_engine import (
+    _compute_raw_factor,
+    _mad_clip_1d,
+    _neutralize_1d,
+    _zscore_1d,
+    adjust_close_pit,
+)
+from scripts.style_study_panel import (
+    MAD_K,
+    MAD_SCALE,
+    ZSCORE_DDOF,
+    CandidateSpec,
+    ReadOnlyMarketPanel,
+    sh_close_ns,
+)
+
+# Study-side definitions of the registered styles (same ids/params as scripts/style_study.py).
+STUDY_SPECS: dict[str, CandidateSpec] = {
+    "csi300-lowvol-v1": CandidateSpec(
+        "csi300-lowvol-v1",
+        "低波",
+        "000300.SH",
+        "rolling_return_std",
+        "asc",
+        15,
+        250,
+        "S1",
+        "",
+        {"window": 250},
+        "style",
+    ),
+    "csi500-high-250-v1": CandidateSpec(
+        "csi500-high-250-v1",
+        "52周新高",
+        "000905.SH",
+        "high_proximity",
+        "desc",
+        20,
+        250,
+        "S7",
+        "",
+        {"lookback": 250},
+        "style",
+    ),
+    "csi500-low-skew-v1": CandidateSpec(
+        "csi500-low-skew-v1",
+        "低偏度",
+        "000905.SH",
+        "return_skew",
+        "asc",
+        20,
+        120,
+        "S9",
+        "",
+        {"window": 120},
+        "style",
+    ),
+}
+CLOSE_ONLY_RECIPES = ("csi300-lowvol-v1", "csi500-high-250-v1", "csi500-low-skew-v1")
+
+
+def _production_cross_section(
+    panel: ReadOnlyMarketPanel, recipe: DailyWatchRecipe, ti: int
+) -> dict[str, Any]:
+    day_iso = panel.dates[ti]
+    cutoff_ns = sh_close_ns(day_iso)
+    window_dates = panel.dates[
+        ti - (recipe.warmup_bars + 1) : ti + 1
+    ]  # warmup_bars + 1 bars, like the provider window
+    elig = panel.eligibility_mask(ti, recipe.warmup_bars)
+    raw_values: dict[str, float] = {}
+    industry: dict[str, str] = {}
+    log_size: dict[str, float] = {}
+    for col in np.flatnonzero(elig):
+        iid = panel.iids[col]
+        col_close = panel.raw_close[: ti + 1, col]
+        mask = np.isfinite(col_close) & (col_close > 0)
+        f_idx = np.flatnonzero(mask)[-(recipe.warmup_bars + 1) :]
+        if f_idx[-1] != ti or len(f_idx) < recipe.warmup_bars // 2 + 1:
+            continue
+        f_dates = [panel.dates[k] for k in f_idx]
+        f_raw = col_close[f_idx]
+        factor_rows = [
+            {
+                "exDate": ev["exDate"],
+                "splitFactor": ev["splitFactor"],
+                "dividendFactor": ev["dividendFactor"],
+                "knownAt": ev["knownAt"],
+            }
+            for ev in panel._factor_events_by_iid[iid]
+        ]
+        adj = adjust_close_pit(
+            f_dates,
+            f_raw,
+            factor_rows,
+            session_date_iso=day_iso,
+            cutoff_ns=cutoff_ns,
+            adjustment=recipe.adjustment,
+        )
+        close_series = pd.Series(adj, index=f_dates, dtype=np.float64).reindex(window_dates)
+        value = _compute_raw_factor(close_series, recipe)
+        if not math.isfinite(value):
+            continue
+        raw_values[iid] = value
+        industry[iid] = panel.industry_names[int(panel.industry_id[ti, col])]
+        log_size[iid] = float(panel.log_size[ti, col])
+    iids = sorted(raw_values, key=lambda i: (panel.symbols[panel.iid_to_col[i]], i))
+    x = np.asarray([raw_values[i] for i in iids], dtype=np.float64)
+    x = _zscore_1d(_mad_clip_1d(x, mad_scale=MAD_SCALE, k=MAD_K), ddof=ZSCORE_DDOF)
+    if recipe.neutralize == "industry+size":
+        x = _neutralize_1d(
+            x,
+            [industry[i] for i in iids],
+            np.asarray([log_size[i] for i in iids], dtype=np.float64),
+        )
+    else:
+        x = _neutralize_1d(x, [industry[i] for i in iids], None)
+    sign = 1.0 if recipe.rank_direction == "asc" else -1.0
+    order = sorted(
+        range(len(iids)),
+        key=lambda k: (sign * float(x[k]), panel.symbols[panel.iid_to_col[iids[k]]], iids[k]),
+    )
+    top = [iids[k] for k in order[: recipe.top_n]]
+    return {
+        "day": day_iso,
+        "raw": raw_values,
+        "scores": dict(zip(iids, (float(v) for v in x), strict=True)),
+        "top": top,
+    }
+
+
+def compare_recipe(recipe_id: str, panel: ReadOnlyMarketPanel, ti: int) -> dict[str, Any]:
+    recipe = recipe_registry.get_recipe(recipe_id)
+    spec = STUDY_SPECS[recipe_id]
+    assert recipe.factor_kind == spec.factor_kind and recipe.lookback_window == spec.warmup_bars, (
+        recipe_id
+    )
+    prod = _production_cross_section(panel, recipe, ti)
+    scores, top_cols = panel.compute_scores_on_dates(spec, [ti])[ti]
+    study_top = [panel.iids[c] for c in top_cols]
+    study_scores = {panel.iids[c]: float(scores[c]) for c in np.flatnonzero(np.isfinite(scores))}
+    common = sorted(set(prod["scores"]) & set(study_scores))
+    score_diffs = [abs(prod["scores"][i] - study_scores[i]) for i in common]
+    study_raw = panel._compute_raw_panel(spec)[ti]
+    raw_diffs = [
+        abs(prod["raw"][i] - float(study_raw[panel.iid_to_col[i]]))
+        for i in prod["raw"]
+        if np.isfinite(study_raw[panel.iid_to_col[i]])
+    ]
+    return {
+        "recipeId": recipe_id,
+        "factorKind": recipe.factor_kind,
+        "sessionDate": prod["day"],
+        "productionRanked": len(prod["scores"]),
+        "studyRanked": len(study_scores),
+        "commonRanked": len(common),
+        "topNExactOrderMatch": prod["top"] == study_top,
+        "topNSetOverlap": len(set(prod["top"]) & set(study_top)),
+        "maxScoreDiff": max(score_diffs) if score_diffs else float("nan"),
+        "maxRawValueDiff": max(raw_diffs) if raw_diffs else float("nan"),
+        "productionTopN": [
+            {
+                "rank": r + 1,
+                "symbol": panel.symbols[panel.iid_to_col[i]],
+                "name": panel.names[panel.iid_to_col[i]],
+                "rawValue": prod["raw"][i],
+                "score": round(prod["scores"][i], 4),
+            }
+            for r, i in enumerate(prod["top"])
+        ],
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--session", default=None, help="session date (default: last stored session)"
+    )
+    parser.add_argument("--recipe", action="append", choices=CLOSE_ONLY_RECIPES, default=None)
+    parser.add_argument("--json", default=None, help="write results JSON here")
+    args = parser.parse_args()
+    recipe_ids = args.recipe or list(CLOSE_ONLY_RECIPES)
+
+    panels: dict[str, ReadOnlyMarketPanel] = {}
+    results: list[dict[str, Any]] = []
+    for recipe_id in recipe_ids:
+        pool = STUDY_SPECS[recipe_id].index_symbol
+        if pool not in panels:
+            panels[pool] = ReadOnlyMarketPanel(pool, panel_start="2017-06-01")
+        panel = panels[pool]
+        session = args.session or panel.dates[-1]
+        ti = panel.date_to_idx[session]
+        res = compare_recipe(recipe_id, panel, ti)
+        results.append(res)
+        print(
+            f"{recipe_id:24s} {session} ranked={res['productionRanked']}/{res['studyRanked']} "
+            f"TopN exact order={res['topNExactOrderMatch']} overlap={res['topNSetOverlap']} "
+            f"maxScoreDiff={res['maxScoreDiff']:.2e} maxRawDiff={res['maxRawValueDiff']:.2e}"
+        )
+        for row in res["productionTopN"][:5]:
+            print(
+                f"    {row['rank']:>2}. {row['symbol']} {row['name']} raw={row['rawValue']:.4f} score={row['score']}"
+            )
+    if args.json:
+        Path(args.json).write_text(
+            json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+    ok = all(r["topNExactOrderMatch"] for r in results)
+    print("PARITY", "OK" if ok else "MISMATCH")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
