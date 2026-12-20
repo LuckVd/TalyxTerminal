@@ -37,6 +37,7 @@ from modules.recommendation.backend.recipes import (
     DailyWatchRecipe,
     build_custom_recipe,
     get_recipe,
+    template_catalog,
 )
 from modules.recommendation.backend.watch import render_watch_markdown, run_watch_day
 from modules.recommendation.backend.watch_engine import (
@@ -221,14 +222,14 @@ def test_lowvol_daily_v1_digest_locked_and_registered_recipes():
     for forbidden_key in ("skipBars", "turnoverWindow", "turnoverMinPeriods", "turnoverLog", "sharesKind", "splitAdjustShares"):
         assert forbidden_key not in lowvol_factor_spec
 
-    # Registered since 2026-12-20: #8 plus the four styles that passed the pre-registered promotion gate
-    # in the ten-style study (low-vol CSI300, low-turnover CSI300, 52-week-high CSI500, low-skew CSI500).
+    # Registered (2026-12-20 de-duplication requested by the owner): three stylistically distinct bases —
+    # #8 CSI 500 low volatility, S3 CSI 300 low turnover, S7 CSI 500 52-week high. S1 csi300-lowvol-v1 (same formula
+    # as #8, dominated by S3 in the same pool) and S9 csi500-low-skew-v1 (0.87 daily-return correlation with #8) were
+    # taken out of the registry; their constants/operators stay for research but are no longer builder templates.
     expected_ids = {
         "lowvol-daily-v1",
-        "csi300-lowvol-v1",
         "csi300-low-turnover-v1",
         "csi500-high-250-v1",
-        "csi500-low-skew-v1",
     }
     assert set(RECIPES.keys()) == expected_ids
     all_specs = (
@@ -242,8 +243,13 @@ def test_lowvol_daily_v1_digest_locked_and_registered_recipes():
     )
     assert len({r.digest() for r in all_specs}) == 7
     assert len({r.digest() for r in RECIPES.values()}) == len(expected_ids)
-    # Recipes that did NOT pass the gate (momentum) stay defined for the builder but are not registered.
-    assert "csi300-momentum-12-1-v1" not in RECIPES
+    # Defined but not registered: the failed momentum style and the two de-registered defensive duplicates.
+    for unregistered in ("csi300-momentum-12-1-v1", "csi300-lowvol-v1", "csi500-low-skew-v1"):
+        assert unregistered not in RECIPES
+        with pytest.raises(DomainError) as exc:
+            get_recipe(unregistered)
+        assert exc.value.code == "unknown_recipe"
+    assert {r["templateId"] for r in template_catalog()} == expected_ids
 
     # Verify constituent counts, universes, TopN, directions, and factor kinds
     assert get_recipe("lowvol-daily-v1").expected_constituent_count == 500
@@ -493,17 +499,19 @@ def test_style_study_templates_build_custom_recipes():
     assert high.factor_kind == "high_proximity" and high.lookback_window == 60 and high.warmup_bars == 60
     assert high.formula == "$close/Max($close, 60)-1" and high.top_n == 10 and high.index_symbol == "000300.SH"
     assert high.expected_constituent_count == 300 and high.rank_direction == "desc"
-    skew = build_custom_recipe("csi500-low-skew-v1", recipe_id="custom-skew", recipe_version="1.0.0", name="低偏度60日",
-                               overrides={"lookbackWindow": 60, "topN": 8})
-    assert skew.factor_kind == "return_skew" and skew.lookback_window == 60
-    assert skew.formula == "Skew($close/Ref($close,1)-1, 60)" and skew.top_n == 8 and skew.rank_direction == "asc"
+    # De-registered recipes are not builder templates any more (their constants remain valid recipes for research)
+    with pytest.raises(DomainError) as exc_skew:
+        build_custom_recipe("csi500-low-skew-v1", recipe_id="custom-skew", recipe_version="1.0.0", name="低偏度60日",
+                            overrides={"lookbackWindow": 60, "topN": 8})
+    assert exc_skew.value.code == "unknown_recipe"
+    assert CSI500_LOW_SKEW_V1.formula == "Skew($close/Ref($close,1)-1, 120)"
     # Templates cannot borrow knobs of other kinds
     with pytest.raises(DomainError):
         build_custom_recipe("csi500-high-250-v1", recipe_id="custom-bad", recipe_version="1.0.0", name="x",
                             overrides={"skipBars": 5})
     with pytest.raises(DomainError):
-        build_custom_recipe("csi500-low-skew-v1", recipe_id="custom-bad2", recipe_version="1.0.0", name="x",
-                            overrides={"turnoverWindow": 20})
+        build_custom_recipe("csi300-low-turnover-v1", recipe_id="custom-bad2", recipe_version="1.0.0", name="x",
+                            overrides={"skipBars": 5})
 
 
 @pytest.mark.parametrize("lookback", [5, 10, 19])
@@ -516,9 +524,14 @@ def test_short_custom_windows_do_not_raise_for_style_study_operators(lookback):
     bundle = _synthetic_multi_bundle(days, day_idx, n_stocks=24, seed=204, split_stock_idx=1, split_day_offset=-3, split_ratio=1.2)
     from modules.recommendation.backend.watch_engine import _compute_raw_factor
 
-    for template_id in ("csi500-high-250-v1", "csi500-low-skew-v1"):
-        rec = build_custom_recipe(template_id, recipe_id=f"custom-{template_id}-{lookback}", recipe_version="1.0.0",
-                                  name=f"{template_id} w{lookback}", overrides={"lookbackWindow": lookback, "topN": 5})
+    # csi500-high-250-v1 is a registered template; csi500-low-skew-v1 was de-registered on 2026-12-20, so its short
+    # window is exercised through the constant (same operator path) rather than the builder.
+    recs = [
+        build_custom_recipe("csi500-high-250-v1", recipe_id=f"custom-high-{lookback}", recipe_version="1.0.0",
+                            name=f"新高{lookback}日", overrides={"lookbackWindow": lookback, "topN": 5}),
+        dataclasses.replace(CSI500_LOW_SKEW_V1, lookback_window=lookback, warmup_bars=lookback, top_n=5),
+    ]
+    for rec in recs:
         assert rec.lookback_window == lookback and rec.warmup_bars == lookback
         comp = compute_daily_watch(bundle, _synth_recipe(rec, n_stocks=24, top_n=5))
         assert comp.outcome is Outcome.SELECTED and comp.ranked_count == 24 and comp.selected_count == 5
@@ -707,9 +720,11 @@ def test_desk_dashboard_five_recipes_unique_bindings_and_no_history_mislink(tmp_
 
         # #8 links to its imported Quant history; the 2026-12 styles never mislink to #8
         assert recipes_by_id["lowvol-daily-v1"]["historyBindingId"] == hist_bid
-        for style_id in ("csi300-lowvol-v1", "csi300-low-turnover-v1", "csi500-high-250-v1", "csi500-low-skew-v1"):
+        for style_id in ("csi300-low-turnover-v1", "csi500-high-250-v1"):
             assert recipes_by_id[style_id]["historyBindingId"] is None
+        # A de-registered recipe can still be bound explicitly (research use) without ever mislinking to #8
         assert ensure_watch_binding(store, WS, CSI300_LOWVOL_V1) == 1
         assert watch_config(WS, CSI300_LOWVOL_V1).binding_id != hist_bid
+        assert "csi300-lowvol-v1" not in recipes_by_id
     finally:
         store.close()

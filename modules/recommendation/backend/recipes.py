@@ -706,13 +706,13 @@ CSI500_LOW_SKEW_V1 = DailyWatchRecipe(
 
 RECIPES: dict[str, DailyWatchRecipe] = {
     LOWVOL_DAILY_V1.recipe_id: LOWVOL_DAILY_V1,
-    # 2026-12-20 十风格回测（scripts/style_study.py，output/ten-styles-study-20261220/report.md）通过事先固定晋级门槛的 4 条：
-    # 净年化超额等权池 >0、Sharpe ≥0.50、最大回撤 ≥-35%、月度 Rank IC t ≥2、两个子区间超额 >-3%、G07 防前视 bit-exact。
-    # 其余 6 个风格（中期动量、红利、短期反转、小市值、地量缩量、非流动性）未通过，保留在研究报告里，不接入荐股。
-    CSI300_LOWVOL_V1.recipe_id: CSI300_LOWVOL_V1,
+    # 2026-12-20 十风格回测（scripts/style_study.py，docs/ten-styles-report.md）通过事先固定晋级门槛的 4 条里，
+    # 同日按负责人要求做了去重：只保留风格互不重复的 3 条底座——#8 中证500 低波防御、S3 沪深300 低换手蓝筹、
+    # S7 中证500 52 周新高趋势。S1 csi300-lowvol-v1（与 #8 同公式、同池被 S3 全面压制）和 S9 csi500-low-skew-v1
+    # （与 #8 日收益相关 0.87 的重复防御）移出注册表，常量与算子保留但不进入模板目录，也不再能作为自建模板。
+    # 路线 A（scripts/style_study_offensive.py，docs/route-a-report.md）六个非防御候选均未过门槛，未接入。
     CSI300_LOW_TURNOVER_V1.recipe_id: CSI300_LOW_TURNOVER_V1,
     CSI500_HIGH_250_V1.recipe_id: CSI500_HIGH_250_V1,
-    CSI500_LOW_SKEW_V1.recipe_id: CSI500_LOW_SKEW_V1,
 }
 
 

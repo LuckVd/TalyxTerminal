@@ -25,7 +25,12 @@ import numpy as np
 import pandas as pd
 
 from modules.recommendation.backend import recipes as recipe_registry
-from modules.recommendation.backend.recipes import DailyWatchRecipe
+from modules.recommendation.backend.recipes import (
+    CSI300_LOWVOL_V1,
+    CSI500_LOW_SKEW_V1,
+    RECIPES,
+    DailyWatchRecipe,
+)
 from modules.recommendation.backend.watch_engine import (
     _compute_raw_factor,
     _extract_pit_factor_events_with_known,
@@ -51,6 +56,19 @@ from scripts.style_study_panel import (
 # Study-side definitions of the registered styles (same ids/params as scripts/style_study.py). The study calls the
 # CSI 300 float-turnover style ``csi300-low-turnover-flt-v1``; the registered recipe id is ``csi300-low-turnover-v1``.
 STUDY_SPECS: dict[str, CandidateSpec] = {
+    "lowvol-daily-v1": CandidateSpec(
+        "lowvol-daily-v1",
+        "低波",
+        "000905.SH",
+        "rolling_return_std",
+        "asc",
+        20,
+        250,
+        "#8",
+        "",
+        {"window": 250},
+        "baseline",
+    ),
     "csi300-lowvol-v1": CandidateSpec(
         "csi300-lowvol-v1",
         "低波",
@@ -111,6 +129,14 @@ STUDY_SPECS: dict[str, CandidateSpec] = {
     ),
 }
 TURNOVER_KINDS = frozenset({"mean_turnover", "lowvol_lowturn_composite"})
+# Registered recipes come from the registry; the two defensive duplicates taken out of the registry on 2026-12-20
+# stay checkable through their constants.
+RECIPE_SOURCES: dict[str, DailyWatchRecipe] = {
+    **{rid: recipe_registry.get_recipe(rid) for rid in RECIPES},
+    CSI300_LOWVOL_V1.recipe_id: CSI300_LOWVOL_V1,
+    CSI500_LOW_SKEW_V1.recipe_id: CSI500_LOW_SKEW_V1,
+}
+REGISTERED_IDS = list(RECIPES)
 
 
 def _iso_sh(ns: int) -> str:
@@ -252,7 +278,7 @@ def _production_cross_section(
 
 
 def compare_recipe(recipe_id: str, panel: ReadOnlyMarketPanel, ti: int) -> dict[str, Any]:
-    recipe = recipe_registry.get_recipe(recipe_id)
+    recipe = RECIPE_SOURCES[recipe_id]
     spec = STUDY_SPECS[recipe_id]
     assert recipe.factor_kind == spec.factor_kind and recipe.lookback_window == spec.warmup_bars, (
         recipe_id
@@ -272,6 +298,7 @@ def compare_recipe(recipe_id: str, panel: ReadOnlyMarketPanel, ti: int) -> dict[
     ]
     return {
         "recipeId": recipe_id,
+        "registered": recipe_id in REGISTERED_IDS,
         "factorKind": recipe.factor_kind,
         "sessionDate": prod["day"],
         "productionRanked": len(prod["scores"]),
@@ -299,10 +326,16 @@ def main() -> int:
     parser.add_argument(
         "--session", default=None, help="session date (default: last stored session)"
     )
-    parser.add_argument("--recipe", action="append", choices=sorted(STUDY_SPECS), default=None)
+    parser.add_argument(
+        "--recipe",
+        action="append",
+        choices=sorted(STUDY_SPECS),
+        default=None,
+        help="recipe to check (default: every registered recipe; de-registered constants allowed explicitly)",
+    )
     parser.add_argument("--json", default=None, help="write results JSON here")
     args = parser.parse_args()
-    recipe_ids = args.recipe or list(STUDY_SPECS)
+    recipe_ids = args.recipe or REGISTERED_IDS
 
     panels: dict[str, ReadOnlyMarketPanel] = {}
     results: list[dict[str, Any]] = []
@@ -315,8 +348,9 @@ def main() -> int:
         ti = panel.date_to_idx[session]
         res = compare_recipe(recipe_id, panel, ti)
         results.append(res)
+        tag = "" if res["registered"] else " (unregistered)"
         print(
-            f"{recipe_id:24s} {session} ranked={res['productionRanked']}/{res['studyRanked']} "
+            f"{recipe_id:24s}{tag} {session} ranked={res['productionRanked']}/{res['studyRanked']} "
             f"TopN exact order={res['topNExactOrderMatch']} overlap={res['topNSetOverlap']} "
             f"maxScoreDiff={res['maxScoreDiff']:.2e} maxRawDiff={res['maxRawValueDiff']:.2e}"
         )

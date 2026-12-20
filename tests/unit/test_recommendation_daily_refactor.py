@@ -602,7 +602,7 @@ def test_custom_recipe_validation_copy_edit_persistence_and_independent_runs(tmp
     assert listed["custom-two"].turnover_window == 15 and listed["custom-two"].top_n == 8
     assert watch_config(WORKSPACE, listed["custom-one"]).binding_id != watch_config(WORKSPACE, listed["custom-two"]).binding_id
     # Built-ins remain intact and unchanged
-    assert set(RECIPES) == {"lowvol-daily-v1", "csi300-lowvol-v1", "csi300-low-turnover-v1", "csi500-high-250-v1", "csi500-low-skew-v1"}
+    assert set(RECIPES) == {"lowvol-daily-v1", "csi300-low-turnover-v1", "csi500-high-250-v1"}
     # Edit creates a new immutable binding revision and a new recipe version; old revision history preserved
     edited = build_custom_recipe("custom-one", recipe_id="custom-one", recipe_version="1.1.0", name="我的小盘低波 v2",
                                  overrides={"indexSymbol": "000300.SH", "lookbackWindow": 60, "topN": 12}, source=listed["custom-one"])

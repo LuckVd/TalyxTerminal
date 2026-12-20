@@ -771,6 +771,109 @@ class ReadOnlyMarketPanel:
                 log_turn_raw = np.where(mean_turn > 0, np.log(mean_turn), np.nan)
             return (vol_raw, log_turn_raw)
 
+        # ── Route A (2026-12-20, non-defensive price-volume styles) ─────────────────────────────────────────────
+        close_df = pd.DataFrame(self.tr_close)
+        ret_df = pd.DataFrame(self.daily_ret)
+
+        if fk == "sharpe_momentum":
+            # (C(t-skip)/C(t-lookback)-1) / Std(ret over the formation window [t-lookback .. t-skip])
+            lb, sk = int(p["lookback"]), int(p["skip"])
+            vw = lb - sk
+            with np.errstate(divide="ignore", invalid="ignore"):
+                mom = (close_df.shift(sk) / close_df.shift(lb) - 1.0).to_numpy(dtype=np.float64)
+            vol = (
+                ret_df.rolling(vw, min_periods=max(20, vw // 2))
+                .std(ddof=1)
+                .shift(sk)
+                .to_numpy(dtype=np.float64)
+            )
+            with np.errstate(divide="ignore", invalid="ignore"):
+                return np.where((vol > 0) & np.isfinite(vol) & np.isfinite(mom), mom / vol, np.nan)
+
+        if fk in {"ma_ratio_trend", "ma_vol_trend"}:
+            fw, sw = int(p["fast_window"]), int(p["slow_window"])
+            ma_f = (
+                close_df.rolling(fw, min_periods=min(fw, max(20, fw // 2)))
+                .mean()
+                .to_numpy(dtype=np.float64)
+            )
+            ma_s = (
+                close_df.rolling(sw, min_periods=max(20, sw // 2)).mean().to_numpy(dtype=np.float64)
+            )
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ratio = np.where((ma_s > 0) & (ma_f > 0), ma_f / ma_s, np.nan)
+            if fk == "ma_ratio_trend":
+                return ratio - 1.0
+            vw = int(p["vol_window"])
+            vol = (
+                ret_df.rolling(vw, min_periods=max(20, vw // 2))
+                .std(ddof=1)
+                .to_numpy(dtype=np.float64)
+            )
+            with np.errstate(divide="ignore", invalid="ignore"):
+                return np.where(
+                    (vol > 0) & np.isfinite(vol) & np.isfinite(ratio), np.log(ratio) / vol, np.nan
+                )
+
+        if fk == "frog_in_the_pan":
+            # Ret(t-skip, t-lookback) × PosDaysRatio over the same formation window (magnitude-weighted variant).
+            # Variant "id" = Sign(Ret) × (2 × PosDaysRatio − 1) (Da–Gurun–Warachka information discreteness, sign only).
+            lb, sk = int(p["lookback"]), int(p["skip"])
+            vw = lb - sk
+            with np.errstate(divide="ignore", invalid="ignore"):
+                mom = (close_df.shift(sk) / close_df.shift(lb) - 1.0).to_numpy(dtype=np.float64)
+            up = np.where(
+                np.isfinite(self.daily_ret), (self.daily_ret > 0).astype(np.float64), np.nan
+            )
+            pos_ratio = (
+                pd.DataFrame(up)
+                .rolling(vw, min_periods=max(20, vw // 2))
+                .mean()
+                .shift(sk)
+                .to_numpy(dtype=np.float64)
+            )
+            if p.get("variant", "magnitude") == "id":
+                with np.errstate(invalid="ignore"):
+                    return np.where(
+                        np.isfinite(mom) & np.isfinite(pos_ratio),
+                        np.sign(mom) * (2.0 * pos_ratio - 1.0),
+                        np.nan,
+                    )
+            with np.errstate(invalid="ignore"):
+                return np.where(np.isfinite(mom) & np.isfinite(pos_ratio), mom * pos_ratio, np.nan)
+
+        if fk == "high_lowturn_composite":
+            lb, tw = int(p["lookback"]), int(p["turn_window"])
+            tmin = int(p.get("turn_min_periods", max(1, tw // 2)))
+            sh_kind = p.get("shares_kind", "outstanding")
+            split_adj = bool(p.get("split_adj_shares", True))
+            sh = (
+                self.shares_flt_eff
+                if sh_kind == "float"
+                else (self.shares_out_eff if split_adj else self.shares_out_pit)
+            )
+            roll_max = (
+                close_df.rolling(lb, min_periods=max(20, lb // 2)).max().to_numpy(dtype=np.float64)
+            )
+            with np.errstate(divide="ignore", invalid="ignore"):
+                high_raw = np.where(
+                    (roll_max > 0) & (self.tr_close > 0), self.tr_close / roll_max - 1.0, np.nan
+                )
+            active_vol = np.where(
+                (self.raw_volume > 0) & np.isfinite(self.raw_close) & (sh > 0),
+                self.raw_volume,
+                np.nan,
+            )
+            mean_turn = (
+                pd.DataFrame(active_vol / sh)
+                .rolling(tw, min_periods=tmin)
+                .mean()
+                .to_numpy(dtype=np.float64)
+            )
+            with np.errstate(divide="ignore", invalid="ignore"):
+                log_turn_raw = np.where(mean_turn > 0, np.log(mean_turn), np.nan)
+            return (high_raw, log_turn_raw)
+
         raise ValueError(f"Unsupported factor_kind: {fk}")
 
     def eligibility_mask(self, ti: int, warmup_bars: int) -> np.ndarray:
@@ -806,9 +909,9 @@ class ReadOnlyMarketPanel:
                 results[ti] = (full_scores, [])
                 continue
 
-            if spec.factor_kind == "lowvol_lowturn_composite":
-                vol_panel, lturn_panel = raw_obj  # type: ignore[misc]
-                v_arr = vol_panel[ti, elig_cols]
+            if spec.factor_kind in {"lowvol_lowturn_composite", "high_lowturn_composite"}:
+                first_panel, lturn_panel = raw_obj  # type: ignore[misc]
+                v_arr = first_panel[ti, elig_cols]
                 t_arr = lturn_panel[ti, elig_cols]
                 both_ok = np.isfinite(v_arr) & np.isfinite(t_arr)
                 elig_cols = elig_cols[both_ok]
@@ -821,7 +924,11 @@ class ReadOnlyMarketPanel:
                 t_z = _zscore_1d(
                     _mad_clip_1d(t_arr[both_ok], mad_scale=MAD_SCALE, k=MAD_K), ddof=ZSCORE_DDOF
                 )
-                x = 0.5 * (-v_z) + 0.5 * (-t_z)
+                # low-vol composite: low volatility and low turnover both preferred; route-A composite: proximity to
+                # the 52-week high (higher = better) plus low turnover.
+                x = (
+                    0.5 * (-v_z) if spec.factor_kind == "lowvol_lowturn_composite" else 0.5 * v_z
+                ) + 0.5 * (-t_z)
                 x = _mad_clip_1d(x, mad_scale=MAD_SCALE, k=MAD_K)
                 x = _zscore_1d(x, ddof=ZSCORE_DDOF)
             else:
