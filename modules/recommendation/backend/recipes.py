@@ -595,7 +595,7 @@ CSI500_HIGH_250_V1 = DailyWatchRecipe(
         "studyScript": "scripts/style_study.py",
         "studyReport": "output/ten-styles-study-20261220/report.md",
         "studyPeriod": "2019-01-02~2026-12-18",
-        "studyResult": "net CAGR +13.59% / Sharpe 0.66 / MaxDD -33.51% / excess vs EW-pool +4.46% / IC t=2.57",
+        "studyResult": "net CAGR +13.66% / Sharpe 0.66 / MaxDD -33.51% / excess vs EW-pool +4.48% / IC t=2.57",
         "originalFormula": "$close/Max($close, 250)-1",
         "originalCadence": "daily",
         "derivedCadence": "daily",
@@ -632,7 +632,7 @@ CSI500_HIGH_250_V1 = DailyWatchRecipe(
         {"item": "pointInTimeAdjustment", "detail": "复权锚定观测日 D（split_dividend），严格满足 G07 无前视与 G08 数据门禁"},  # i18n: ignore
     ),
     derived_changes=(
-        {"item": "trendBreakoutStyle", "detail": "趋势突破风格：高距离分值降序取 Top 20，与低波/低换手等防御风格互补（日收益相关 0.67，月度选股重合 13%）"},  # i18n: ignore
+        {"item": "trendBreakoutStyle", "detail": "趋势突破风格：高距离分值降序取 Top 20，与低波/低换手等防御风格互补（与 #8 日收益相关 0.77，月度选股重合 13%）"},  # i18n: ignore
         {"item": "styleRiskDisclosure", "detail": "风险提示：趋势风格历史最大回撤 -33.5%（2019-2026，中证500 池），换到沪深300 池不成立（回撤 -58.9%），仅在预登记的中证500 池通过门槛；仅作观察榜，不生成目标权重"},  # i18n: ignore
         {"item": "watchOnlyNoPositions", "detail": "独立日频观察榜，仅输出排名、入选名单与日间变化，不生成目标权重或交易指令"},  # i18n: ignore
     ),
@@ -656,7 +656,7 @@ CSI500_LOW_SKEW_V1 = DailyWatchRecipe(
         "studyScript": "scripts/style_study.py",
         "studyReport": "output/ten-styles-study-20261220/report.md",
         "studyPeriod": "2019-01-02~2026-12-18",
-        "studyResult": "net CAGR +11.85% / Sharpe 0.66 / MaxDD -30.16% / excess vs EW-pool +2.71% / IC t=3.16",
+        "studyResult": "net CAGR +11.30% / Sharpe 0.63 / MaxDD -29.95% / excess vs EW-pool +2.12% / IC t=3.31",
         "originalFormula": "Skew($close/Ref($close,1)-1, 120)",
         "originalCadence": "daily",
         "derivedCadence": "daily",
@@ -693,8 +693,8 @@ CSI500_LOW_SKEW_V1 = DailyWatchRecipe(
         {"item": "pointInTimeAdjustment", "detail": "复权锚定观测日 D（split_dividend），严格满足 G07 无前视与 G08 数据门禁"},  # i18n: ignore
     ),
     derived_changes=(
-        {"item": "antiLotteryStyle", "detail": "反彩票风格：低偏度升序取 Top 20；在沪深300 池同样通过门槛（净年化 +9.0% / Sharpe 0.56 / 回撤 -30.5%），是十风格里唯一换池后仍稳健的策略"},  # i18n: ignore
-        {"item": "styleRiskDisclosure", "detail": "风险提示：与 #8 低波榜日收益相关 0.87，防御属性相近；历史最大回撤 -30.2%，不因年化较高就当作低风险产品"},  # i18n: ignore
+        {"item": "antiLotteryStyle", "detail": "反彩票风格：低偏度升序取 Top 20；在沪深300 池同样通过门槛（净年化 +8.32% / Sharpe 0.53 / 回撤 -30.33%），是十风格里唯一换池后仍过门槛的风格"},  # i18n: ignore
+        {"item": "styleRiskDisclosure", "detail": "风险提示：与 #8 低波榜日收益相关 0.87，防御属性相近；历史最大回撤 -29.95%，不因年化较高就当作低风险产品"},  # i18n: ignore
         {"item": "watchOnlyNoPositions", "detail": "独立日频观察榜，仅输出排名、入选名单与日间变化，不生成目标权重或交易指令"},  # i18n: ignore
     ),
     original_only_omitted=(

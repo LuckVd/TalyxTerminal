@@ -1854,9 +1854,12 @@ def _compute_raw_factor(
         )
     if recipe.factor_kind == "high_proximity":
         # Close(t) / Max(Close, lookback) - 1: distance below the 52-week high (0 = at the high). Same window /
-        # min_periods conventions as the 2026-12-20 style study (scripts/style_study_panel.py::high_proximity).
+        # min_periods conventions as the 2026-12-20 style study (scripts/style_study_panel.py::high_proximity). The
+        # floor is capped at the window: custom strategies may set lookbackWindow down to 5, and pandas rejects
+        # min_periods > window with ValueError.
         window = recipe.lookback_window
-        roll_max = aligned_close.rolling(window, min_periods=max(20, window // 2)).max()
+        min_periods = min(window, max(20, window // 2))
+        roll_max = aligned_close.rolling(window, min_periods=min_periods).max()
         v_close = float(aligned_close.iloc[-1])
         v_max = float(roll_max.iloc[-1])
         if not (math.isfinite(v_close) and v_close > 0 and math.isfinite(v_max) and v_max > 0):
@@ -1864,11 +1867,19 @@ def _compute_raw_factor(
         value = v_close / v_max - 1.0
         return value if math.isfinite(value) else float("nan")
     if recipe.factor_kind == "return_skew":
-        # Skew(daily return, lookback): sample skewness (pandas adjusted Fisher-Pearson, same as the study).
+        # Skew(daily return, lookback) over the trailing ``window`` returns: pandas ``Series.skew()`` (adjusted
+        # Fisher-Pearson G1, the same definition as the study's robust two-pass panel) on the finite returns of the
+        # last window. The running-sum ``rolling().skew()`` was dropped on purpose: over long series it can return
+        # NaN for a complete window after a large outlier return (floating-point cancellation), which silently
+        # shrank the universe in the first study run. At least 3 finite returns are required for a skewness.
         window = recipe.lookback_window
+        min_periods = max(3, min(window, max(20, window // 2)))
         returns = aligned_close / aligned_close.shift(1) - 1.0
-        rolled = returns.rolling(window, min_periods=max(20, window // 2)).skew()
-        value = float(rolled.iloc[-1])
+        tail = returns.iloc[-window:].to_numpy(dtype=np.float64)
+        finite = tail[np.isfinite(tail)]
+        if finite.size < min_periods:
+            return float("nan")
+        value = float(pd.Series(finite, dtype=np.float64).skew())
         return value if math.isfinite(value) else float("nan")
     raise DomainError(code="invalid_recipe", message="unsupported factor kind",
                       details={"factorKind": recipe.factor_kind})

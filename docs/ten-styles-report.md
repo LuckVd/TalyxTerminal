@@ -72,9 +72,9 @@
 | `baseline_plus_passing` | `lowvol-daily-v1`, `csi300-lowvol-v1`, `csi300-low-turnover-flt-v1`, `csi500-high-250-v1`, `csi500-low-skew-v1` | +11.19% | +0.70 / +0.58 | -21.25% | 0.53 | 17.39% |
 | `passing_only` | `csi300-lowvol-v1`, `csi300-low-turnover-flt-v1`, `csi500-high-250-v1`, `csi500-low-skew-v1` | +11.73% | +0.72 / +0.61 | -20.03% | 0.59 | 17.45% |
 
-## 换池敏感性（同一公式换到另一股票池，仅参考）
+## 换池敏感性（同一公式换到另一股票池；仅作参考，不参与晋级）
 
-## 换池敏感性（同一公式改到另一股票池；仅作参考，不参与晋级）
+表内 ID 后缀 `@股票池` 为研究脚本里的换池行；研究脚本把 S3 记作 `csi300-low-turnover-flt-v1`，注册进荐股的配方 ID 是 `csi300-low-turnover-v1`，两者是同一条策略。
 
 | 风格 | ID | 股票池 | TopN | 20日Rank IC 月均 (t) | Q1-Q5 毛年化 | 净年化(毛) | 超额EW池 | 超额指数 | Sharpe(0%/2%) | 最大回撤 | 年化换手 | 19-22超额EW | 23-26超额EW | 与#8重合(相关) | 跑赢EW年数 |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -93,7 +93,7 @@
 
 - **S9 低偏度是唯一换池后仍过门槛的风格**（沪深300：+8.32% / 0.53 / -30.3%，IC t=3.57），但与 #8 日收益相关 0.87，防御属性相近。
 - **S7 52 周新高只在预登记的中证500 池成立**，换到沪深300 回撤 -58.9%、跑输等权池；回撤 -33.5% 贴着门槛，按趋势风格对待，配方里已写风险标注。
-- **S1 与 #8 日收益相关 0.98**，是同一风格换了蓝筹池，不是分散项；S3 与 #8 相关 0.77、月度选股零重合。
+- **S1（沪深300 池）与 #8 日收益相关 0.81、月度选股零重合**；同池敏感性 `csi300-lowvol-v1@000905.SH` 与 #8 相关 0.98、重合 100%，说明它就是同一风格换了蓝筹池，不是分散项。S3 与 #8 相关 0.77、月度选股零重合。
 - 基线 #8 本身也不过「超额等权池 > 0」这一条（-0.43%），它在生产里的理由是低回撤与相对指数的超额，这里只作参考列。
 - 动量（S2）年化最高但回撤 -53%，与调仓单交接里「动量回撤远大于 #8，不因年化更高就启用」的结论一致。
 
@@ -102,6 +102,7 @@
 - `scripts/style_study_panel.py`：从 2026-12-14 研究脚本原样搬来的只读面板 + 月度模拟器，新增时点 TTM 股息面板、6 个新算子、`neutralize` 开关；`scripts/style_study.py`：预登记的 10 条风格 + 门槛 + 报告；`scripts/style_study_parity.py`：生产引擎（`adjust_close_pit` → `_compute_raw_factor` → MAD3/Z-Score/中性化）在 2026-12-18 真实数据上与研究截面逐位对比，三条收盘价类配方 Top-N 顺序完全一致（`output/ten-styles-study-20261220/production-parity.json`）。
 - 研究脚本修正：pandas `rolling().skew()` 在 2,300 行整列上用滑动和，会把少量窗口完整的标的算成 NaN（全面板 55,187 格，约 1.9%），换成逐窗口两遍矩估计后 S9 从 +11.91%/0.66 变为 +11.30%/0.63，结论不变；生产引擎按 122 根 K 线新算窗口，本来就没有这个问题（对比时发现并修正）。
 - 生产：`recipes.py` 新增 `high_proximity`、`return_skew` 两个算子与两条配方，`RECIPES` 从 1 条扩到 5 条；`watch_engine.py` 实现两个算子与入选理由文案；自建策略模板支持两个新算子的窗口参数。`LOWVOL_DAILY_V1` digest 不变。
+- 复审（planner-neon）后的修正：两个新算子的 `min_periods` 原写死 `max(20, window//2)`，自建策略把窗口设成 5–19 日时 pandas 直接抛 `ValueError`，现改为 `min(window, max(20, window//2))`（偏度另保证至少 3 个有效收益）；生产端偏度改为取末窗口有效样本直接算两遍 `Series.skew()`，与研究端的稳健实现一致，不再用滑动和。两条新配方说明里的回测数字与相关系数已对齐到本报告定稿值。
 - 测试：`tests/unit/test_recommendation_*.py` + `test_strategy_recommendation.py` 全部通过；`tests/platform/test_recommendation_desk_platform.py`、`test_recommendation_m3a_platform.py` 9 项通过；`check_i18n --owner recommendation --strict`、`contracts/generate.py --check` 通过。`tests/governance/test_antipatterns.py` 有 9 条**既有**违规（desk.py / forward.py / watch.py / market_watch.py 的 `except Exception: pass`），与本次改动无关，未处理。
 - 前端未改：新配方走默认分支显示（策略名 + 公式 + 「因子值」），功能完整；`labels.ts` 短名和 `model.ts` 自建公式预览可在下次前端构建时补上。
 

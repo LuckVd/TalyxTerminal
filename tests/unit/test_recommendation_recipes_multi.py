@@ -448,7 +448,8 @@ def test_high_proximity_and_return_skew_operators_numerical_accuracy(tmp_path):
     assert comp_skew.outcome is Outcome.SELECTED and comp_skew.ranked_count == 24 and comp_skew.selected_count == 5
     by_iid_skew = {r["instrumentId"]: r for r in comp_skew.ranking}
     s0 = pd.Series(c0, dtype=np.float64)
-    expected_skew = float((s0 / s0.shift(1) - 1.0).rolling(120, min_periods=60).skew().iloc[-1])
+    # Production evaluates the two-pass sample skewness of the finite returns inside the trailing 120-return window.
+    expected_skew = float((s0 / s0.shift(1) - 1.0).iloc[-120:].skew())
     assert by_iid_skew[iid0]["rawValue"] == pytest.approx(expected_skew, rel=1e-12)
     assert by_iid_skew[iid0]["rawVolatility"] is None
     skew_scores = [r["score"] for r in comp_skew.ranking]
@@ -505,7 +506,45 @@ def test_style_study_templates_build_custom_recipes():
                             overrides={"turnoverWindow": 20})
 
 
-@pytest.mark.parametrize("base_recipe", [CSI500_LOWVOL_LOWTURN_V1, CSI300_LOW_TURNOVER_V1, CSI300_MOMENTUM_12_1_V1])
+@pytest.mark.parametrize("lookback", [5, 10, 19])
+def test_short_custom_windows_do_not_raise_for_style_study_operators(lookback):
+    """Regression (review 2026-12-20): min_periods used to be hard-coded to max(20, window//2) and pandas raised
+    ``ValueError: min_periods 20 must be <= window`` for any custom strategy with lookbackWindow 5..19 on the two
+    operators registered from the ten-style study."""
+    days = _trading_days(date(2025, 1, 2), 290)
+    day_idx = 270
+    bundle = _synthetic_multi_bundle(days, day_idx, n_stocks=24, seed=204, split_stock_idx=1, split_day_offset=-3, split_ratio=1.2)
+    from modules.recommendation.backend.watch_engine import _compute_raw_factor
+
+    for template_id in ("csi500-high-250-v1", "csi500-low-skew-v1"):
+        rec = build_custom_recipe(template_id, recipe_id=f"custom-{template_id}-{lookback}", recipe_version="1.0.0",
+                                  name=f"{template_id} w{lookback}", overrides={"lookbackWindow": lookback, "topN": 5})
+        assert rec.lookback_window == lookback and rec.warmup_bars == lookback
+        comp = compute_daily_watch(bundle, _synth_recipe(rec, n_stocks=24, top_n=5))
+        assert comp.outcome is Outcome.SELECTED and comp.ranked_count == 24 and comp.selected_count == 5
+        scores = [r["score"] for r in comp.ranking]
+        assert scores == sorted(scores, reverse=(rec.rank_direction == "desc"))
+        # Direct operator call on a window-sized series: finite, and no ValueError for every allowed short window.
+        c0 = pd.Series(bundle.bars["vi2_multi_0000"]["close"][-(lookback + 1):], dtype=np.float64,
+                       index=days[day_idx - lookback: day_idx + 1])
+        assert math.isfinite(_compute_raw_factor(c0, rec))
+        # Too few finite observations (a suspension gap inside the window) yields NaN instead of raising or
+        # guessing: for lookback < 20 both operators require the full window of valid values.
+        gapped = c0.copy()
+        gapped.iloc[1:3] = float("nan")
+        assert not math.isfinite(_compute_raw_factor(gapped, rec))
+
+
+@pytest.mark.parametrize(
+    "base_recipe",
+    [
+        CSI500_LOWVOL_LOWTURN_V1,
+        CSI300_LOW_TURNOVER_V1,
+        CSI300_MOMENTUM_12_1_V1,
+        CSI500_HIGH_250_V1,
+        CSI500_LOW_SKEW_V1,
+    ],
+)
 def test_g07_zero_lookahead_perturbation_all_new_operators(tmp_path, base_recipe):
     days = _trading_days(date(2025, 1, 2), 290)
     day_idx = 270
