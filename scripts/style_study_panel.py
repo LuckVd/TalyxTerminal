@@ -62,6 +62,28 @@ MAD_K = 3.0
 ZSCORE_DDOF = 1
 TRADING_DAYS_PER_YEAR = 242.0
 TTM_TRADING_DAYS = 242
+# Route B (fundamentals): a listed company's latest report period end is never older than this many days behind the
+# observation date (FY by 04-30 → 120 days, 9M by 10-31 → 31 days); anything older means the company stopped reporting.
+FINANCIAL_STALENESS_DAYS = 270
+FINANCIAL_METRICS: dict[str, str] = {
+    "np_ttm": "em:PARENT_NETPROFIT_TTM",
+    "eps_ttm": "em:BASIC_EPS_TTM",
+    "roe_ttm": "em:WEIGHTAVG_ROE_TTM",
+    "cfo_ttm": "em:MGJYXJJE_TTM",
+    "bps": "em:BPS",
+    "yoyni": "em:YOYNI",
+}
+# Composite factor kinds: (component panel index, sign) pairs; every component is MAD3 → Z-Score before averaging.
+COMPOSITE_KINDS: dict[str, tuple[tuple[int, float], ...]] = {
+    "lowvol_lowturn_composite": ((0, -1.0), (1, -1.0)),
+    "high_lowturn_composite": ((0, 1.0), (1, -1.0)),
+    "value_composite": ((0, 1.0), (1, 1.0)),
+    "quality_composite": ((0, 1.0), (1, 1.0)),
+    "garp_composite": ((0, 1.0), (1, 1.0)),
+}
+FUNDAMENTAL_KINDS = frozenset(
+    {"value_composite", "quality_composite", "garp_composite", "earnings_growth"}
+)
 
 # Realistic A-share transaction cost model (commission + slippage + date-aware stamp duty)
 COMMISSION_RATE = 0.0003  # 3 bps each side
@@ -102,6 +124,7 @@ class CandidateSpec:
     group: str = "main"  # "baseline" | "main" | "refined" | "supplementary"
     neutralize: str = "industry+size"  # "industry+size" | "industry"
     alt_pool: str | None = None  # labelled sensitivity pool (never used for promotion)
+    category: str | None = None  # fundamental style family (value / quality / growth / garp)
 
 
 def _rolling_skew_robust(
@@ -602,6 +625,58 @@ class ReadOnlyMarketPanel:
                     (self.raw_close[:, col] > 0) & (split_after > 0), roll_sum / split_after, np.nan
                 )
 
+        # Point-in-time fundamentals from research/financials (Route B). For every metric the panel holds, per
+        # session close, the value of the latest *known* report (knownAt <= close) with the newest period end, plus
+        # that report's period end for staleness checks. Under perturbation every row published after the cutoff is
+        # randomised (value and knownAt), which must not change any cross-section at or before the cutoff.
+        self.fin: dict[str, np.ndarray] = {
+            m: np.full((T, N), np.nan, dtype=np.float64) for m in FINANCIAL_METRICS
+        }
+        self.fin_period_end = np.full((T, N), np.nan, dtype=np.float64)
+        fin_root = MARKET_ROOT / "research" / "financials"
+        fin_rng = np.random.default_rng(7) if perturb_after is not None else None
+        perturb_cutoff_ns = sh_close_ns(perturb_after) if perturb_after is not None else None
+        for col, iid in enumerate(self.iids):
+            fpath = fin_root / f"{iid}.json"
+            if not fpath.exists():
+                continue
+            events: dict[str, list[tuple[int, int, float]]] = {
+                m: [] for m in FINANCIAL_METRICS.values()
+            }  # (knownAt, periodEnd, value)
+            for row in json.loads(fpath.read_text(encoding="utf-8")).get("rows") or []:
+                metric = row.get("metric")
+                if metric not in FINANCIAL_METRICS.values():
+                    continue
+                known = int(row["knownAt"])
+                value = float(row["value"])
+                if (
+                    fin_rng is not None
+                    and perturb_cutoff_ns is not None
+                    and known > perturb_cutoff_ns
+                ):
+                    value = float(fin_rng.normal(0.0, 5.0)) * max(1.0, abs(value))
+                    known += int(fin_rng.integers(1, 400) * 86_400 * 1_000_000_000)
+                events[metric].append((known, int(row["periodEnd"]), value))
+            latest_end = np.full(T, -1, dtype=np.int64)
+            for short, metric in FINANCIAL_METRICS.items():
+                evs = sorted(events[metric])
+                if not evs:
+                    continue
+                known_arr = np.asarray([e[0] for e in evs], dtype=np.int64)
+                pos = np.searchsorted(known_arr, self.close_ns, side="right") - 1
+                # running "newest period end wins" over the events in knownAt order
+                best_val = np.full(len(evs), np.nan, dtype=np.float64)
+                best_end = np.full(len(evs), -1, dtype=np.int64)
+                cur_end, cur_val = -1, np.nan
+                for k, (_kn, pend, val) in enumerate(evs):
+                    if pend >= cur_end:
+                        cur_end, cur_val = pend, val
+                    best_end[k], best_val[k] = cur_end, cur_val
+                valid = pos >= 0
+                self.fin[short][valid, col] = best_val[pos[valid]]
+                latest_end[valid] = np.maximum(latest_end[valid], best_end[pos[valid]])
+            self.fin_period_end[:, col] = np.where(latest_end >= 0, latest_end, np.nan)
+
     # ── factor panels ────────────────────────────────────────────────────────────────────────────────────────────
     def _turnover_panel(self, shares_kind: str) -> np.ndarray:
         sh = self.shares_flt_eff if shares_kind == "float" else self.shares_out_eff
@@ -874,6 +949,54 @@ class ReadOnlyMarketPanel:
                 log_turn_raw = np.where(mean_turn > 0, np.log(mean_turn), np.nan)
             return (high_raw, log_turn_raw)
 
+        if fk in FUNDAMENTAL_KINDS:
+            return self._fundamental_panels(fk)
+
+        raise ValueError(f"Unsupported factor_kind: {fk}")
+
+    def _fundamental_panels(self, fk: str) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+        """Route B components, point-in-time: valuation denominators use raw close × PIT outstanding shares."""
+        with np.errstate(divide="ignore", invalid="ignore"):
+            mcap = self.raw_close * self.shares_out_pit
+            fresh = np.isfinite(self.fin_period_end) & (
+                self.fin_period_end
+                >= self.close_ns[:, None] - FINANCIAL_STALENESS_DAYS * 86_400 * 1_000_000_000
+            )
+            ep = np.where(
+                (mcap > 0) & np.isfinite(self.fin["np_ttm"]), self.fin["np_ttm"] / mcap, np.nan
+            )
+            # book equity = BPS (per share at the report's period end) × shares known at that period end
+            bps = self.fin["bps"]
+            pe_idx = np.full(bps.shape, -1, dtype=np.int64)
+            finite_pe = np.isfinite(self.fin_period_end)
+            if finite_pe.any():
+                pe_idx[finite_pe] = (
+                    np.searchsorted(self.close_ns, self.fin_period_end[finite_pe], side="right") - 1
+                )
+            rows_idx, cols_idx = np.nonzero(finite_pe & (pe_idx >= 0))
+            shares_at_pe = np.full(bps.shape, np.nan, dtype=np.float64)
+            shares_at_pe[rows_idx, cols_idx] = self.shares_out_pit[
+                pe_idx[rows_idx, cols_idx], cols_idx
+            ]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                book = np.where((bps > 0) & (shares_at_pe > 0), bps * shares_at_pe, np.nan)
+                bp = np.where((mcap > 0) & np.isfinite(book), book / mcap, np.nan)
+            roe = self.fin["roe_ttm"] / 100.0
+            eps = self.fin["eps_ttm"]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                cfo_to_np = np.where(np.abs(eps) >= 0.01, self.fin["cfo_ttm"] / np.abs(eps), np.nan)
+            yoyni = self.fin["yoyni"]
+        ep, bp, roe, cfo_to_np, yoyni = (
+            np.where(fresh, v, np.nan) for v in (ep, bp, roe, cfo_to_np, yoyni)
+        )
+        if fk == "value_composite":
+            return (ep, bp)
+        if fk == "quality_composite":
+            return (roe, cfo_to_np)
+        if fk == "garp_composite":
+            return (roe, ep)
+        if fk == "earnings_growth":
+            return yoyni
         raise ValueError(f"Unsupported factor_kind: {fk}")
 
     def eligibility_mask(self, ti: int, warmup_bars: int) -> np.ndarray:
@@ -909,26 +1032,27 @@ class ReadOnlyMarketPanel:
                 results[ti] = (full_scores, [])
                 continue
 
-            if spec.factor_kind in {"lowvol_lowturn_composite", "high_lowturn_composite"}:
-                first_panel, lturn_panel = raw_obj  # type: ignore[misc]
-                v_arr = first_panel[ti, elig_cols]
-                t_arr = lturn_panel[ti, elig_cols]
-                both_ok = np.isfinite(v_arr) & np.isfinite(t_arr)
-                elig_cols = elig_cols[both_ok]
+            if spec.factor_kind in COMPOSITE_KINDS:
+                panels = raw_obj  # type: ignore[misc]
+                comps = [panel[ti, elig_cols] for panel in panels]
+                ok = np.isfinite(comps[0])
+                for arr in comps[1:]:
+                    ok &= np.isfinite(arr)
+                elig_cols = elig_cols[ok]
                 if len(elig_cols) < 5:
                     results[ti] = (full_scores, [])
                     continue
-                v_z = _zscore_1d(
-                    _mad_clip_1d(v_arr[both_ok], mad_scale=MAD_SCALE, k=MAD_K), ddof=ZSCORE_DDOF
-                )
-                t_z = _zscore_1d(
-                    _mad_clip_1d(t_arr[both_ok], mad_scale=MAD_SCALE, k=MAD_K), ddof=ZSCORE_DDOF
-                )
-                # low-vol composite: low volatility and low turnover both preferred; route-A composite: proximity to
-                # the 52-week high (higher = better) plus low turnover.
-                x = (
-                    0.5 * (-v_z) if spec.factor_kind == "lowvol_lowturn_composite" else 0.5 * v_z
-                ) + 0.5 * (-t_z)
+                x = np.zeros(len(elig_cols), dtype=np.float64)
+                weights = spec.params.get("weights") or tuple(1.0 / len(comps) for _ in comps)
+                # NOTE: never name the component sign ``sign`` — it would shadow the rank-direction sign below and
+                # silently invert every ``desc`` composite (found in review of route B, 2026-12-20).
+                for arr, (_idx, component_sign), weight in zip(
+                    comps, COMPOSITE_KINDS[spec.factor_kind], weights, strict=True
+                ):
+                    z = _zscore_1d(
+                        _mad_clip_1d(arr[ok], mad_scale=MAD_SCALE, k=MAD_K), ddof=ZSCORE_DDOF
+                    )
+                    x += component_sign * weight * z
                 x = _mad_clip_1d(x, mad_scale=MAD_SCALE, k=MAD_K)
                 x = _zscore_1d(x, ddof=ZSCORE_DDOF)
             else:

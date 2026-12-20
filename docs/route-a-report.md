@@ -35,6 +35,7 @@
 
 - `scripts/style_study_offensive.py`：预登记候选、门槛、去重约束与「最多 2 条」选择规则都在脚本顶部；`scripts/style_study_panel.py` 新增 `sharpe_momentum`、`ma_ratio_trend`、`ma_vol_trend`、`frog_in_the_pan`、`high_lowturn_composite` 五个研究算子（仅研究端，未接入生产）。
 - `scripts/style_study_parity.py` 默认核对全部当前注册配方：2026-12-18 三条底座 Top-N 顺序与研究截面完全一致（`PARITY OK`）；两条移出的常量仍可显式核对。
+- 2026-12-20 晚补记：路线 B 把面板的复合因子分支重构成通用写法时曾引入一个把 `desc` 复合因子排反的变量遮蔽 bug（只影响路线 B 的第一次运行，见 [路线 B 报告](route-b-report.md)）；修正后重跑路线 A，全部数字与本报告逐位一致。
 - 单测：注册表断言改为 3 条；移出的配方不再是自建模板（`build_custom_recipe` 报 `unknown_recipe`）；其算子的数值精度、短窗口边界与 G07 参数化用例通过常量继续覆盖。
 
 ## 底座（精简后注册的 3 条）与候选（预登记口径）
