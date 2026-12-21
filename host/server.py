@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import mimetypes
 import re
@@ -11,6 +12,8 @@ import secrets
 import sys
 import threading
 from contextlib import asynccontextmanager
+from datetime import UTC
+from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
@@ -71,6 +74,57 @@ def _is_static_asset_path(path: str) -> bool:
     if first in _STATIC_ASSET_PREFIXES:
         return True
     return "." in Path(path).name
+
+
+def _etag_matches(header: str, etag: str) -> bool:
+    """Weak comparison of an If-None-Match list against a response ETag."""
+    current = etag.removeprefix("W/")
+    for item in header.split(","):
+        candidate = item.strip()
+        if candidate == "*":
+            return True
+        if candidate.removeprefix("W/") == current:
+            return True
+    return False
+
+
+def _is_not_modified(request: Request, etag: str, mtime: float) -> bool:
+    """Whether a GET/HEAD still matches the client's validators (RFC 9110 conditional request)."""
+    if_none_match = request.headers.get("if-none-match")
+    if if_none_match is not None:
+        return _etag_matches(if_none_match, etag)
+    if_modified_since = request.headers.get("if-modified-since")
+    if not if_modified_since:
+        return False
+    try:
+        parsed = parsedate_to_datetime(if_modified_since)
+    except (TypeError, ValueError, IndexError):
+        return False
+    if parsed is None:
+        return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return int(mtime) <= int(parsed.timestamp())
+
+
+def _file_response(request: Request, path: Path, headers: dict[str, str]) -> Response:
+    """A static file response with validators and conditional 304 handling.
+
+    Query parameters are deliberately absent from the validator and cache policy: `/entries/x.js?v=...`
+    stays a revalidated resource; only a content-hashed file name is immutable.
+    """
+    stat_result = path.stat()
+    etag_base = f"{stat_result.st_mtime_ns}-{stat_result.st_size}"
+    etag = f'"{hashlib.md5(etag_base.encode(), usedforsecurity=False).hexdigest()}"'
+    response_headers = {
+        **headers,
+        "ETag": etag,
+        "Last-Modified": formatdate(stat_result.st_mtime, usegmt=True),
+    }
+    if _is_not_modified(request, etag, stat_result.st_mtime):
+        return Response(status_code=304, headers=response_headers)
+    return FileResponse(path, headers=response_headers, stat_result=stat_result)
+
 
 log = logging.getLogger("talyx.server")
 # The window's frames: an envelope line, then the body (JSON), in one binary WebSocket message.
@@ -387,7 +441,7 @@ def create_app(host: Host) -> FastAPI:
             return failed(exc, 400 if exc.execution == "not_started" else 500)
 
     @app.get("/api/modules/{module_id}/files/{digest}/{path:path}")
-    async def module_file(module_id: str, digest: str, path: str):
+    async def module_file(request: Request, module_id: str, digest: str, path: str):
         # Only expose declared frontend assets and locale dictionaries, never backend source or private data.
         item = host.catalog.modules.get(module_id)
         if item is None:
@@ -407,13 +461,13 @@ def create_app(host: Host) -> FastAPI:
         )
         if target not in allowed_locales and not in_frontend:
             return failed(ContractError("permission_denied", t("Private path must stay inside the module")), 403)
-        return FileResponse(target, headers=_CACHE_NO_CACHE)
+        return _file_response(request, target, _CACHE_NO_CACHE)
 
     @app.get("/api/platform/files/{path:path}")
-    async def platform_file(path: str):
+    async def platform_file(request: Request, path: str):
         if path not in PLATFORM_LOCALES.values():
             return failed(ContractError("not_found", t("The platform has no file {path}", path=path)), 404)
-        return FileResponse(PLATFORM_DIRECTORY / path, headers=_CACHE_NO_CACHE)
+        return _file_response(request, PLATFORM_DIRECTORY / path, _CACHE_NO_CACHE)
 
     app.router.routes.append(StarletteRoute("/mcp", host.mcp, methods=["GET", "POST", "DELETE"]))
     app.router.routes.append(StarletteRoute("/mcp/workspaces/{workspace_id}", host.mcp, methods=["GET", "POST",
@@ -424,7 +478,7 @@ def create_app(host: Host) -> FastAPI:
         index_html = web_dist / "index.html"
         if index_html.is_file():
             @app.api_route("/{path:path}", methods=["GET", "HEAD"])
-            async def static_ui(path: str):
+            async def static_ui(request: Request, path: str):
                 first = path.split("/", 1)[0]
                 if first in ("api", "ws", "m", "mcp"):
                     return failed(ContractError("not_found", t("The platform has no file {path}", path=path)), 404)
@@ -432,7 +486,7 @@ def create_app(host: Host) -> FastAPI:
                     candidate = (web_dist / path).resolve()
                     if candidate.is_relative_to(web_dist) and candidate.is_file():
                         rel = candidate.relative_to(web_dist).as_posix()
-                        return FileResponse(candidate, headers=_static_cache_headers(rel))
+                        return _file_response(request, candidate, _static_cache_headers(rel))
                     if _is_static_asset_path(path):
                         response = failed(ContractError("not_found", t("The platform has no file {path}", path=path)), 404)
                         response.headers["Cache-Control"] = "no-store"
