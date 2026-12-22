@@ -1,7 +1,10 @@
-"""HTTP cache header policy and missing static asset 404 handling for Host static/file routes."""
+"""HTTP cache header policy, missing static asset 404 handling, module digest caching and response
+compression for Host static/file routes."""
 
 from __future__ import annotations
 
+import asyncio
+import gzip
 import json
 import os
 
@@ -22,7 +25,8 @@ def _build_static_app(tmp_path):
     (web_dist / "fonts").mkdir(parents=True)
 
     (web_dist / "index.html").write_text("<!doctype html><div id='root'>DIST-OK</div>", encoding="utf-8")
-    (web_dist / "assets" / "index-D3xK9p1q.js").write_text("console.log('app');\n", encoding="utf-8")
+    # Above the gzip minimum size, so a compressed response can be asserted on this bundle.
+    (web_dist / "assets" / "index-D3xK9p1q.js").write_text("console.log('" + "x" * 2048 + "');\n", encoding="utf-8")
     (web_dist / "assets" / "style-Ab12_cD3.css").write_text("body{color:#fff}\n", encoding="utf-8")
     (web_dist / "shared" / "0-a1b2c3d4.js").write_text("export default {};\n", encoding="utf-8")
     (web_dist / "shared" / "0.js").write_text("export default {};\n", encoding="utf-8")
@@ -78,11 +82,11 @@ def _build_static_app(tmp_path):
             only=set(),
         )
     )
-    return create_app(host)
+    return create_app(host), host
 
 
 def test_static_cache_headers_and_missing_asset_404(tmp_path):
-    app = _build_static_app(tmp_path)
+    app, _host = _build_static_app(tmp_path)
     locale_path = next(iter(PLATFORM_LOCALES.values()))
 
     with TestClient(app, base_url="http://127.0.0.1:8019") as client:
@@ -142,6 +146,117 @@ def test_static_cache_headers_and_missing_asset_404(tmp_path):
         assert head_missing.headers["cache-control"] == "no-store"
 
 
+def test_module_files_serve_immutable_only_for_the_module_digest(tmp_path):
+    app, host = _build_static_app(tmp_path)
+
+    with TestClient(app, base_url="http://127.0.0.1:8019") as client:
+        digest = host.catalog.modules["demo"].digest
+        assert digest
+        # The module's own digest names the content: cacheable for good, still revalidatable.
+        good_url = f"/api/modules/demo/files/{digest}/frontend/app.js"
+        good = client.get(good_url)
+        assert good.status_code == 200
+        assert good.headers["cache-control"] == "public, max-age=31536000, immutable"
+        revalidated = client.get(good_url, headers={"If-None-Match": good.headers["etag"]})
+        assert revalidated.status_code == 304
+        assert revalidated.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+        # An old or caller-made digest stays a revalidated resource: no-cache with working validators.
+        stale_url = "/api/modules/demo/files/v1/frontend/app.js"
+        stale = client.get(stale_url)
+        assert stale.status_code == 200
+        assert stale.headers["cache-control"] == "no-cache"
+        for headers in ({"If-None-Match": stale.headers["etag"]}, {"If-Modified-Since": stale.headers["last-modified"]}):
+            answer = client.get(stale_url, headers=headers)
+            assert answer.status_code == 304, headers
+            assert answer.headers["cache-control"] == "no-cache", headers
+
+
+def test_gzip_compresses_static_and_json_and_preserves_304(tmp_path):
+    app, _host = _build_static_app(tmp_path)
+
+    with TestClient(app, base_url="http://127.0.0.1:8019") as client:
+        gzip_headers = {"Accept-Encoding": "gzip"}
+        js = client.get("/assets/index-D3xK9p1q.js", headers=gzip_headers)
+        assert js.status_code == 200
+        assert js.headers["content-encoding"] == "gzip"
+        assert "x" * 2048 in js.text
+
+        revalidated = client.get("/assets/index-D3xK9p1q.js", headers={**gzip_headers, "If-None-Match": js.headers["etag"]})
+        assert revalidated.status_code == 304
+        assert "content-encoding" not in revalidated.headers
+        assert revalidated.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+        # A client that sends no Accept-Encoding keeps the plain body.
+        plain = client.get("/assets/index-D3xK9p1q.js", headers={"Accept-Encoding": "identity"})
+        assert plain.status_code == 200
+        assert "content-encoding" not in plain.headers
+        assert plain.text == js.text
+
+
+def _asgi_messages(middleware, scope):
+    """Runs a middleware over a scope and returns the messages it passed downstream."""
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(middleware(scope, receive, send))
+    return sent
+
+
+def _gzip_app(bodies):
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": [
+            (b"content-type", bodies["content_type"]),
+            (b"content-length", str(len(bodies["body"])).encode()),
+        ]})
+        await send({"type": "http.response.body", "body": bodies["body"], "more_body": False})
+
+    return app
+
+
+def _scope(path, accept_encoding=b"gzip"):
+    return {"type": "http", "method": "GET", "path": path, "headers": [(b"accept-encoding", accept_encoding)]}
+
+
+def test_safe_gzip_compresses_large_json_but_not_small_or_streamed_bodies():
+    big = {"content_type": b"application/json", "body": b"{\"pad\":\"" + b"x" * 2048 + b"\"}"}
+    middleware = host_server.SafeGZipMiddleware(_gzip_app(big), minimum_size=1024)
+    sent = _asgi_messages(middleware, _scope("/api/platform/health"))
+    headers = {k.decode().lower(): v.decode("latin-1") for k, v in sent[0]["headers"]}
+    assert headers["content-encoding"] == "gzip"
+    assert int(headers["content-length"]) == len(sent[1]["body"])
+    assert gzip.decompress(sent[1]["body"]) == big["body"]
+
+    small = {"content_type": b"application/json", "body": b"{\"ok\":true}"}
+    middleware = host_server.SafeGZipMiddleware(_gzip_app(small), minimum_size=1024)
+    sent = _asgi_messages(middleware, _scope("/api/platform/health"))
+    headers = {k.decode().lower(): v.decode("latin-1") for k, v in sent[0]["headers"]}
+    assert "content-encoding" not in headers
+    assert sent[1]["body"] == small["body"]
+
+    stream = {"content_type": b"text/event-stream", "body": b"data: hello\n\n"}
+    middleware = host_server.SafeGZipMiddleware(_gzip_app(stream), minimum_size=1024)
+    sent = _asgi_messages(middleware, _scope("/api/platform/streams"))
+    headers = {k.decode().lower(): v.decode("latin-1") for k, v in sent[0]["headers"]}
+    assert "content-encoding" not in headers
+    assert sent[1]["body"] == b"data: hello\n\n"
+
+
+def test_safe_gzip_leaves_mcp_routes_uncompressed():
+    big = {"content_type": b"application/json", "body": b"{\"pad\":\"" + b"x" * 2048 + b"\"}"}
+    middleware = host_server.SafeGZipMiddleware(_gzip_app(big), minimum_size=1024)
+    for path in ("/mcp", "/mcp/workspaces/w-1"):
+        sent = _asgi_messages(middleware, _scope(path))
+        headers = {k.decode().lower(): v.decode("latin-1") for k, v in sent[0]["headers"]}
+        assert "content-encoding" not in headers, path
+        assert sent[1]["body"] == big["body"], path
+
+
 def _modify_static_file(path, text):
     path.write_text(text, encoding="utf-8")
     stat = path.stat()
@@ -149,7 +264,7 @@ def _modify_static_file(path, text):
 
 
 def test_conditional_requests_revalidate_static_module_and_locale_files(tmp_path, monkeypatch):
-    app = _build_static_app(tmp_path)
+    app, _host = _build_static_app(tmp_path)
     platform_dir = tmp_path / "platform"
     locale_rel = next(iter(PLATFORM_LOCALES.values()))
     locale_file = platform_dir / locale_rel

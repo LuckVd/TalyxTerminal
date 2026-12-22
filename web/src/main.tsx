@@ -17,7 +17,10 @@ import { followTheme } from "./design/theme";
 import { followLayoutScale } from "./design/layoutScale";
 import { workspaceFrameId } from "./shell/workspaceWindows";
 
-const App = lazy(() => import("./shell/App"));
+/** The window's shell, loaded once: the lazy component and the eager preload share this one import. */
+const loadApp = (): Promise<typeof import("./shell/App")> => import("./shell/App");
+
+const App = lazy(loadApp);
 
 const DesignSystemPage = lazy(() => import("./shell/DesignSystemPage"));
 
@@ -71,8 +74,13 @@ async function startTalyx(): Promise<void> {
     );
     return;
   }
+  // The App chunk downloads while the runtime connects: startup waits for the slower one, not both.
+  void loadApp();
+  // The home window over a workspace URL only needs the connection, the language, the module list and the
+  // dictionaries before it shows that workspace's iframe; its own module frontends load in the background.
+  const backgroundModules = !workspaceFrameId() && new URL(location.href).searchParams.has("workspaceId");
   try {
-    await platformRuntime().ready();
+    await platformRuntime().ready({ backgroundModules });
   } catch {
     root.render(<CompatibilityFailure />);
     return;

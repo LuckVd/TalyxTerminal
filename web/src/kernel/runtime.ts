@@ -20,6 +20,10 @@ export class PlatformRuntime {
   readonly faults = new Map<string, string>();
   unreadable: Platform.ModuleState[] = [];
   private loaded = new Map<string, string>();
+  /** The module frontends' loads and starts, one sync at a time: refreshes that overlap never double-start one. */
+  private moduleTail = Promise.resolve();
+  /** The ready() call in flight or done; the window's second ready() returns it unchanged. */
+  private readyPromise?: Promise<void>;
   /** The window's language, read once: the window reloads when it changes. */
   language: Language = "en";
   /** Each owner's dictionary in that language, with the digest it was read at. */
@@ -106,31 +110,19 @@ export class PlatformRuntime {
     this.kernel.change.set(this.kernel.change.get() + 1);
   }
   /** Reads the modules again and brings the frontends running here in line: new ones start, a module whose code
-      changed (another digest) starts again, a stopped or removed one stops. */
-  async refresh(): Promise<void> {
+      changed (another digest) starts again, a stopped or removed one stops. With `background`, this answers once
+      the definitions and dictionaries are in; the frontends then start outside it, so a window that only shows
+      another window's iframe does not wait for them. */
+  async refresh(options: { background?: boolean } = {}): Promise<void> {
     this.refreshTail = this.refreshTail.catch(() => undefined).then(async () => {
       const [declared, listed] = await Promise.all([this.platform["modules.definitions"]({}), this.platform["modules.list"]({})]);
       const definitions = declared as unknown as ModuleDefinition[];
       const ids = new Set(definitions.map(item => item.id));
       this.unreadable = listed.filter(item => item.state === "failed" && !ids.has(item.id));
       const wanted = new Map(definitions.filter(runs).map(definition => [definition.id, definition]));
-      for (const owner of [...this.kernel.modules.keys()]) if (wanted.get(owner)?.digest !== this.loaded.get(owner)) {
-        await this.kernel.disable(owner);
-        this.loaded.delete(owner);
-      }
-      for (const owner of [...this.faults.keys()]) if (!wanted.has(owner) || wanted.get(owner)!.digest !== this.loaded.get(owner)) this.faults.delete(owner);
       this.kernel.setDefinitions(definitions);
       const unreadable = await this.readDictionaries(definitions);
-      for (const definition of wanted.values()) {
-        if (unreadable.has(definition.id)) { this.reportFault(definition.id, unreadable.get(definition.id)); continue; }
-        if (this.kernel.modules.has(definition.id) || this.loaded.get(definition.id) === definition.digest) continue;
-        this.loaded.set(definition.id, definition.digest);
-        try {
-          const entry = await import(/* @vite-ignore */ `${definition.assetBase}${definition.manifest.entries.frontend}?digest=${definition.digest}`) as { activate?: (ctx: ModuleContext) => unknown };
-          if (typeof entry.activate !== "function") throw failure("invalid_input", t("Its frontend must export activate(ctx)"));
-          await this.kernel.activate(definition, entry.activate);
-        } catch (error) { this.reportFault(definition.id, error); }
-      }
+      this.moduleTail = this.moduleTail.catch(() => undefined).then(() => this.syncModules(wanted, unreadable));
       this.changes ??= await this.bridge.subscribe("platform.modules.changes", {}, async () => {
         try { await this.refresh(); }
         catch (error) { if ((error as { code?: string }).code !== "connection_lost") this.reportFault("platform", error); }
@@ -141,8 +133,38 @@ export class PlatformRuntime {
           });
         },
       });
+      if (options.background) {
+        // Nobody waits for the frontends here: their failure is a platform fault, not a lost answer.
+        void this.moduleTail.catch(error => this.reportFault("platform", error));
+        return;
+      }
+      await this.moduleTail;
     });
     return this.refreshTail;
+  }
+  /** Stops the frontends whose digest changed, then starts the wanted ones: their code downloads in parallel
+      (one round trip instead of one per module) and they start in definitions order. A module that cannot load
+      or start is only that module's fault. */
+  private async syncModules(wanted: Map<string, ModuleDefinition>, unreadable: Map<string, unknown>): Promise<void> {
+    for (const owner of [...this.kernel.modules.keys()]) if (wanted.get(owner)?.digest !== this.loaded.get(owner)) {
+      await this.kernel.disable(owner);
+      this.loaded.delete(owner);
+    }
+    for (const owner of [...this.faults.keys()]) if (!wanted.has(owner) || wanted.get(owner)!.digest !== this.loaded.get(owner)) this.faults.delete(owner);
+    const pending = [...wanted.values()].filter(definition => !unreadable.has(definition.id)
+      && !this.kernel.modules.has(definition.id) && this.loaded.get(definition.id) !== definition.digest);
+    for (const definition of pending) this.loaded.set(definition.id, definition.digest);
+    const entries = await Promise.allSettled(pending.map(async definition => {
+      const entry = await import(/* @vite-ignore */ `${definition.assetBase}${definition.manifest.entries.frontend}?digest=${definition.digest}`) as { activate?: (ctx: ModuleContext) => unknown };
+      if (typeof entry.activate !== "function") throw failure("invalid_input", t("Its frontend must export activate(ctx)"));
+      return entry.activate;
+    }));
+    for (const [index, definition] of pending.entries()) {
+      const entry = entries[index];
+      if (entry.status === "rejected") { this.reportFault(definition.id, entry.reason); continue; }
+      try { await this.kernel.activate(definition, entry.value); }
+      catch (error) { this.reportFault(definition.id, error); }
+    }
   }
   /** Every owner's dictionary in the window's language, read again when its digest changed; installed for all to use
       before a module's frontend loads. Answers why an owner's could not be read. */
@@ -164,11 +186,17 @@ export class PlatformRuntime {
     installLanguage(this.language, Object.fromEntries([...this.dictionaries].map(([owner, item]) => [owner, item.dictionary])));
     return problems;
   }
-  async ready(): Promise<void> {
-    this.bridge.open();
-    const read = await this.platform["settings.read"]({ module: "platform", workspaceId: "global", keys: ["language"] });
-    this.language = read.values.language.value as Language;
-    await this.refresh();
+  /** The connection, the window's language and the module list are in; module frontends follow (in the
+      background with `backgroundModules`, so a window over a workspace URL can show its iframe at once). A
+      repeat call returns the first call's promise unchanged; a failed call can start again. */
+  async ready(options: { backgroundModules?: boolean } = {}): Promise<void> {
+    this.readyPromise ??= (async () => {
+      this.bridge.open();
+      const read = await this.platform["settings.read"]({ module: "platform", workspaceId: "global", keys: ["language"] });
+      this.language = read.values.language.value as Language;
+      await this.refresh({ background: options.backgroundModules === true });
+    })().catch(error => { this.readyPromise = undefined; throw error; });
+    return this.readyPromise;
   }
   /** Starts a module again: its process when that failed or it is disabled, then its frontend here. */
   async retry(owner: string): Promise<void> {

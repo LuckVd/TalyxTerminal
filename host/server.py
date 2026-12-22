@@ -23,6 +23,7 @@ import uvicorn
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.routing import Route as StarletteRoute
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from talyx_sdk import wire
@@ -124,6 +125,18 @@ def _file_response(request: Request, path: Path, headers: dict[str, str]) -> Res
     if _is_not_modified(request, etag, stat_result.st_mtime):
         return Response(status_code=304, headers=response_headers)
     return FileResponse(path, headers=response_headers, stat_result=stat_result)
+
+
+class SafeGZipMiddleware(GZipMiddleware):
+    """Response compression for the window's HTTP surface, safe for streams: Starlette's gzip skips small
+    bodies, already-compressed ones and `text/event-stream`, and compresses streaming bodies chunk by chunk;
+    `/mcp` routes pass through untouched, since re-encoding that transport would re-buffer its responses."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope.get("path", "").startswith("/mcp"):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
 
 
 log = logging.getLogger("talyx.server")
@@ -461,7 +474,9 @@ def create_app(host: Host) -> FastAPI:
         )
         if target not in allowed_locales and not in_frontend:
             return failed(ContractError("permission_denied", t("Private path must stay inside the module")), 403)
-        return _file_response(request, target, _CACHE_NO_CACHE)
+        # The digest in the address names the module's content: a matching URL never changes under it, so it can
+        # be cached for good; any other (an old or a caller-made) digest stays a revalidated resource.
+        return _file_response(request, target, _CACHE_IMMUTABLE if digest and digest == item.digest else _CACHE_NO_CACHE)
 
     @app.get("/api/platform/files/{path:path}")
     async def platform_file(request: Request, path: str):
@@ -493,6 +508,7 @@ def create_app(host: Host) -> FastAPI:
                         return response
                 return FileResponse(index_html, headers=_CACHE_NO_STORE)
 
+    app.add_middleware(SafeGZipMiddleware, minimum_size=1024)
     return app
 
 

@@ -158,3 +158,55 @@ it("wires capture_panel activate, arrange_panel, close_panel force, save_workspa
     .resolves.toEqual({ workspaceId: "W", name: "Beta" });
   expect(renameSpy).toHaveBeenCalledWith("Beta");
 });
+
+it("a second ready() returns the first one's result and repeats nothing", async () => {
+  const runtime = new PlatformRuntime();
+  const open = vi.spyOn(runtime.bridge, "open").mockImplementation(() => undefined);
+  const call = vi.spyOn(runtime.bridge, "call").mockImplementation(async (name: string) =>
+    name === "platform.settings.read" ? { values: { language: { value: "en" } } } as never : [] as never);
+  vi.spyOn(runtime.bridge, "subscribe").mockImplementation(async () => ({ id: "s", close: async () => undefined }));
+  await runtime.ready();
+  await runtime.ready();
+  expect(open).toHaveBeenCalledTimes(1);
+  expect(call.mock.calls.filter(([name]) => name === "platform.settings.read")).toHaveLength(1);
+  expect(runtime.language).toBe("en");
+});
+
+it("a failed ready() clears its promise, so the next call can start again", async () => {
+  const runtime = new PlatformRuntime();
+  vi.spyOn(runtime.bridge, "open").mockImplementation(() => undefined);
+  const call = vi.spyOn(runtime.bridge, "call").mockImplementation(async (name: string) => {
+    if (name === "platform.settings.read") throw failure("connection_lost");
+    return [] as never;
+  });
+  vi.spyOn(runtime.bridge, "subscribe").mockImplementation(async () => ({ id: "s", close: async () => undefined }));
+  await expect(runtime.ready()).rejects.toMatchObject({ code: "connection_lost" });
+  call.mockImplementation(async (name: string) =>
+    name === "platform.settings.read" ? { values: { language: { value: "en" } } } as never : [] as never);
+  await expect(runtime.ready()).resolves.toBeUndefined();
+  expect(call.mock.calls.filter(([name]) => name === "platform.settings.read")).toHaveLength(2);
+});
+
+it("ready(backgroundModules) answers before the frontends start, and they still start afterwards", async () => {
+  const source = "export function activate() { globalThis.__bgActivated = true; }";
+  const runtime = new PlatformRuntime();
+  vi.spyOn(runtime.bridge, "open").mockImplementation(() => undefined);
+  vi.spyOn(runtime.bridge, "call").mockImplementation(async (name: string) =>
+    name === "platform.settings.read" ? { values: { language: { value: "en" } } } as never : [withSource("one", source)] as never);
+  vi.spyOn(runtime.bridge, "subscribe").mockImplementation(async () => ({ id: "s", close: async () => undefined }));
+  await runtime.ready({ backgroundModules: true });
+  // The window may already show (its frontends are still on their way); they must not be lost.
+  expect(runtime.kernel.modules.has("one")).toBe(false);
+  await vi.waitFor(() => expect(runtime.kernel.modules.has("one")).toBe(true));
+});
+
+it("a refresh's module loads run one sync at a time, so overlapping refreshes never double-start one", async () => {
+  const source = "export function activate() {}";
+  const list = [withSource("one", source), withSource("two", source)];
+  const { runtime, changed } = runtimeWith(() => list);
+  await runtime.refresh();
+  expect((globalThis as { __activated?: string[] }).__activated).toEqual(["one", "two"]);
+  await Promise.all([changed(), changed(), runtime.refresh()]);
+  expect((globalThis as { __activated?: string[] }).__activated).toEqual(["one", "two"]);
+  expect([...runtime.kernel.modules.keys()]).toEqual(["one", "two"]);
+});
