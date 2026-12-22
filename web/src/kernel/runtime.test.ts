@@ -45,6 +45,19 @@ it("a frontend without activate(ctx) is a fault of that module only", async () =
   expect(runtime.kernel.modules.get("good")?.ready).toBe(true);
 });
 
+it("a module whose dictionary cannot be read is a fault of that module, and its frontend does not load", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status: 404 }) as unknown as Response));
+  const source = "export function activate() { globalThis.__dictActivated = true; }";
+  const mod = withSource("dictfail", source, { manifest: { manifestVersion: 5, id: "dictfail", name: "dictfail", version: "1.0.0",
+    entries: { frontend: "frontend/module.tsx" }, locales: { en: "locales/en.json" } } });
+  const { runtime } = runtimeWith(() => [mod, withSource("good", "export function activate() {}")]);
+  await runtime.refresh();
+  expect(runtime.faults.get("dictfail")).toContain("404");
+  expect(runtime.kernel.definitions.has("dictfail")).toBe(true);
+  expect([...runtime.kernel.modules.keys()]).toEqual(["good"]);
+  expect((globalThis as { __dictActivated?: boolean }).__dictActivated).toBeUndefined();
+});
+
 it("a module whose digest changed starts again; a disabled one stops", async () => {
   let list = [withSource("one", "export function activate() {}")];
   const { runtime, changed } = runtimeWith(() => list);

@@ -151,6 +151,7 @@ export class PlatformRuntime {
       this.loaded.delete(owner);
     }
     for (const owner of [...this.faults.keys()]) if (!wanted.has(owner) || wanted.get(owner)!.digest !== this.loaded.get(owner)) this.faults.delete(owner);
+    for (const definition of wanted.values()) if (unreadable.has(definition.id)) this.reportFault(definition.id, unreadable.get(definition.id));
     const pending = [...wanted.values()].filter(definition => !unreadable.has(definition.id)
       && !this.kernel.modules.has(definition.id) && this.loaded.get(definition.id) !== definition.digest);
     for (const definition of pending) this.loaded.set(definition.id, definition.digest);

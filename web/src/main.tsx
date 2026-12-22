@@ -74,8 +74,9 @@ async function startTalyx(): Promise<void> {
     );
     return;
   }
-  // The App chunk downloads while the runtime connects: startup waits for the slower one, not both.
-  void loadApp();
+  // The App chunk downloads while the runtime connects: startup waits for the slower one, not both. A network
+  // blip must not sit here as an unhandled rejection; the mount surfaces it through the boundary instead.
+  void loadApp().catch(() => undefined);
   // The home window over a workspace URL only needs the connection, the language, the module list and the
   // dictionaries before it shows that workspace's iframe; its own module frontends load in the background.
   const backgroundModules = !workspaceFrameId() && new URL(location.href).searchParams.has("workspaceId");
