@@ -451,7 +451,7 @@ class FreezeResearchBars(_Input):
     timeframe: Timeframe = "1d"
     start: str = Field(min_length=10)
     end: str | None = None
-    extras: list[Literal["industry", "shares", "corporate_actions", "st", "limits", "funding", "fx"]] | None = None
+    extras: list[Literal["industry", "shares", "corporate_actions", "financials", "st", "limits", "funding", "fx"]] | None = None
 
 
 class WriteResearchListCreate(_Input):

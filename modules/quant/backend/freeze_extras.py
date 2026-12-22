@@ -153,12 +153,14 @@ async def freeze_auxiliaries(ctx, requested, info, window, timeframe, *, strateg
     extras = {kind: {} for kind in requested}
     if "limits" in extras:
         extras["limits"] = await _terms(ctx, instruments, window["start"], window.get("end") or last)
-    for kind, data in (("corporate_actions", "actions"), ("industry", "classification"), ("shares", "shares"), ("st", "st")):
+    for kind, data in (("corporate_actions", "actions"), ("industry", "classification"), ("shares", "shares"),
+                       ("financials", "financials"), ("st", "st")):
         if kind not in extras or not stocks:
             continue
         req = {**window, "data": data, "symbols": stocks}
-        if kind == "shares":
-            # Shares filings are sparse/quarterly; omit start so pre-window filings carry forward via as-of lookup.
+        if kind in ("shares", "financials"):
+            # Shares/financials are sparse/quarterly point-in-time facts; omit start so the latest filing before the
+            # window carries forward via knownAt <= asOf instead of disappearing.
             req.pop("start", None)
         material = await research_inputs.read_pages(ctx, req, fill=fill)
         for meta in material["coverage"]:

@@ -762,6 +762,21 @@ class SignalCodeData:
     def shares(self) -> pd.DataFrame: return self._panel.frame(self._panel.derived("shares"))
     @property
     def industry(self) -> pd.DataFrame | None: return self._panel.industry
+    @property
+    def close_times(self) -> np.ndarray: return self._panel.close_times.copy()
+
+    @property
+    def financials(self) -> dict[str, list[dict[str, Any]]]:
+        """Point-in-time financial rows per panel column (each row keeps its original ``knownAt``)."""
+        raw = getattr(self._panel, "financials", None) or {}
+        return {str(col): [dict(row) for row in (rows or []) if isinstance(row, dict)]
+                for col, rows in raw.items()}
+
+    @property
+    def st(self) -> pd.DataFrame | None:
+        """Point-in-time ST status per panel column (nullable boolean, unknown cells are ``pd.NA``)."""
+        raw = getattr(self._panel, "st", None)
+        return raw.copy() if isinstance(raw, pd.DataFrame) else None
 
     @property
     def corporate_actions(self) -> dict[str, list[dict[str, Any]]]:

@@ -26,8 +26,10 @@ from .panel import (
     STALE_TRADING_DAYS,
     SignalPanel,
     normalize_return_clock,
+    parse_financials_extra,
     parse_industry_extra,
     parse_shares_extra,
+    parse_st_extra,
 )
 
 __all__ = [
@@ -55,7 +57,9 @@ __all__ = [
     "generate_multi_factor",
     "generate_tabular_ml",
     "normalize_return_clock",
+    "parse_financials_extra",
     "parse_industry_extra",
     "parse_shares_extra",
+    "parse_st_extra",
     "preprocess_cross_section",
 ]

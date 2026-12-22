@@ -220,6 +220,170 @@ def parse_shares_extra(
     return grid if np.isfinite(grid).any() else None
 
 
+def _extra_rows_by_column(extra: Any, columns: list[str], info: dict[str, Any] | None) -> dict[int, list[dict[str, Any]]]:
+    """Map frozen extra rows (``byInstrument`` or ``items``) onto panel column indices."""
+    col_map = column_aliases((info or {}).get("instruments", []), columns)
+    rows_by_col: dict[int, list[dict[str, Any]]] = {}
+    if not isinstance(extra, dict):
+        return rows_by_col
+    by_inst = extra.get("byInstrument")
+    if isinstance(by_inst, dict) and by_inst:
+        for key, items in by_inst.items():
+            c_idx = col_map.get(str(key))
+            if not isinstance(items, list):
+                continue
+            for row in items:
+                if not isinstance(row, dict):
+                    continue
+                target = c_idx if c_idx is not None else col_map.get(
+                    str(row.get("instrumentId") or row.get("symbol") or "")
+                )
+                if target is not None:
+                    rows_by_col.setdefault(target, []).append(row)
+    elif isinstance(extra.get("items"), list):
+        for row in extra["items"]:
+            if not isinstance(row, dict):
+                continue
+            target = col_map.get(
+                str(row.get("instrumentId") or row.get("symbol") or row.get("column") or "")
+            )
+            if target is not None:
+                rows_by_col.setdefault(target, []).append(row)
+    return rows_by_col
+
+
+def parse_financials_extra(
+    extra: Any,
+    dates: pd.DatetimeIndex,
+    columns: list[str],
+    info: dict[str, Any] | None = None,
+    *,
+    close_times: np.ndarray | None = None,
+) -> dict[str, list[dict[str, Any]]] | None:
+    """Normalize frozen ``financials`` extra into ``{column: [point-in-time rows]}``.
+
+    Each row keeps the original ``knownAt`` (milliseconds) so callers must gate it against the
+    observation close before use.  Rows without a usable ``knownAt`` are dropped rather than
+    silently treated as known at the start of history.
+    """
+    if extra is None or isinstance(extra, (pd.DataFrame, pd.Series, list)):
+        return None
+    rows_by_col = _extra_rows_by_column(extra, columns, info)
+    out: dict[str, list[dict[str, Any]]] = {}
+    for c_idx, items in rows_by_col.items():
+        normalized: list[dict[str, Any]] = []
+        for row in items:
+            metric = row.get("metric")
+            if not isinstance(metric, str) or not metric.strip():
+                continue
+            known = _parse_optional_ms(row.get("knownAt"))
+            if known is None:
+                continue
+            value = row.get("value")
+            if value is None or isinstance(value, bool):
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if not np.isfinite(number):
+                continue
+            entry: dict[str, Any] = {
+                "metric": metric.strip(),
+                "periodEnd": _parse_optional_ms(row.get("periodEnd")),
+                "periodKind": str(row.get("periodKind") or ""),
+                "value": number,
+                "knownAt": int(known),
+            }
+            for key in ("unit", "currency"):
+                if row.get(key) is not None:
+                    entry[key] = row.get(key)
+            normalized.append(entry)
+        if normalized:
+            normalized.sort(key=lambda r: (int(r["knownAt"]), int(r.get("periodEnd") or -1), r["metric"]))
+            out[columns[c_idx]] = normalized
+    return out or None
+
+
+def parse_st_extra(
+    extra: Any,
+    dates: pd.DatetimeIndex,
+    columns: list[str],
+    info: dict[str, Any] | None = None,
+    *,
+    close_times: np.ndarray | None = None,
+) -> pd.DataFrame | None:
+    """Convert frozen ``st`` extra into a causal ``(T, N)`` nullable-boolean ST DataFrame.
+
+    A cell is ``True``/``False`` when a row was known by that bar's close and its observation date is
+    not in the future; otherwise it is ``pd.NA`` (unknown, never assumed clean).
+    """
+    if extra is None:
+        return None
+    if isinstance(extra, pd.DataFrame):
+        return extra.reindex(index=dates, columns=columns)
+    if not isinstance(extra, dict):
+        return None
+    t_len, n_cols = len(dates), len(columns)
+    if t_len == 0 or n_cols == 0:
+        return None
+    rows_by_col = _extra_rows_by_column(extra, columns, info)
+    if not rows_by_col:
+        return None
+    bar_ms = (
+        np.asarray(close_times, dtype=np.int64)
+        if close_times is not None
+        else (dates.as_unit("ms").asi8)
+    )
+    day_end_ms = (dates.as_unit("ms").asi8 // 86_400_000) * 86_400_000 + 86_399_999
+    grid = np.full((t_len, n_cols), None, dtype=object)
+    any_filled = False
+    for c_idx, items in rows_by_col.items():
+        entries: list[tuple[int, int, bool]] = []
+        for row in items:
+            known = _parse_optional_ms(row.get("knownAt"))
+            if known is None:
+                continue
+            date_ms = _parse_optional_ms(row.get("date"))
+            if date_ms is None:
+                date_ms = int(known)
+            raw = row.get("isST")
+            if isinstance(raw, (bool, np.bool_)):
+                flag = bool(raw)
+            elif isinstance(raw, (int, np.integer)):
+                flag = bool(int(raw))
+            elif isinstance(raw, str):
+                flag = raw.strip().lower() in ("1", "true", "yes", "y", "st", "*st")
+            else:
+                continue
+            entries.append((int(known), int(date_ms), flag))
+        if not entries:
+            continue
+        entries.sort(key=lambda e: (e[0], e[1]))
+        known_arr = np.array([e[0] for e in entries], dtype=np.int64)
+        # Prefix best by (observation date, knownAt) over rows already known at each event.
+        prefix_best = np.empty(len(entries), dtype=np.int64)
+        best_idx = 0
+        best_key = (-1, -1)
+        for k, (known, date_ms, _flag) in enumerate(entries):
+            if (date_ms, known) >= best_key:
+                best_key = (date_ms, known)
+                best_idx = k
+            prefix_best[k] = best_idx
+        pos = np.searchsorted(known_arr, bar_ms, side="right") - 1
+        for t in range(t_len):
+            if pos[t] < 0:
+                continue
+            idx = int(prefix_best[int(pos[t])])
+            _known, date_ms, flag = entries[idx]
+            if date_ms <= int(day_end_ms[t]):
+                grid[t, c_idx] = flag
+                any_filled = True
+    if not any_filled:
+        return None
+    return pd.DataFrame(grid, index=dates, columns=columns).astype("boolean")
+
+
 def _industry_frame(industry, dates: pd.DatetimeIndex, columns: list[str]) -> pd.DataFrame | None:
     if industry is None:
         return None
@@ -250,6 +414,8 @@ class SignalPanel:
         *,
         industry=None,
         shares: np.ndarray | None = None,
+        financials: dict[str, list[dict[str, Any]]] | None = None,
+        st: pd.DataFrame | None = None,
         library: dict[str, np.ndarray] | None = None,
         open_times: np.ndarray | None = None,
         close_times: np.ndarray | None = None,
@@ -272,6 +438,14 @@ class SignalPanel:
         self.dates = pd.to_datetime(self.labels, unit="ms", utc=True)
         self.industry = _industry_frame(industry, self.dates, self.columns)
         self.shares = None if shares is None else np.asarray(shares, dtype=np.float64)
+        self.financials = (
+            {str(k): [dict(row) for row in (v or []) if isinstance(row, dict)] for k, v in financials.items()}
+            if isinstance(financials, dict) else None
+        )
+        self.st = (
+            st.reindex(index=self.dates, columns=self.columns)
+            if isinstance(st, pd.DataFrame) else None
+        )
         self.library = {k: np.asarray(v, dtype=np.float64) for k, v in (library or {}).items()}
         self.open_times = self.labels.copy() if open_times is None else np.asarray(open_times, dtype=np.int64)
         self.close_times = self.labels.copy() if close_times is None else np.asarray(close_times, dtype=np.int64)
@@ -396,6 +570,8 @@ class SignalPanel:
         *,
         industry=None,
         shares: np.ndarray | None = None,
+        financials: dict[str, list[dict[str, Any]]] | None = None,
+        st: pd.DataFrame | None = None,
         library: dict[str, np.ndarray] | None = None,
         adjustment: str = "split_dividend",
     ) -> SignalPanel:
@@ -964,6 +1140,7 @@ class SignalPanel:
     def truncate(self, cut_len: int) -> SignalPanel:
         """Return a strictly prefix-truncated panel `[:cut_len]` for code lookahead verification."""
         cut = max(1, min(int(cut_len), len(self.labels)))
+        cutoff_ms = int(self.close_times[cut - 1])
         panel = copy(self)
         for name in ("labels", "dates", "raw_member", "member", "eligible", "open_times", "close_times",
                      "bar_opens", "bar_closes", "session_days", "fx"):
@@ -972,6 +1149,11 @@ class SignalPanel:
         panel.library = {k: v[:cut] for k, v in self.library.items()}
         panel.industry = None if self.industry is None else self.industry.iloc[:cut]
         panel.shares = None if self.shares is None else self.shares[:cut]
+        panel.financials = None if self.financials is None else {
+            col: [dict(row) for row in rows if int(row.get("knownAt") or 0) <= cutoff_ms]
+            for col, rows in self.financials.items()
+        }
+        panel.st = None if self.st is None else self.st.iloc[:cut].copy()
         panel._derived = {}
         panel._cache = {}
         return panel

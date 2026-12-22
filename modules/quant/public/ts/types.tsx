@@ -271,7 +271,7 @@ index?: (IndexSpec | null)
 timeframe?: ("1m" | "5m" | "15m" | "30m" | "1h" | "4h" | "1d")
 start: string
 end?: (string | null)
-extras?: (("industry" | "shares" | "corporate_actions" | "st" | "limits" | "funding" | "fx")[] | null)
+extras?: (("industry" | "shares" | "corporate_actions" | "financials" | "st" | "limits" | "funding" | "fx")[] | null)
 }
 export interface IndexSpec {
 symbol: string

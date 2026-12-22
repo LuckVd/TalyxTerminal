@@ -15,6 +15,7 @@ Layer 2 (Workbench): applies workbench-specific admission rules on top of Layer 
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -771,7 +772,7 @@ def required_signal_extras(
     code_text: str | None = None,
     capabilities: Iterable[AssetCapability] | None = None,
 ) -> list[str]:
-    """Determine which optional Signal freeze extras (``industry``, ``shares``) are genuinely needed.
+    """Determine which optional Signal freeze extras (``industry``, ``shares``, ``financials``, ``st``) are genuinely needed.
 
     Avoids unconditionally fetching equity-only metadata for pure FX/crypto/index runs or simple
     price-only formulas.
@@ -784,6 +785,8 @@ def required_signal_extras(
 
     need_industry = False
     need_shares = False
+    need_financials = False
+    need_st = False
 
     post = cfg.get("post") or cfg.get("postProcess") or {}
     neut = str(post.get("neutralize") or cfg.get("neutralize") or "none").strip().lower()
@@ -807,6 +810,10 @@ def required_signal_extras(
             need_industry = True
         if any(tok in text for tok in (".shares", ".size", "shares", "mktcap", "market_cap")):
             need_shares = True
+        if re.search(r"\.financials\b", text):
+            need_financials = True
+        if re.search(r"\.st\b", text):
+            need_st = True
 
     # Factor-attribution style check on equity runs can use shares/industry when explicitly enabled
     if bool(cfg.get("includeStyleExposure")) or bool(cfg.get("includeSectorBreakdown")):
@@ -818,6 +825,10 @@ def required_signal_extras(
         extras.append("industry")
     if need_shares:
         extras.append("shares")
+    if need_financials:
+        extras.append("financials")
+    if need_st:
+        extras.append("st")
     return extras
 
 

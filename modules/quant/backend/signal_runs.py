@@ -25,8 +25,10 @@ from ..native.signal_engine import (
     generate_formula,
     generate_multi_factor,
     generate_tabular_ml,
+    parse_financials_extra,
     parse_industry_extra,
     parse_shares_extra,
+    parse_st_extra,
     preprocess_cross_section,
 )
 from ..native.signal_engine.evaluator import _format_bar_dates
@@ -48,6 +50,8 @@ def _load_freeze_panel(services, freeze_id: str, *, adjustment: str = "split_div
         industry_extra = services.freeze_store.read_extra(freeze_id, "industry")
         shares_extra = services.freeze_store.read_extra(freeze_id, "shares")
         corporate_actions_extra = services.freeze_store.read_extra(freeze_id, "corporate_actions")
+        financials_extra = services.freeze_store.read_extra(freeze_id, "financials")
+        st_extra = services.freeze_store.read_extra(freeze_id, "st")
         fx = services.freeze_store.read_extra(freeze_id, "fx")
 
     panel = SignalPanel.from_bars(bars, info, adjustment=adjustment)
@@ -100,6 +104,22 @@ def _load_freeze_panel(services, freeze_id: str, *, adjustment: str = "split_div
     if shares_extra is not None:
         panel.shares = parse_shares_extra(
             shares_extra,
+            panel.dates,
+            panel.columns,
+            panel.info,
+            close_times=panel.close_times,
+        )
+    if financials_extra is not None:
+        panel.financials = parse_financials_extra(
+            financials_extra,
+            panel.dates,
+            panel.columns,
+            panel.info,
+            close_times=panel.close_times,
+        )
+    if st_extra is not None:
+        panel.st = parse_st_extra(
+            st_extra,
             panel.dates,
             panel.columns,
             panel.info,

@@ -17,6 +17,7 @@ import numpy as np
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
+from ..native import capabilities as CAP
 from ..native.signal_engine import (
     execute_signal_code,
     generate_formula,
@@ -253,6 +254,12 @@ async def score_signal(args: dict[str, Any], services, ctx) -> dict[str, Any]:
     start_day = session - timedelta(days=int(lookback * 1.65) + 40)
     extras = set(data_cfg.get("extras") or [])
     extras.update(("industry", "shares"))
+    probe_cfg = {
+        "mode": mode,
+        "formula": settings.get("formula") or "",
+        "neutralize": resolved["run"].get("neutralize") or "none",
+    }
+    extras.update(CAP.required_signal_extras(probe_cfg, code_text=code_source if mode == "code" else None))
     universe_args = universe_request(data_cfg)
     freeze = await services.freeze.freeze_bars(
         **universe_args,

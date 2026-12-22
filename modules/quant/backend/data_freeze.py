@@ -18,7 +18,7 @@ from .freeze_extras import freeze_auxiliaries
 from .freeze_store import DataFreezeStore, digest, encoded
 from .research_data import column_names, labels_of
 
-EXTRA_KINDS = frozenset({"industry", "shares", "corporate_actions", "st", "limits", "funding", "fx"})
+EXTRA_KINDS = frozenset({"industry", "shares", "corporate_actions", "financials", "st", "limits", "funding", "fx"})
 
 
 def normalize_symbol_list(raw: Any) -> list[str]:
