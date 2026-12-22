@@ -121,11 +121,22 @@ class Strategy:
             } if hasattr(ctx.portfolio, "positions") else {
                 sym for sym in ranked_syms if ctx.portfolio.position_qty(sym) > 0.0
             }
-            chosen = list(ranked_syms[: self.top_n])
-            if self.buffer > 0:
-                for sym in ranked_syms[self.top_n:self.top_n + self.buffer]:
-                    if sym in held:
-                        chosen.append(sym)
+            band = ranked_syms[: self.top_n + max(self.buffer, 0)]
+            chosen = []
+            for sym in band:
+                if sym in held:
+                    chosen.append(sym)
+                    if len(chosen) >= self.top_n:
+                        break
+            chosen_set = set(chosen)
+            if len(chosen) < self.top_n:
+                for sym in ranked_syms:
+                    if sym in chosen_set:
+                        continue
+                    chosen.append(sym)
+                    chosen_set.add(sym)
+                    if len(chosen) >= self.top_n:
+                        break
             if not chosen:
                 return
             self._chosen = chosen
@@ -212,8 +223,15 @@ CANDIDATES: dict[str, dict[str, Any]] = {
     },
 }
 
-RUN_ID = "run-qac1214-wf-c3"
-RUN_NAME = "QAC-1214 C3 连续 Walk-Forward 对照（12 窗 rolling 24m/6m）"
+RUN_ID_PREFIX = "run-qac1214-wf-"
+
+
+def _wf_run_id(best: str) -> str:
+    return f"{RUN_ID_PREFIX}{best.lower()}"
+
+
+def _wf_run_name(best: str) -> str:
+    return f"QAC-1214 {best} 连续 Walk-Forward 对照（12 窗 rolling 24m/6m）"
 
 
 def _read_records(quant_data_dir: Path) -> list[dict[str, Any]]:
@@ -328,12 +346,6 @@ def build_specs(out_dir: Path) -> dict[str, Any]:
     from modules.quant.backend.adapters.strategy import StrategyAdapter
 
     results = _load_results(out_dir)
-    wf_cache = out_dir / "cache" / "wf_C3.pkl"
-    if not wf_cache.is_file():
-        raise FileNotFoundError(f"Walk-forward cache not found: {wf_cache} (run --phase wf --wf-only C3 first).")
-    with wf_cache.open("rb") as fh:
-        wf_c3 = pickle.load(fh)
-
     signal_adapter = SignalAdapter()
     strategy_adapter = StrategyAdapter()
     signals: list[dict[str, Any]] = []
@@ -363,14 +375,16 @@ def build_specs(out_dir: Path) -> dict[str, Any]:
             "metrics": signal_metrics,
         })
 
-    # Best OOS candidate by Sharpe(0%) among C1..C6 (this run: C3).
+    # Best OOS candidate by Sharpe(0%) among C1..C6, loaded dynamically from results.json.
     best = max(("C1", "C2", "C3", "C4", "C5", "C6"), key=lambda c: float(results["metrics"][c]["sharpe0"]))
-    if best != "C3":
-        # The cached WF record is C3; still register it under its own strategy.
-        best = "C3"
+    wf_cache = out_dir / "cache" / f"wf_{best}.pkl"
+    if not wf_cache.is_file():
+        raise FileNotFoundError(f"Walk-forward cache not found: {wf_cache} (run --phase wf first).")
+    with wf_cache.open("rb") as fh:
+        wf_best = pickle.load(fh)
     best_strategy_name = next(s["name"] for s in strategies if s["key"] == best)
     best_strategy_settings = next(s["settings"] for s in strategies if s["key"] == best)
-    wf_metrics = _lean_metrics(wf_c3["metrics"])
+    wf_metrics = _lean_metrics(wf_best["metrics"])
     run_settings = best_strategy_settings
     effective_settings = {
         **run_settings,
@@ -382,9 +396,10 @@ def build_specs(out_dir: Path) -> dict[str, Any]:
         },
     }
     wf_record = {
-        "runId": RUN_ID, "name": RUN_NAME, "strategyKey": best, "strategyName": best_strategy_name,
+        "runId": _wf_run_id(best), "name": _wf_run_name(best),
+        "strategyKey": best, "strategyName": best_strategy_name,
         "settings": run_settings, "effectiveSettings": effective_settings, "metrics": wf_metrics,
-        "wf": wf_c3, "lookahead": results.get("lookahead", {}).get(best),
+        "wf": wf_best, "lookahead": results.get("lookahead", {}).get(best),
         "g07": results.get("g07", {}).get("csi800"),
         "outDir": str(out_dir),
     }
@@ -460,6 +475,11 @@ def plan_registration(specs: dict[str, Any], quant_data_dir: Path, workspace_id:
         plan.append({"kind": "qrun", "key": "WF", "name": specs["wfRecord"]["runId"],
                      "objectId": run["id"], "number": run.get("number"),
                      "action": "unchanged" if matches else "update"})
+    current_run_id = specs["wfRecord"]["runId"]
+    for stale in sorted(r for r in records if str(r.get("id", "")).startswith(RUN_ID_PREFIX)
+                        and r.get("id") != current_run_id and not r.get("deleted")):
+        plan.append({"kind": "qrun", "key": "WF-stale", "name": stale["id"],
+                     "action": "delete_stale", "objectId": stale["id"]})
     return plan
 
 
@@ -520,7 +540,7 @@ def _walk_forward_doc(wf_record: dict[str, Any]) -> dict[str, Any]:
         },
         "efficiency": wf.get("efficiency"),
         "totalHandoffCloseCost": wf.get("totalHandoffCloseCost", 0.0),
-        "source": "output/quant-multifactor-study-20261223/cache/wf_C3.pkl",
+        "source": f"output/quant-multifactor-study-20261223/cache/wf_{wf_record['strategyKey']}.pkl",
         "note": "Pre-registered continuous Walk-Forward comparison for QAC-1214 Stage 2 (read-only local Market).",
     }
 
@@ -668,6 +688,14 @@ async def execute_registration(specs: dict[str, Any], quant_data_dir: Path, work
             run_actions.append({"kind": "qrun", "key": "WF", "name": wf_record["runId"],
                                 "action": "unchanged", "objectId": run["id"],
                                 "number": run.get("number")})
+        current_run_id = wf_record["runId"]
+        for existing in sorted(records.list("qrun"), key=lambda r: str(r.get("id"))):
+            rid = str(existing.get("id", ""))
+            if not rid.startswith(RUN_ID_PREFIX) or rid == current_run_id or existing.get("deleted"):
+                continue
+            services.run_store.delete(rid, library_store=services.library.store, freeze_store=services.freeze_store)
+            run_actions.append({"kind": "qrun", "key": "WF-stale", "name": rid,
+                                "action": "deleted_stale", "objectId": rid})
         results.extend(run_actions)
     finally:
         await services.close()

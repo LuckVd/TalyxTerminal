@@ -102,6 +102,139 @@ def _ns_to_day(ns: int) -> str:
     return datetime.fromtimestamp(ns / 1_000_000_000, tz=SHANGHAI).date().isoformat()
 
 
+def _ms_to_day(ms: int) -> str:
+    """Convert epoch milliseconds to the Asia/Shanghai calendar date (``YYYY-MM-DD``)."""
+    return datetime.fromtimestamp(float(ms) / 1000.0, tz=SHANGHAI).date().isoformat()
+
+
+def _float_or_none(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _aggregate_action_rows(
+    rows: list[dict[str, Any]] | None,
+    *,
+    panel_start: str = PANEL_START,
+    panel_end: str = OOS_END,
+) -> list[dict[str, Any]]:
+    """Aggregate raw local action rows by exDate with explicit-over-factor precedence.
+
+    Local Baostock actions repeat each ex-date as explicit ``cash_dividend`` /
+    ``stock_dividend`` / ``split`` rows plus a ``factor`` row carrying the same
+    adjustment.  Folding both would square the split ratio.  Per ex-date:
+    explicit rows win (cash sums, split/stock ratios multiply, dividend_factor=1);
+    the ``factor`` row is used only for dates that have no explicit row (ratio as
+    split_ratio and dividendFactor as dividend_factor).
+    """
+    by_day: dict[str, list[dict[str, Any]]] = {}
+    for row in rows or []:
+        kind = str(row.get("kind") or "")
+        if kind not in ("cash_dividend", "split", "stock_dividend", "factor"):
+            continue
+        ex_ms = _to_ms(row.get("exDate"))
+        if ex_ms is None:
+            continue
+        known_ms = _to_ms(row.get("knownAt")) or ex_ms
+        by_day.setdefault(_ms_to_day(ex_ms), []).append({
+            "kind": kind,
+            "ex_ms": int(ex_ms),
+            "known_ms": int(known_ms),
+            "ratio": _float_or_none(row.get("ratio")),
+            "amount": _float_or_none(row.get("amount")),
+            "dividend_factor": _float_or_none(row.get("dividendFactor")),
+        })
+    out: list[dict[str, Any]] = []
+    for ex_day in sorted(by_day):
+        items = by_day[ex_day]
+        explicit = [item for item in items if item["kind"] != "factor"]
+        factors = [item for item in items if item["kind"] == "factor"]
+        if explicit:
+            split_ratio = 1.0
+            cash_dividend = 0.0
+            known_ms = max(int(item["known_ms"]) for item in explicit)
+            for item in explicit:
+                if item["kind"] in ("split", "stock_dividend"):
+                    ratio = item["ratio"]
+                    if ratio is not None and ratio > 0.0:
+                        split_ratio *= ratio
+                elif item["kind"] == "cash_dividend":
+                    amount = item["amount"]
+                    if amount is not None and amount > 0.0:
+                        cash_dividend += amount
+            dividend_factor = 1.0
+            source_used = "explicit"
+        elif factors:
+            split_ratio = 1.0
+            dividend_factor = 1.0
+            known_ms = max(int(item["known_ms"]) for item in factors)
+            for item in factors:
+                ratio = item["ratio"]
+                if ratio is not None and ratio > 0.0:
+                    split_ratio *= ratio
+                d_factor = item["dividend_factor"]
+                if d_factor is not None and d_factor > 0.0:
+                    dividend_factor *= d_factor
+            cash_dividend = 0.0
+            source_used = "factor"
+        else:
+            continue
+        known_day = _ms_to_day(known_ms)
+        eff_day = max(ex_day, known_day)
+        if eff_day < panel_start or eff_day > panel_end:
+            continue
+        out.append({
+            "exDate": ex_day,
+            "known_ms": known_ms,
+            "eff_day": eff_day,
+            "split_ratio": float(split_ratio),
+            "cash_dividend": float(cash_dividend),
+            "dividend_factor": float(dividend_factor),
+            "source_used": source_used,
+        })
+    return out
+
+
+def _parse_corporate_actions(
+    rows: list[dict[str, Any]] | None,
+    *,
+    session_ords: np.ndarray,
+    open_times_ms: np.ndarray,
+    panel_start: str = PANEL_START,
+    panel_end: str = OOS_END,
+    symbol_idx: int = 0,
+) -> tuple[list[CorporateAction], list[tuple[str, int, float]]]:
+    """Parse + session-align corporate actions (ms -> calendar day -> ex session)."""
+    t_len = len(session_ords)
+    actions: list[CorporateAction] = []
+    split_events: list[tuple[str, int, float]] = []
+    for item in _aggregate_action_rows(rows, panel_start=panel_start, panel_end=panel_end):
+        eff_ord = date.fromisoformat(item["eff_day"]).toordinal()
+        pos = int(np.searchsorted(session_ords, eff_ord, side="left"))
+        while pos < t_len and int(item["known_ms"]) > int(open_times_ms[pos]):
+            pos += 1
+        if pos >= t_len:
+            continue
+        actions.append(CorporateAction(
+            symbol_idx=symbol_idx,
+            ex_date=item["exDate"],
+            ex_session_id=int(session_ords[pos]),
+            ex_time_ns=int(open_times_ms[pos]) * NS_PER_MS,
+            split_ratio=float(item["split_ratio"]),
+            cash_dividend=float(item["cash_dividend"]),
+            dividend_factor=float(item["dividend_factor"]),
+            source="action",
+        ))
+        if item["split_ratio"] != 1.0:
+            split_events.append((item["exDate"], int(item["known_ms"]), float(item["split_ratio"])))
+    return actions, split_events
+
+
 def _read_series(iid: str, columns: list[str] | None = None) -> pd.DataFrame | None:
     sdir = MARKET_ROOT / "series" / iid / "ohlcv.last.regular.1d"
     ptr_path = sdir / "pointer.json"
@@ -260,6 +393,8 @@ class MarketLoader:
         financials: dict[str, list[dict[str, Any]]] = {}
         st_rows: dict[str, list[dict[str, Any]]] = {}
         split_events_by_col: list[list[tuple[str, int, float]]] = [[] for _ in range(N)]
+        ca_stats: dict[str, Any] = {"rawRows": 0}
+        ca_anomalies: list[dict[str, Any]] = []
         listed_ms = []
         delisted_ms = []
         instruments = []
@@ -295,53 +430,43 @@ class MarketLoader:
                     else:
                         raw_turnover[rows, col] = raw_close[rows, col] * raw_volume[rows, col]
 
-            # Corporate actions -> native CorporateAction list (knownAt-aware session shift).
+            # Corporate actions -> native CorporateAction list (ms-day + session aligned).
             apath = MARKET_ROOT / "actions" / f"{iid}.json"
             if apath.is_file():
                 adoc = json.loads(apath.read_text(encoding="utf-8"))
-                events_by_day: dict[int, dict[str, Any]] = {}
-                for row in adoc.get("rows") or []:
-                    kind = row.get("kind")
-                    ex_ns = _to_ms(row.get("exDate"))
-                    known_ns = _to_ms(row.get("knownAt")) or ex_ns
-                    if ex_ns is None or known_ns is None:
+                raw_rows = adoc.get("rows") or []
+                ca_stats["rawRows"] += len(raw_rows)
+                acts, split_events = _parse_corporate_actions(
+                    raw_rows,
+                    session_ords=self.session_ords,
+                    open_times_ms=self.open_times_ms,
+                    symbol_idx=col,
+                )
+                # Explicitly guard anomalous cash dividends >= previous raw close (never silent).
+                for act in acts:
+                    if act.cash_dividend <= 0.0:
                         continue
-                    ex_day = _ns_to_day(ex_ns)
-                    known_day = _ns_to_day(known_ns)
-                    eff_day = max(ex_day, known_day)
-                    if eff_day < PANEL_START or eff_day > OOS_END:
-                        continue
-                    eff_ord = date.fromisoformat(eff_day).toordinal()
-                    slot = events_by_day.setdefault(eff_ord, {
-                        "exDate": eff_day, "ex_ord": eff_ord, "knownAt": known_ns,
-                        "split": 1.0, "div": 1.0, "cash": 0.0, "has_factor": False,
-                    })
-                    slot["knownAt"] = max(slot["knownAt"], known_ns)
-                    if kind == "factor":
-                        sp = float(row.get("ratio") or 1.0)
-                        dv = float(row.get("dividendFactor") or 1.0)
-                        if sp > 0 and dv > 0:
-                            slot["split"] *= sp
-                            slot["div"] *= dv
-                            slot["has_factor"] = True
-                    elif kind in ("split", "stock_dividend"):
-                        sp = float(row.get("ratio") or 1.0)
-                        if sp > 0:
-                            slot["split"] *= sp
-                    elif kind == "cash_dividend":
-                        amount = float(row.get("amount") or 0.0)
-                        if amount > 0:
-                            slot["cash"] += amount
-                for eff_ord in sorted(events_by_day):
-                    slot = events_by_day[eff_ord]
-                    ca_by_sym[col].append(CorporateAction(
-                        symbol_idx=col, ex_date=slot["exDate"], ex_session_id=slot["ex_ord"],
-                        ex_time_ns=0, split_ratio=float(slot["split"]),
-                        cash_dividend=float(slot["cash"]), dividend_factor=float(slot["div"]),
-                        source="action",
-                    ))
-                    if slot["split"] != 1.0 or slot["div"] != 1.0:
-                        split_events_by_col[col].append((slot["exDate"], slot["knownAt"], slot["split"]))
+                    pos = int(np.searchsorted(self.session_ords, int(act.ex_session_id), side="left"))
+                    prev_close = 0.0
+                    for k in range(pos - 1, -1, -1):
+                        val = raw_close[k, col]
+                        if math.isfinite(val) and val > 0.0:
+                            prev_close = float(val)
+                            break
+                    if prev_close > 0.0 and act.cash_dividend >= prev_close:
+                        ca_anomalies.append({
+                            "iid": iid, "exDate": act.ex_date,
+                            "cashDividend": float(act.cash_dividend), "prevClose": prev_close,
+                        })
+                        if len(ca_anomalies) <= 10:
+                            print(
+                                f"[loader][warn] {iid} {act.ex_date}: cash dividend {act.cash_dividend:.6g} "
+                                f">= previous raw close {prev_close:.6g}; dropped cash leg, kept split={act.split_ratio:.6g}",
+                                flush=True,
+                            )
+                        act.cash_dividend = 0.0
+                ca_by_sym[col] = acts
+                split_events_by_col[col] = split_events
 
             # Point-in-time shares (outstanding + float), split-aligned to current share basis.
             spath = MARKET_ROOT / "research" / "shares" / f"{iid}.json"
@@ -369,7 +494,7 @@ class MarketLoader:
                         known = _to_ms(r.get("knownAt"))
                         if known is None or not (math.isfinite(val) and val > 0):
                             continue
-                        rep_day = _ns_to_day(_to_ms(r.get("date")) or known)
+                        rep_day = _ms_to_day(_to_ms(r.get("date")) or known)
                         rows_s.append((known, rep_day, val))
                     if not rows_s:
                         continue
@@ -461,6 +586,30 @@ class MarketLoader:
         mp, mv = compute_exact_multipliers(
             self.open_times_ms * NS_PER_MS, raw_close, valid, ca_by_sym, session_ids=session_ids,
         )
+        ca_stats.update({
+            "instrumentsWithActions": int(sum(1 for acts in ca_by_sym if acts)),
+            "actions": int(sum(len(acts) for acts in ca_by_sym)),
+            "cashEvents": int(sum(1 for acts in ca_by_sym for a in acts if a.cash_dividend > 0.0)),
+            "splitEvents": int(sum(1 for acts in ca_by_sym for a in acts if a.split_ratio != 1.0)),
+            "mpNonOneCells": int(np.count_nonzero(mp != 1.0)),
+            "mvNonOneCells": int(np.count_nonzero(mv != 1.0)),
+            "cashAnomalies": len(ca_anomalies),
+            "cashAnomalySamples": ca_anomalies[:5],
+        })
+        print(
+            "[loader] corporate actions: "
+            f"instruments={ca_stats['instrumentsWithActions']}/{N} actions={ca_stats['actions']} "
+            f"cash={ca_stats['cashEvents']} split={ca_stats['splitEvents']} "
+            f"mp!=1 cells={ca_stats['mpNonOneCells']} mv!=1 cells={ca_stats['mvNonOneCells']} "
+            f"cashAnomalies={ca_stats['cashAnomalies']}",
+            flush=True,
+        )
+        if ca_stats["instrumentsWithActions"] <= 3000:
+            raise RuntimeError(f"Corporate action load regression: only {ca_stats['instrumentsWithActions']} instruments have actions.")
+        if ca_stats["mpNonOneCells"] <= 0 or ca_stats["mvNonOneCells"] <= 0:
+            raise RuntimeError(
+                f"Corporate action multipliers not applied: mp!=1={ca_stats['mpNonOneCells']} mv!=1={ca_stats['mvNonOneCells']}"
+            )
 
         # Industry snapshots mapped onto columns.
         print("[loader] building industry / ST frames ...", flush=True)
@@ -509,6 +658,7 @@ class MarketLoader:
             "shares_out": shares_out, "shares_flt": shares_flt,
             "industry": industry, "financials": financials, "st": st_df,
             "listed_ms": listed_ms, "delisted_ms": delisted_ms,
+            "ca_stats": ca_stats,
         }
 
     def member_mask(self, data: dict[str, Any], intervals: dict[str, list[tuple[int, int, int]]]) -> np.ndarray:
@@ -787,11 +937,24 @@ class BufferedSignalStrategy:
                 if hasattr(ctx.portfolio, "positions") else {
                     sym for sym in ranked_syms if ctx.portfolio.position_qty(sym) > 0.0
                 }
-            chosen = list(ranked_syms[: self.top_n])
-            if self.buffer > 0:
-                for sym in ranked_syms[self.top_n:self.top_n + self.buffer]:
-                    if sym in held:
-                        chosen.append(sym)
+            # Fixed top_n slots: retain held names inside Top (top_n + buffer),
+            # capped at top_n in current rank order, then fill empty slots in rank order.
+            band = ranked_syms[: self.top_n + max(self.buffer, 0)]
+            chosen: list[str] = []
+            for sym in band:
+                if sym in held:
+                    chosen.append(sym)
+                    if len(chosen) >= self.top_n:
+                        break
+            chosen_set = set(chosen)
+            if len(chosen) < self.top_n:
+                for sym in ranked_syms:
+                    if sym in chosen_set:
+                        continue
+                    chosen.append(sym)
+                    chosen_set.add(sym)
+                    if len(chosen) >= self.top_n:
+                        break
             if not chosen:
                 return
             self._chosen = chosen
@@ -1309,6 +1472,7 @@ _WF_ALIASES = {
     "S7": "BASE_S7", "BASE_S7": "BASE_S7",
 }
 _WF_ORDER = ("C1", "C2", "C3", "C4", "C5", "C6", "BASE8", "BASE_S3", "BASE_S7")
+_LOOKAHEAD_NAMES = ("C1", "C2", "C3", "C4", "C5", "C6")
 
 
 def _resolve_wf_only(value: str | None) -> str | None:
@@ -1321,6 +1485,75 @@ def _resolve_wf_only(value: str | None) -> str | None:
     return resolved
 
 
+def _lookahead_code(name: str) -> str:
+    """Full candidate pipeline code for check_signal_lookahead (same functions as the study)."""
+    if name in ("C1", "C2", "C5"):
+        mode = "N1" if name == "C2" else "N2"
+        base = f'''def compute(data):
+    import math
+    import numpy as np
+    import pandas as pd
+    from scripts import quant_multifactor_lib as LIB
+    from scripts.quant_multifactor_study import generate_mf_signal, pool_eligibility
+    panel = data._panel
+    bundle = LIB.compute_factor_bundle(panel)
+    elig = pool_eligibility(panel, bundle["hardFilter"])
+    signal = generate_mf_signal(panel, bundle["factors"], elig, mode="{mode}")["signal"]
+'''
+        if name != "C5":
+            return base + "    return signal\n"
+        return base + '''    from scripts.quant_multifactor_study import MarketLoader
+    loader = MarketLoader()
+    days = [str(d.date()) for d in panel.dates]
+    idx = np.array([loader.index_close["000906.SH"].get(d, np.nan) for d in days], dtype=np.float64)
+    sma60 = pd.Series(idx).rolling(60, min_periods=60).mean().to_numpy()
+    sma120 = pd.Series(idx).rolling(120, min_periods=120).mean().to_numpy()
+    close = panel.fields["close"]
+    sma60_stock = pd.DataFrame(close, index=panel.dates, columns=panel.columns).rolling(60, min_periods=60).mean().to_numpy()
+    pool_mask = panel.filter_mask(filter_halted=True, new_listing_days=60, illiquid_percentile=0.0)[0]
+    above = (close > sma60_stock) & pool_mask & np.isfinite(close) & np.isfinite(sma60_stock)
+    valid = pool_mask & np.isfinite(close) & np.isfinite(sma60_stock)
+    counts = valid.sum(axis=1)
+    breadth = np.where(counts > 0, above.sum(axis=1) / np.maximum(counts, 1), np.nan)
+    exposure = np.full(len(days), 0.95, dtype=np.float64)
+    state = 0.95
+    for t in range(len(days)):
+        if not (math.isfinite(idx[t]) and math.isfinite(sma120[t]) and math.isfinite(sma60[t]) and math.isfinite(breadth[t])):
+            exposure[t] = state
+            continue
+        if idx[t] < sma120[t] and breadth[t] < 0.35:
+            state = 0.40
+        elif idx[t] > sma60[t] or breadth[t] > 0.50:
+            state = 0.95
+        exposure[t] = state
+    return signal * exposure[:, None]
+'''
+    if name == "C6":
+        return '''def compute(data):
+    from scripts import quant_multifactor_lib as LIB
+    from scripts.quant_multifactor_study import generate_mf_signal
+    panel = data._panel
+    bundle = LIB.compute_factor_bundle(
+        panel,
+        factor_names=("F_OVN_INTRA", "F_IVOL", "F_VP_CORR", "F_HIGH52", "F_ABNORM_TURN", "F_SKEW", "F_IND_MOM"),
+        include_hard_filter=False,
+    )
+    elig = panel.filter_mask(filter_halted=True, new_listing_days=120, illiquid_percentile=0.4)[0]
+    return generate_mf_signal(panel, bundle["factors"], elig, mode="NO_SIZE")["signal"]
+'''
+    if name in ("C3", "C4"):
+        rank = "True" if name == "C4" else "False"
+        return f'''def compute(data):
+    from scripts import quant_multifactor_lib as LIB
+    from scripts.quant_multifactor_study import generate_ml_signal, pool_eligibility
+    panel = data._panel
+    bundle = LIB.compute_factor_bundle(panel)
+    elig = pool_eligibility(panel, bundle["hardFilter"])
+    return generate_ml_signal(panel, bundle["factors"], elig, rank_target={rank})["signal"]
+'''
+    raise ValueError(f"Unknown lookahead candidate {name!r}")
+
+
 def run_study(
     out_dir: Path,
     *,
@@ -1329,6 +1562,7 @@ def run_study(
     use_cache: bool = True,
     phase: str = "all",
     wf_only: str | None = None,
+    g07_only: str | None = None,
 ) -> dict[str, Any]:
     t_start = time.time()
     if phase not in PHASES:
@@ -1336,6 +1570,11 @@ def run_study(
     wf_only_name = _resolve_wf_only(wf_only)
     if wf_only_name is not None and phase != "wf":
         raise ValueError("--wf-only is only supported together with --phase wf.")
+    g07_key = None if g07_only is None else str(g07_only).strip().upper()
+    if g07_key == "PERTURB":
+        g07_key = "perturb"
+    if g07_key is not None and (phase != "g07" or g07_key not in (*_LOOKAHEAD_NAMES, "perturb")):
+        raise ValueError(f"--g07-only must be one of perturb, {', '.join(_LOOKAHEAD_NAMES)} with --phase g07.")
     out_dir.mkdir(parents=True, exist_ok=True)
     cache = _cache_dir(out_dir)
     loader = MarketLoader()
@@ -1359,6 +1598,7 @@ def run_study(
     else:
         print("[cache] reused market snapshot", flush=True)
     iid_to_col = {iid: j for j, iid in enumerate(data_all["iids"])}
+    ca_stats = data_all.get("ca_stats")
     print(f"[study] loaded all-market snapshot in {time.time() - t_start:.1f}s", flush=True)
 
     member_all_full = loader.member_mask(data_all, u_all["intervals"])
@@ -1744,6 +1984,9 @@ def run_study(
         g07_csi = g07_look_cache["g07_csi"]
         g07_all = g07_look_cache["g07_all"]
         lookahead = g07_look_cache["lookahead"]
+        missing = [n for n in _LOOKAHEAD_NAMES if n not in lookahead]
+        if missing:
+            raise RuntimeError(f"--phase assemble requires full lookahead coverage; missing {missing}.")
     elif not do_g07:
         g07_csi = g07_all = None
         lookahead = {}
@@ -1753,12 +1996,14 @@ def run_study(
             del panel_500, panel_300, base_signals, signals_800, signals_all
             gc.collect()
         g07_look_cache = _load_pickle(cache / "g07_lookahead.pkl") if use_cache else None
+        g07_csi = g07_all = None
+        lookahead = {}
         if g07_look_cache is not None:
-            print("[cache] reused G07 / lookahead", flush=True)
-            g07_csi = g07_look_cache["g07_csi"]
-            g07_all = g07_look_cache["g07_all"]
-            lookahead = g07_look_cache["lookahead"]
-        else:
+            print("[cache] reused G07 / lookahead base", flush=True)
+            g07_csi = g07_look_cache.get("g07_csi")
+            g07_all = g07_look_cache.get("g07_all")
+            lookahead = dict(g07_look_cache.get("lookahead") or {})
+        if g07_csi is None or g07_all is None:
             print("[study] G07 perturbation checks ...", flush=True)
             t0 = time.time()
             g07_csi = LIB.g07_perturbation_check(panel_800, cutoff_date="2024-06-28")
@@ -1770,25 +2015,31 @@ def run_study(
                 include_hard_filter=False,
             )
             print(f"[study] G07 ALL {time.time() - t0:.1f}s passed={g07_all['passed']}", flush=True)
-            lookahead = {}
-            look_codes = {
-                "C1": "def compute(data):\n    from scripts.quant_multifactor_lib import f_rev_cfo, f_np_accel\n    return f_rev_cfo(data) + f_np_accel(data)\n",
-                "C2": "def compute(data):\n    from scripts.quant_multifactor_lib import f_rev_cfo, f_np_accel\n    return f_rev_cfo(data) + f_np_accel(data)\n",
-                "C3": "def compute(data):\n    from scripts.quant_multifactor_lib import f_roe_delta, f_np_accel\n    return f_roe_delta(data) + f_np_accel(data)\n",
-                "C4": "def compute(data):\n    from scripts.quant_multifactor_lib import f_roe_delta, f_np_accel\n    return f_roe_delta(data) + f_np_accel(data)\n",
-                "C5": "def compute(data):\n    from scripts.quant_multifactor_lib import f_rev_cfo, f_np_accel\n    return f_rev_cfo(data) + f_np_accel(data)\n",
-                "C6": "def compute(data):\n    from scripts.quant_multifactor_lib import f_ind_mom\n    return f_ind_mom(data)\n",
-            }
-            for name, code in look_codes.items():
-                t0 = time.time()
-                panel_use = panel_all if name == "C6" else panel_800
-                la = check_signal_lookahead(code, panel_use, cutoff_fractions=(0.5, 0.75))
-                lookahead[name] = {"status": la.get("status"), "leaked": la.get("leaked"), "maxDiff": la.get("maxDiff"),
-                                   "checkedCutoffs": la.get("checkedCutoffs"), "scopeNote": la.get("scopeNote")}
-                print(f"[study] lookahead {name}: {la.get('status')} ({time.time() - t0:.1f}s)", flush=True)
             if use_cache:
                 _save_pickle(cache / "g07_lookahead.pkl", {"g07_csi": g07_csi, "g07_all": g07_all, "lookahead": lookahead})
-            print(f"[study] G07 CSI800={g07_csi['passed']} ALL={g07_all['passed']} lookahead={ {k: v['status'] for k, v in lookahead.items()} }", flush=True)
+        if g07_key in _LOOKAHEAD_NAMES:
+            targets = [g07_key]
+        elif g07_key == "perturb":
+            targets = []
+        else:
+            targets = [n for n in _LOOKAHEAD_NAMES if not (use_cache and n in lookahead)]
+        for name in targets:
+            t0 = time.time()
+            panel_use = panel_all if name == "C6" else panel_800
+            print(f"[study] lookahead {name}: full-chain check starting ...", flush=True)
+            # C6 runs the full ALL.SH 5k-column chain; one cutoff keeps the single step well under 10 min.
+            fractions = (0.5,) if name == "C6" else (0.5, 0.75)
+            la = check_signal_lookahead(_lookahead_code(name), panel_use, cutoff_fractions=fractions)
+            lookahead[name] = {
+                "status": la.get("status"), "leaked": la.get("leaked"), "maxDiff": la.get("maxDiff"),
+                "checkedCutoffs": la.get("checkedCutoffs"), "scopeNote": la.get("scopeNote"),
+                "scope": "full candidate chain (factors + HARD_FILTER + neutralization/NO_SIZE + generator)",
+                "cutoffFractions": list(fractions),
+            }
+            print(f"[study] lookahead {name}: {la.get('status')} ({time.time() - t0:.1f}s)", flush=True)
+            if use_cache:
+                _save_pickle(cache / "g07_lookahead.pkl", {"g07_csi": g07_csi, "g07_all": g07_all, "lookahead": lookahead})
+        print(f"[study] G07 CSI800={g07_csi['passed']} ALL={g07_all['passed']} lookahead={ {k: v.get('status') for k, v in lookahead.items()} }", flush=True)
 
         if phase == "g07":
             print(f"[study] phase g07 done in {time.time() - t_start:.1f}s", flush=True)
@@ -1853,6 +2104,7 @@ def run_study(
             "gates": gates,
             "g07": {"csi800": g07_csi, "all": g07_all},
             "lookahead": lookahead,
+            "corporateActions": ca_stats,
             "hardFilterDiagnostics": hf_diag,
             "overlapMatrix": overlap,
             "excessCorrMatrix": corr,
@@ -1912,11 +2164,13 @@ def main(argv: list[str] | None = None) -> int:
                         help="Run one resumable phase: all (default one-shot), main, wf, g07 or assemble.")
     parser.add_argument("--wf-only", default=None, metavar="NAME",
                         help="With --phase wf, run walk-forward only for one strategy (C1..C6, BASE8, BASE_S3, BASE_S7).")
+    parser.add_argument("--g07-only", default=None, metavar="NAME",
+                        help="With --phase g07, run only G07 perturbation (perturb) or one candidate lookahead (C1..C6).")
     args = parser.parse_args(argv)
     try:
         run_study(
             args.out.resolve(), skip_wf=args.skip_wf, skip_ml=args.skip_ml,
-            use_cache=not args.no_cache, phase=args.phase, wf_only=args.wf_only,
+            use_cache=not args.no_cache, phase=args.phase, wf_only=args.wf_only, g07_only=args.g07_only,
         )
     except ValueError as error:
         parser.error(str(error))

@@ -1163,6 +1163,11 @@ class SignalPanel:
                         kept.append(dict(row))
                 panel.financials[col] = kept
         panel.st = None if self.st is None else self.st.iloc[:cut].copy()
+        # Derived membership coordinates may point beyond the truncated prefix.
+        panel.delisted_last_bar = {
+            col: int(idx) for col, idx in self.delisted_last_bar.items() if int(idx) < cut
+        }
+        panel.stale_removed = {}
         panel._derived = {}
         panel._cache = {}
         return panel
