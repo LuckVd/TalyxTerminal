@@ -121,6 +121,7 @@ class _View:
     financials: dict[str, list[dict[str, Any]]]
     st: pd.DataFrame | None
     close_times: np.ndarray
+    member: np.ndarray
 
 
 def _view(data: Any) -> _View:
@@ -176,6 +177,15 @@ def _view(data: Any) -> _View:
         financials = getattr(data, "financials", None) or {}
         st = getattr(data, "st", None)
         close_times = np.asarray(getattr(data, "close_times", dates.as_unit("ms").asi8), dtype=np.int64)
+    raw_member = getattr(data, "member", None)
+    if isinstance(raw_member, pd.DataFrame):
+        member = raw_member.reindex(index=dates, columns=columns).fillna(False).to_numpy(dtype=bool)
+    elif raw_member is not None:
+        member = np.asarray(raw_member, dtype=bool)
+    else:
+        member = np.ones((len(dates), len(columns)), dtype=bool)
+    if member.shape != (len(dates), len(columns)):
+        member = np.ones((len(dates), len(columns)), dtype=bool)
     return _View(
         dates=dates,
         columns=columns,
@@ -190,6 +200,7 @@ def _view(data: Any) -> _View:
         financials={str(k): list(v or []) for k, v in financials.items()} if isinstance(financials, dict) else {},
         st=st if isinstance(st, pd.DataFrame) else None,
         close_times=close_times,
+        member=member,
     )
 
 
@@ -199,10 +210,33 @@ def _frame(arr: np.ndarray, view: _View) -> pd.DataFrame:
     return pd.DataFrame(arr, index=view.dates, columns=view.columns)
 
 
-def cs_z(frame: pd.DataFrame) -> pd.DataFrame:
-    """Cross-sectional z-score per row (ddof=1; all-NaN rows stay NaN; zero-spread rows become 0)."""
+def _member_frame(view: _View) -> pd.DataFrame:
+    return pd.DataFrame(view.member, index=view.dates, columns=view.columns)
+
+
+def _mask_member(frame: pd.DataFrame, view: _View) -> pd.DataFrame:
+    return frame.where(_member_frame(view))
+
+
+def _as_member(member: Any, index: pd.Index, columns: list[str]) -> np.ndarray | None:
+    if member is None:
+        return None
+    if isinstance(member, pd.DataFrame):
+        arr = member.reindex(index=index, columns=columns).fillna(False).to_numpy(dtype=bool)
+    else:
+        arr = np.asarray(member, dtype=bool)
+    if arr.shape != (len(index), len(columns)):
+        raise ValueError(f"member mask shape {arr.shape} does not match panel {(len(index), len(columns))}")
+    return arr
+
+
+def cs_z(frame: pd.DataFrame, member: Any = None) -> pd.DataFrame:
+    """Cross-sectional z-score per row over current member cells only (non-member cells stay NaN)."""
     arr = np.asarray(frame, dtype=np.float64)
     arr = np.where(np.isfinite(arr), arr, np.nan)
+    mask = _as_member(member, frame.index, list(frame.columns))
+    if mask is not None:
+        arr = np.where(mask, arr, np.nan)
     with _suppress():
         warnings.simplefilter("ignore", RuntimeWarning)
         mu = np.nanmean(arr, axis=1, keepdims=True)
@@ -210,6 +244,8 @@ def cs_z(frame: pd.DataFrame) -> pd.DataFrame:
     with np.errstate(divide="ignore", invalid="ignore"):
         out = np.where(np.isfinite(sd) & (sd > 0.0), (arr - mu) / sd,
                        np.where(np.isfinite(arr), 0.0, np.nan))
+    if mask is not None:
+        out = np.where(mask, out, np.nan)
     return pd.DataFrame(out, index=frame.index, columns=frame.columns)
 
 
@@ -230,7 +266,7 @@ def f_ovn_intra(data: Any, *, _view_obj: _View | None = None) -> pd.DataFrame:
     intraday = _safe_log_ratio(v.close, v.open)
     ovn_sum = overnight.rolling(OVN_WINDOW, min_periods=OVN_WINDOW).sum()
     intra_sum = intraday.rolling(OVN_WINDOW, min_periods=OVN_WINDOW).sum()
-    return cs_z(ovn_sum) - cs_z(intra_sum)
+    return cs_z(ovn_sum, v.member) - cs_z(intra_sum, v.member)
 
 
 def f_ivol(data: Any, *, _view_obj: _View | None = None) -> pd.DataFrame:
@@ -238,9 +274,15 @@ def f_ivol(data: Any, *, _view_obj: _View | None = None) -> pd.DataFrame:
     v = _view_obj or _view(data)
     ret = v.close / v.close.shift(1) - 1.0
     ret = ret.replace([np.inf, -np.inf], np.nan)
-    pool = ret.mean(axis=1, skipna=True)
-    x = np.broadcast_to(pool.to_numpy(dtype=np.float64)[:, None], ret.shape)
-    y = ret.to_numpy(dtype=np.float64)
+    ret_arr = ret.to_numpy(dtype=np.float64)
+    member = v.member
+    valid_pool = member & np.isfinite(ret_arr)
+    counts = valid_pool.sum(axis=1).astype(np.float64)
+    sums = np.where(valid_pool, ret_arr, 0.0).sum(axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        pool_arr = np.where(counts > 0.0, sums / np.maximum(counts, 1.0), np.nan)
+    x = np.broadcast_to(pool_arr[:, None], ret.shape)
+    y = ret_arr
     valid = np.isfinite(x) & np.isfinite(y)
     X = pd.DataFrame(np.where(valid, x, np.nan), index=v.dates, columns=v.columns)
     Y = pd.DataFrame(np.where(valid, y, np.nan), index=v.dates, columns=v.columns)
@@ -260,7 +302,7 @@ def f_ivol(data: Any, *, _view_obj: _View | None = None) -> pd.DataFrame:
         sse = np.where(np.isfinite(sse), np.maximum(sse, 0.0), np.nan)
         resid_var = np.where(n > 2.0, sse / (n - 2.0), np.nan)
         std = np.sqrt(resid_var)
-    return _frame(-std, v)
+    return _mask_member(_frame(-std, v), v)
 
 
 def f_vp_corr(data: Any, *, _view_obj: _View | None = None) -> pd.DataFrame:
@@ -270,7 +312,7 @@ def f_vp_corr(data: Any, *, _view_obj: _View | None = None) -> pd.DataFrame:
     corr = v.close.rolling(VP_WINDOW, min_periods=VP_MIN).corr(log_vol)
     log_amt = np.log(v.amount.clip(lower=0.0) + 1.0)
     std_amt = log_amt.rolling(VP_WINDOW, min_periods=VP_MIN).std(ddof=1)
-    return -0.5 * cs_z(corr) - 0.5 * cs_z(std_amt)
+    return _mask_member(-0.5 * cs_z(corr, v.member) - 0.5 * cs_z(std_amt, v.member), v)
 
 
 def f_high52(data: Any, *, _view_obj: _View | None = None) -> pd.DataFrame:
@@ -280,7 +322,7 @@ def f_high52(data: Any, *, _view_obj: _View | None = None) -> pd.DataFrame:
     with np.errstate(divide="ignore", invalid="ignore"):
         out = np.where(roll_max.to_numpy() > 0.0,
                        v.close.to_numpy() / roll_max.to_numpy(), np.nan)
-    return _frame(out, v)
+    return _mask_member(_frame(out, v), v)
 
 
 def f_abnorm_turn(data: Any, *, _view_obj: _View | None = None) -> pd.DataFrame:
@@ -292,7 +334,7 @@ def f_abnorm_turn(data: Any, *, _view_obj: _View | None = None) -> pd.DataFrame:
         ratio = np.where((short.to_numpy() > 0.0) & (long.to_numpy() > 0.0),
                          short.to_numpy() / long.to_numpy(), np.nan)
         out = -np.log(ratio)
-    return _frame(out, v)
+    return _mask_member(_frame(out, v), v)
 
 
 def f_skew(data: Any, *, _view_obj: _View | None = None) -> pd.DataFrame:
@@ -300,7 +342,7 @@ def f_skew(data: Any, *, _view_obj: _View | None = None) -> pd.DataFrame:
     v = _view_obj or _view(data)
     ret = (v.close / v.close.shift(1) - 1.0).replace([np.inf, -np.inf], np.nan)
     skew = ret.rolling(SKEW_WINDOW, min_periods=SKEW_MIN).skew()
-    return -skew
+    return _mask_member(-skew, v)
 
 
 # ── B group: industry / sector strength and neutralization variants ─────────────────────────────
@@ -313,9 +355,11 @@ def f_ind_mom(data: Any, *, _view_obj: _View | None = None) -> pd.DataFrame:
     mixed = 0.5 * r60 + 0.5 * r120
     mixed_arr = mixed.to_numpy(dtype=np.float64)
     mixed_arr = np.where(np.isfinite(mixed_arr), mixed_arr, np.nan)
+    member = v.member
+    member_mixed = np.where(member, mixed_arr, np.nan)
     with _suppress():
         warnings.simplefilter("ignore", RuntimeWarning)
-        market = np.nanmean(mixed_arr, axis=1) if mixed_arr.size else np.array([])
+        market = np.nanmean(member_mixed, axis=1) if member_mixed.size else np.array([])
     out = np.full(mixed_arr.shape, np.nan, dtype=np.float64)
     if v.industry is None:
         return _frame(out, v)
@@ -325,7 +369,7 @@ def f_ind_mom(data: Any, *, _view_obj: _View | None = None) -> pd.DataFrame:
         lab_row = labels[t]
         valid = np.zeros(len(v.columns), dtype=bool)
         for j, (value, label) in enumerate(zip(row, lab_row, strict=True)):
-            if not np.isfinite(value) or label is None:
+            if not member[t, j] or not np.isfinite(value) or label is None:
                 continue
             if isinstance(label, float) and math.isnan(label):
                 continue
@@ -352,22 +396,40 @@ def f_ind_mom(data: Any, *, _view_obj: _View | None = None) -> pd.DataFrame:
     return _frame(out, v)
 
 
-def neutralize_n1(values: Any, industry: Any = None, size: Any = None) -> pd.DataFrame:
-    """N1: strict industry + size cross-sectional neutralization (Frisch-Waugh residual)."""
+def neutralize_n1(values: Any, industry: Any = None, size: Any = None, member: Any = None) -> pd.DataFrame:
+    """N1: strict industry + size cross-sectional neutralization (Frisch-Waugh residual), member-only."""
     from modules.quant.native import formula as F
 
     frame = values if isinstance(values, pd.DataFrame) else pd.DataFrame(values)
+    frame = frame.astype(np.float64)
+    columns = list(frame.columns)
+    mask = _as_member(member, frame.index, columns)
+    if mask is not None:
+        frame = frame.where(pd.DataFrame(mask, index=frame.index, columns=columns))
     ind = None
     if industry is not None:
         ind = industry if isinstance(industry, pd.DataFrame) else pd.DataFrame(industry)
         ind = ind.reindex(index=frame.index, columns=frame.columns)
+        if mask is not None:
+            ind = ind.where(pd.DataFrame(mask, index=frame.index, columns=columns))
     sz = None
     if size is not None:
-        sz = size if isinstance(size, pd.DataFrame) else pd.DataFrame(size)
+        if isinstance(size, pd.DataFrame):
+            sz = size
+        else:
+            arr = np.asarray(size, dtype=np.float64)
+            if arr.ndim == 1:
+                arr = np.broadcast_to(arr, (len(frame.index), len(frame.columns)))
+            sz = pd.DataFrame(arr, index=frame.index, columns=frame.columns)
         sz = sz.reindex(index=frame.index, columns=frame.columns).astype(np.float64)
         with np.errstate(divide="ignore", invalid="ignore"):
             sz = np.log(sz.where(sz > 0.0))
-    return F.neutralize(frame.astype(np.float64), ind, sz)
+        if mask is not None:
+            sz = sz.where(pd.DataFrame(mask, index=frame.index, columns=columns))
+    out = F.neutralize(frame, ind, sz)
+    if mask is not None:
+        out = out.where(pd.DataFrame(mask, index=frame.index, columns=columns))
+    return out
 
 
 def apply_neutralization(
@@ -378,23 +440,34 @@ def apply_neutralization(
     size: Any = None,
     industry_strength: Any = None,
     tilt_weight: float = 0.25,
+    member: Any = None,
 ) -> pd.DataFrame:
-    """N1 (industry+size neutral) vs N2 (size neutral + industry-strength tilt, 0.25 weight)."""
+    """N1 (industry+size neutral) vs N2 (size neutral + industry-strength tilt, 0.25 weight), member-only."""
     frame = values if isinstance(values, pd.DataFrame) else pd.DataFrame(values)
     frame = frame.astype(np.float64)
+    columns = list(frame.columns)
+    mask = _as_member(member, frame.index, columns)
+    mask_frame = pd.DataFrame(mask, index=frame.index, columns=columns) if mask is not None else None
+    if mask_frame is not None:
+        frame = frame.where(mask_frame)
     code = str(mode).upper()
     if code == "N1":
-        return neutralize_n1(frame, industry, size)
+        return neutralize_n1(frame, industry, size, member=mask)
     if code == "N2":
         if industry_strength is None:
             raise ValueError("N2 requires an industry_strength panel (e.g. F_IND_MOM).")
-        base = cs_z(neutralize_n1(frame, None, size))
+        base = cs_z(neutralize_n1(frame, None, size, member=mask), mask)
         strength = industry_strength if isinstance(industry_strength, pd.DataFrame) else pd.DataFrame(industry_strength)
         strength = strength.reindex(index=frame.index, columns=frame.columns).astype(np.float64)
-        tilt = cs_z(strength)
+        if mask_frame is not None:
+            strength = strength.where(mask_frame)
+        tilt = cs_z(strength, mask)
         weight = float(tilt_weight)
         out = (1.0 - weight) * base + weight * tilt
-        return out.where(np.isfinite(base) & np.isfinite(tilt))
+        out = out.where(np.isfinite(base) & np.isfinite(tilt))
+        if mask_frame is not None:
+            out = out.where(mask_frame)
+        return out
     raise ValueError(f"Unsupported neutralization mode: {mode!r}")
 
 
@@ -577,7 +650,7 @@ def f_np_accel(data: Any, *, _v: _View | None = None, _fin: _FinSnapshot | None 
     with np.errstate(invalid="ignore"):
         out = np.where(fresh & np.isfinite(a["yoyni"]) & np.isfinite(a["yoyni_prev"]),
                        a["yoyni"] - a["yoyni_prev"], np.nan)
-    return _frame(out, v)
+    return _mask_member(_frame(out, v), v)
 
 
 def f_roe_delta(data: Any, *, _v: _View | None = None, _fin: _FinSnapshot | None = None) -> pd.DataFrame:
@@ -588,7 +661,7 @@ def f_roe_delta(data: Any, *, _v: _View | None = None, _fin: _FinSnapshot | None
     with np.errstate(invalid="ignore"):
         out = np.where(fresh & np.isfinite(a["roe"]) & np.isfinite(a["roe_yago"]),
                        a["roe"] - a["roe_yago"], np.nan)
-    return _frame(out, v)
+    return _mask_member(_frame(out, v), v)
 
 
 def f_rev_cfo(data: Any, *, _v: _View | None = None, _fin: _FinSnapshot | None = None) -> pd.DataFrame:
@@ -603,10 +676,10 @@ def f_rev_cfo(data: Any, *, _v: _View | None = None, _fin: _FinSnapshot | None =
     with np.errstate(invalid="ignore", divide="ignore"):
         quality = np.where(fresh_cash & np.isfinite(a["cfo"]) & np.isfinite(a["eps"]) & np.isfinite(a["bps"]),
                            (a["cfo"] - a["eps"]) / np.maximum(np.abs(a["bps"]), 1.0), np.nan)
-    z_rev = cs_z(_frame(rev_accel, v))
-    z_cash = cs_z(_frame(quality, v))
+    z_rev = cs_z(_frame(rev_accel, v), v.member)
+    z_cash = cs_z(_frame(quality, v), v.member)
     out = 0.5 * z_rev + 0.5 * z_cash
-    return out.where(np.isfinite(z_rev) & np.isfinite(z_cash))
+    return _mask_member(out.where(np.isfinite(z_rev) & np.isfinite(z_cash)), v)
 
 
 def compute_hard_filter(data: Any, *, staleness_days: float = FIN_STALENESS_DAYS,
@@ -740,10 +813,11 @@ def _perturb_panel_after(panel: Any, cutoff_index: int, *, seed: int = 20261223)
             out_rows = []
             for row in rows or []:
                 item = dict(row)
-                known = int(item.get("knownAt") or 0)
+                known = _to_ms(item.get("knownAt")) or 0
                 if known > cutoff_ms:
                     item["value"] = float(rng.normal(0.0, 10.0)) * max(1.0, abs(float(item.get("value") or 0.0)))
-                    item["periodEnd"] = int(item.get("periodEnd") or cutoff_ms) + int(rng.integers(1, 400)) * DAY_MS
+                    end = _to_ms(item.get("periodEnd")) or cutoff_ms
+                    item["periodEnd"] = end + int(rng.integers(1, 400)) * DAY_MS
                     item["knownAt"] = known + int(rng.integers(1, 400)) * DAY_MS
                 out_rows.append(item)
             # Add a fake future announcement row as well.

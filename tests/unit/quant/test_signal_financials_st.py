@@ -102,6 +102,7 @@ def _make_fin_panel(*, n_days: int = 320, n_cols: int = 12) -> SignalPanel:
                      "start": str(dates[0].date()), "end": str(dates[-1].date())},
     }
     panel = SignalPanel.from_bars(bars, info, adjustment="raw")
+    panel.shares = np.tile(np.linspace(1e8, 5e8, n_cols), (n_days, 1))
     panel.industry = pd.DataFrame(
         np.tile(np.array(industries * ((n_cols + 2) // 3))[:n_cols], (n_days, 1)),
         index=dates, columns=cols,
@@ -346,6 +347,176 @@ def test_parse_financials_and_st_extra_drop_missing_known_at_and_keep_causality(
     assert bool(st.iloc[1]["B"]) is True and bool(st.iloc[2]["B"]) is True
     assert bool(st.iloc[3]["B"]) is False
     assert pd.isna(st.iloc[3]["A"])
+
+
+def test_from_bars_forwards_financials_and_st_and_truncate_handles_known_at_variants():
+    bars, info = _make_bars_and_info(n_days=20, cols=["S00", "S01"], timeframe="1d")
+    panel = SignalPanel.from_bars(
+        bars, info,
+        financials={"S00": [{"metric": "em:YOYNI", "periodEnd": 1, "periodKind": "FY", "value": 1.0,
+                             "knownAt": int(bars["closeAt"].iloc[0])}]},
+        st=pd.DataFrame(False, index=pd.to_datetime(sorted(bars["label"].unique()), unit="ms", utc=True),
+                        columns=["S00", "S01"], dtype="boolean"),
+    )
+    assert panel.financials is not None and panel.financials["S00"][0]["value"] == 1.0
+    assert panel.st is not None and panel.st.shape == panel.shape
+
+    # truncate: drop missing knownAt, accept nanosecond knownAt strings, drop rows after cutoff.
+    base = _make_fin_panel(n_days=30, n_cols=2)
+    cut = 12
+    cutoff_ms = int(base.close_times[cut - 1])
+    base.financials["S00"] = [
+        {"metric": "em:YOYNI", "periodEnd": 1, "periodKind": "FY", "value": 1.0},  # missing knownAt -> drop
+        {"metric": "em:YOYNI", "periodEnd": 1, "periodKind": "FY", "value": 2.0,
+         "knownAt": _ns_str(cutoff_ms - 1)},  # ns string before cutoff -> keep
+        {"metric": "em:YOYNI", "periodEnd": 1, "periodKind": "FY", "value": 3.0,
+         "knownAt": _ns_str(cutoff_ms + 1)},  # ns string after cutoff -> drop
+    ]
+    trunc = base.truncate(cut)
+    assert [row["value"] for row in trunc.financials["S00"]] == [2.0]
+    assert all(LIB._to_ms(row["knownAt"]) <= cutoff_ms for row in trunc.financials["S00"])
+
+
+def test_parse_st_extra_xshg_timezone_and_future_date_gate():
+    from modules.market.backend import calendars
+    from modules.market.backend.common import ns_of_date
+
+    day_texts = ["2024-01-02", "2024-01-03", "2024-01-04"]
+    days = np.asarray(day_texts, dtype="datetime64[D]")
+    local_midnights = calendars.local_midnight("XSHG", days)
+    session_closes = calendars.session_closes("XSHG", days)
+    dates = pd.to_datetime(local_midnights, unit="ns", utc=True)
+    close_times = session_closes // 1_000_000
+    info = {"instruments": [{"instrumentId": f"i{i}", "column": col}
+                            for i, col in enumerate(["LOCAL", "UTC", "CLOSE", "FUTURE"])]}
+    day_ns = int(local_midnights[1])
+    extra = {
+        "byInstrument": {
+            "i0": [{"date": str(day_ns), "isST": True, "knownAt": str(day_ns)}],
+            "i1": [{"date": str(ns_of_date("2024-01-03")), "isST": True, "knownAt": str(ns_of_date("2024-01-03"))}],
+            "i2": [{"date": str(int(session_closes[1])), "isST": True, "knownAt": str(int(session_closes[1]))}],
+            "i3": [{"date": str(int(local_midnights[2])), "isST": True, "knownAt": str(int(local_midnights[2]))}],
+        },
+        "items": [],
+    }
+    st = parse_st_extra(extra, dates, ["LOCAL", "UTC", "CLOSE", "FUTURE"], info, close_times=close_times)
+    assert st is not None
+    # All three same-day date conventions must be visible on 2024-01-03 (row 1), not one day later.
+    for col in ("LOCAL", "UTC", "CLOSE"):
+        assert pd.isna(st.iloc[0][col])
+        assert bool(st.iloc[1][col]) is True
+        assert bool(st.iloc[2][col]) is True
+    # Future observation date (2024-01-04) must not leak back to 2024-01-03.
+    assert pd.isna(st.iloc[0]["FUTURE"]) and pd.isna(st.iloc[1]["FUTURE"])
+    assert bool(st.iloc[2]["FUTURE"]) is True
+
+
+def test_dynamic_member_mask_filters_cross_sections_and_preserves_own_history():
+    panel = _make_fin_panel()
+    # S11 joins the pool late (future inclusion); S10 leaves at row 300.
+    panel.member[:250, 11] = False
+    panel.member[250:, 11] = True
+    panel.member[300:, 10] = False
+    bundle = LIB.compute_factor_bundle(panel)
+    factors = bundle["factors"]
+    for name in LIB.FACTOR_NAMES:
+        arr = factors[name].to_numpy(dtype=float)
+        assert np.isnan(arr[:250, 11]).all(), f"{name} must be NaN before S11 joins"
+        # Own rolling history is kept, so the new member has finite scores right after joining.
+        assert np.isfinite(arr[260, 11]), f"{name} should be finite after S11 joins"
+        assert np.isnan(arr[300:, 10]).all(), f"{name} must be NaN after S10 leaves"
+
+    # Perturbing a non-member's prices/amounts on day t must not move any member's factor on day t.
+    baseline = {name: factors[name].to_numpy(dtype=float).copy() for name in LIB.FACTOR_NAMES}
+    keys = ("open", "high", "low", "close", "volume", "turnover", "raw_open", "raw_high", "raw_low",
+            "raw_close", "raw_volume")
+    for label, row_slice, col_idx in (("pre-join", slice(0, 250), 11), ("post-leave", slice(300, None), 10)):
+        changed = copy.deepcopy(panel)
+        for key in keys:
+            arr = changed.fields[key]
+            arr[row_slice, col_idx] *= 7.0
+            arr[row_slice, col_idx] += 50.0
+        changed._derived = {}
+        changed._cache = {}
+        perturbed = LIB.compute_factor_bundle(changed)["factors"]
+        for name in LIB.FACTOR_NAMES:
+            a = baseline[name]
+            b = perturbed[name].to_numpy(dtype=float)
+            # Non-member cells remain NaN regardless of their perturbed prices/amounts.
+            assert np.isnan(b[row_slice, col_idx]).all(), f"{name} ({label}) non-member output must be NaN"
+            mask = panel.member[row_slice].copy()
+            mask[:, col_idx] = False  # the perturbed non-member cell is excluded from its own row comparison
+            assert np.array_equal(a[row_slice][mask], b[row_slice][mask], equal_nan=True), \
+                f"{name} ({label}) leaked non-member data"
+
+    # N1/N2 with non-empty shares/size and member masking.
+    assert panel.shares is not None
+    raw = factors["F_OVN_INTRA"]
+    n1 = LIB.apply_neutralization(raw, "N1", industry=panel.industry, size=panel.shares, member=panel.member)
+    n2 = LIB.apply_neutralization(raw, "N2", industry=panel.industry, size=panel.shares,
+                                  industry_strength=factors["F_IND_MOM"], member=panel.member)
+    assert np.isnan(n1.to_numpy()[:250, 11]).all() and np.isnan(n2.to_numpy()[:250, 11]).all()
+    assert np.isfinite(n1.to_numpy()[260, 11]) and np.isfinite(n2.to_numpy()[260, 11])
+    assert not np.allclose(n1.to_numpy()[260], n2.to_numpy()[260], equal_nan=True)
+    # Direct cs_z also honours member mask.
+    z = LIB.cs_z(raw, member=panel.member)
+    assert np.isnan(z.to_numpy()[:250, 11]).all()
+    # N1 residuals should be orthogonal to industry dummies and log size on member rows.
+    row = 280
+    vals = n1.to_numpy()[row]
+    valid = panel.member[row] & np.isfinite(vals)
+    for label in set(panel.industry.iloc[row].to_numpy()[valid]):
+        members = valid & (panel.industry.iloc[row].to_numpy() == label)
+        assert abs(float(np.mean(vals[members]))) < 1e-10
+    log_size = np.log(panel.shares[row][valid])
+    assert abs(float(np.corrcoef(vals[valid], log_size)[0, 1])) < 1e-10
+
+
+def test_legacy_cn_st_fallback_is_readonly_and_research_st_wins(tmp_path: Path):
+    from modules.market.backend import calendars
+    from tests.unit.test_quant_freeze_repair import LocalMarket
+
+    market = LocalMarket(tmp_path / "market")
+    inst = market.listing(46, venueId="CN", symbol="000046.SZ", displaySymbol="000046.SZ",
+                          calendarId="XSHG", currency="CNY", listedFrom="1")
+    legacy_dir = market.market.root / "cn-st"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_dir / "000046.SZ.json").write_text(json.dumps({
+        "spans": [{"from": "2023-05-01", "until": "2024-01-10"}],
+        "st": [{"from": "2023-05-05", "until": "2023-12-27"}],
+    }), encoding="utf-8")
+
+    async def scenario():
+        try:
+            record = market.market.identity.record(inst.instrumentId)
+            page = await market.market.research.read({
+                "kind": "st", "instruments": [record], "fill": False,
+                "asOf": str(int(pd.Timestamp("2024-01-01", tz="UTC").value)),
+            })
+            cols = page["columns"]
+            rows = dict(zip(cols["date"], cols["isST"], strict=True))
+            local = lambda day: str(int(calendars.local_midnight(
+                "XSHG", np.asarray([np.datetime64(day, "D")]))[0]))
+            assert rows[local("2023-05-04")] is False
+            assert rows[local("2023-05-05")] is True
+            assert rows[local("2023-12-27")] is True
+            assert rows[local("2023-12-28")] is False
+            assert page["coverage"][0]["source"]["sourceId"] == "legacy_cn_st"
+            assert not (market.market.root / "research" / "st" / f"{inst.instrumentId}.json").exists()
+            # Cache hit returns same read-only document; research/st/ takes precedence when present.
+            first = market.market.research.stored(inst.instrumentId, "st")
+            second = market.market.research.stored(inst.instrumentId, "st")
+            assert first is second and first["source"] == "legacy_cn_st"
+            market.market.research.documents["st"].write(inst.instrumentId, {
+                "source": "local", "revision": 1,
+                "rows": [{"date": local("2023-05-05"), "isST": False, "knownAt": local("2023-05-05")}],
+            })
+            real = market.market.research.stored(inst.instrumentId, "st")
+            assert real["source"] == "local" and len(real["rows"]) == 1
+        finally:
+            await market.market.close()
+
+    asyncio.run(scenario())
 
 
 def test_all_factors_hard_filter_boundaries_and_neutralization_variants():

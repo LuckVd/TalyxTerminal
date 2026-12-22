@@ -21,8 +21,11 @@ import asyncio
 import json
 import re
 import threading
+from datetime import date, timedelta
 from typing import Any
 
+import numpy as np
+from talyx_sdk.atomic import read_text_shared
 from talyx_sdk.i18n import t
 
 from .common import DAY_NS, MarketError, now_ns, ns_of_date
@@ -150,6 +153,8 @@ class Research:
         self.on_financials_commit = None
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._suspension_lock = threading.Lock()
+        self._legacy_st_cache: dict[Any, tuple[int, dict | None]] = {}
+        self._legacy_st_lock = threading.Lock()
 
     # ── sources and storage ─────────────────────────────────────────────────
 
@@ -158,7 +163,109 @@ class Research:
         return ranked[0][0] if ranked else None
 
     def stored(self, instrument_id: str, kind: str) -> dict | None:
-        return self.documents[kind].read(instrument_id)
+        doc = self.documents[kind].read(instrument_id)
+        if doc is None and kind == "st":
+            doc = self._legacy_cn_st(instrument_id)
+        return doc
+
+    def _legacy_cn_st_path(self, instrument_id: str):
+        """Locate the pre-v0.3.90 ``cn-st/<SYMBOL>.json`` file for an instrument without touching disk."""
+        root = getattr(self.market, "root", None)
+        if root is None:
+            return None
+        legacy_root = root / "cn-st"
+        if not legacy_root.is_dir():
+            return None
+        candidates: list[str] = []
+        record = self.market.identity.record(instrument_id)
+        if record:
+            for key in ("symbol", "displaySymbol", "code"):
+                value = record.get(key)
+                if isinstance(value, str) and value:
+                    candidates.append(value)
+            for value in record.get("inputs") or []:
+                if isinstance(value, str) and value:
+                    candidates.append(value)
+        for symbol in dict.fromkeys(candidates):
+            if "/" in symbol or "\\" in symbol or ".." in symbol:
+                continue
+            path = legacy_root / f"{symbol}.json"
+            if path.is_file():
+                return path
+        try:
+            codes = self.market.identity.codes(instrument_id)
+        except Exception:  # noqa: BLE001
+            codes = []
+        for row in codes:
+            symbol = row.get("code") if isinstance(row, dict) else None
+            if not isinstance(symbol, str) or not symbol or "/" in symbol or "\\" in symbol or ".." in symbol:
+                continue
+            path = legacy_root / f"{symbol}.json"
+            if path.is_file():
+                return path
+        return None
+
+    @staticmethod
+    def _expand_legacy_cn_st(raw: Any, mtime_ns: int) -> dict | None:
+        """Expand legacy ``spans``/``st`` intervals into baostock-shaped daily ST rows (read-only)."""
+        if not isinstance(raw, dict):
+            return None
+        from . import calendars
+
+        def parse_range(row: Any):
+            if not isinstance(row, dict):
+                return None
+            try:
+                start = date.fromisoformat(str(row.get("from"))[:10])
+                until = date.fromisoformat(str(row.get("until"))[:10])
+            except (TypeError, ValueError):
+                return None
+            return (start, until) if until >= start else None
+
+        span_ranges = [item for item in (parse_range(row) for row in (raw.get("spans") or [])) if item]
+        st_ranges = [item for item in (parse_range(row) for row in (raw.get("st") or [])) if item]
+        if not span_ranges and st_ranges:
+            span_ranges = [(min(start for start, _ in st_ranges), max(until for _, until in st_ranges))]
+        day_texts: list[str] = []
+        for start, until in span_ranges:
+            cursor = start
+            while cursor <= until:
+                chunk_end = min(until, cursor + timedelta(days=3500))
+                sessions = calendars.sessions("XSHG", cursor, chunk_end)["sessions"]
+                day_texts.extend(item["date"] for item in sessions)
+                cursor = chunk_end + timedelta(days=1)
+        day_texts = sorted(set(day_texts))
+        rows: list[dict[str, Any]] = []
+        if day_texts:
+            days_arr = np.asarray(day_texts, dtype="datetime64[D]")
+            midnights = calendars.local_midnight("XSHG", days_arr)
+            for day_text, midnight in zip(day_texts, midnights, strict=True):
+                day = date.fromisoformat(day_text)
+                is_st = any(start <= day <= until for start, until in st_ranges)
+                stamp = str(int(midnight))
+                rows.append({"date": stamp, "isST": bool(is_st), "knownAt": stamp})
+        return {"source": "legacy_cn_st", "fetchedAt": str(int(mtime_ns)), "revision": 1, "rows": rows}
+
+    def _legacy_cn_st(self, instrument_id: str) -> dict | None:
+        path = self._legacy_cn_st_path(instrument_id)
+        if path is None:
+            return None
+        try:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            return None
+        with self._legacy_st_lock:
+            cached = self._legacy_st_cache.get(path)
+            if cached is not None and cached[0] == mtime:
+                return cached[1]
+        try:
+            raw = json.loads(read_text_shared(path, encoding="utf-8"))
+            doc = self._expand_legacy_cn_st(raw, mtime)
+        except (OSError, ValueError):
+            doc = None
+        with self._legacy_st_lock:
+            self._legacy_st_cache[path] = (mtime, doc)
+        return doc
 
     def write_financials(self, instrument_id: str, document: dict) -> None:
         """Synchronously write a financials document and notify ``on_financials_commit``."""

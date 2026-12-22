@@ -376,7 +376,7 @@ def parse_st_extra(
                 continue
             idx = int(prefix_best[int(pos[t])])
             _known, date_ms, flag = entries[idx]
-            if date_ms <= int(day_end_ms[t]):
+            if date_ms <= int(max(bar_ms[t], day_end_ms[t])):
                 grid[t, c_idx] = flag
                 any_filled = True
     if not any_filled:
@@ -662,6 +662,8 @@ class SignalPanel:
             info=info,
             industry=industry,
             shares=shares,
+            financials=financials,
+            st=st,
             library=library,
             open_times=open_times,
             close_times=close_times,
@@ -1149,10 +1151,17 @@ class SignalPanel:
         panel.library = {k: v[:cut] for k, v in self.library.items()}
         panel.industry = None if self.industry is None else self.industry.iloc[:cut]
         panel.shares = None if self.shares is None else self.shares[:cut]
-        panel.financials = None if self.financials is None else {
-            col: [dict(row) for row in rows if int(row.get("knownAt") or 0) <= cutoff_ms]
-            for col, rows in self.financials.items()
-        }
+        if self.financials is None:
+            panel.financials = None
+        else:
+            panel.financials = {}
+            for col, rows in self.financials.items():
+                kept = []
+                for row in rows:
+                    known = _parse_optional_ms(row.get("knownAt"))
+                    if known is not None and int(known) <= cutoff_ms:
+                        kept.append(dict(row))
+                panel.financials[col] = kept
         panel.st = None if self.st is None else self.st.iloc[:cut].copy()
         panel._derived = {}
         panel._cache = {}

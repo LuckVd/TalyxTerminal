@@ -764,6 +764,10 @@ class SignalCodeData:
     def industry(self) -> pd.DataFrame | None: return self._panel.industry
     @property
     def close_times(self) -> np.ndarray: return self._panel.close_times.copy()
+    @property
+    def member(self) -> pd.DataFrame:
+        """Point-in-time panel membership mask per date/column (read-only view)."""
+        return pd.DataFrame(self._panel.member, index=self._panel.dates, columns=self._panel.columns)
 
     @property
     def financials(self) -> dict[str, list[dict[str, Any]]]:
