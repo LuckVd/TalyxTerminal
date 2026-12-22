@@ -6,8 +6,10 @@
 
 - 采集脚本：[`scripts/market_daily_update.py`](<../scripts/market_daily_update.py>)，直接调 Host MCP（`http://127.0.0.1:8000/mcp/workspaces/8b39c0ed-…`），`market_fetch` 发起 + `platform_tasks_get` 轮询。fetch 幂等只补缺失，重复跑安全。
 - 定时器（用户级 systemd，`~/.config/systemd/user/`，linger 已开）：
-  - `talyx-market-daily.timer`：**周一~周五 18:30**（踩 Baostock 日K 17:30 / 复权因子 18:00 入库之后）。范围 = 中证500 全历史成员 1273 + 沪深300 全历史成员 668 + ETF（510300/159915），bars 1d + actions，窗口近 15 天。约 3.9k 请求 / ~130 分钟。
-  - `talyx-market-weekly.timer`：**周六 10:00**，ALL.SH 全部A股成员（5567）bars 1d + actions 自 2018-01-01。约 11k 请求 / ~6 小时。
+  - `talyx-market-daily.timer` 每周一至周五 18:30 更新中证 500 当前成员及 ETF（510300、159915）近 15 天的日线和公司行动。脚本限时 7 小时。
+  - `talyx-market-maintenance.timer` 周六 04:30 复核中证 500 公司行动并补股本。脚本限时 10 小时。
+  - `talyx-market-weekly.timer` 周六 16:00 补齐 ALL.SH 自 2018 年以来的日线和公司行动。脚本限时 16 小时。
+  - 四项服务均为串行执行，锁等待上限 30 分钟，超时退出 75。系统限时比脚本多 1 小时。脚本等待超时后，先确认服务端任务已结束再补跑。仍有失败条目时批次返回失败。
   - `talyx-market-us-weekly.timer`：**周日 10:00**，美股（yfinance，本地已存储的 US 标的，当前 425 个）bars 1d + actions 近 15 天。无配额约束；标的清单从 `data/store/modules/market/series/` 目录列出再经 `market_instruments_get` 过滤 US（注意该接口 MCP 分页每页约 30 条，脚本已跟随 nextCursor）。
 - 日志：[`output/logs/market-update.log`](<../output/logs/market-update.log>)；flock 防重叠；退出码非 0 = 有失败（systemd journal 可查）。
 - 管理命令（脚本环境要 `export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus`）：

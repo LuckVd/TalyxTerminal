@@ -1,11 +1,11 @@
 #!/usr/bin/env python
 """Market data refresh driven by systemd user timers (no LLM involved).
 
-daily       : active pool — CSI500 + CSI300 current members and the ETF list — incremental bars 1d
+daily       : active pool — CSI500 current members and the ETF list — incremental bars 1d
               plus actions over the recent 15-day buffer. Market fills only what is missing and its
               jobs skip the duplicate bars-triggered actions fill when an explicit actions item is
               present, so each stock still makes one bars query, strictly serially.
-shares      : active pool — CSI500 + CSI300 current members' missing total shares documents.
+shares      : active pool — CSI500 current members' missing total shares documents.
 maintenance : weekly / index-rebalance maintenance — active pool full actions review (from
               2018-01-01) plus missing total shares for index members.
 weekly      : whole A-share universe (ALL.SH members) bars 1d + actions from 2018-01-01.
@@ -41,10 +41,10 @@ DATA = [{"kind": "bars", "timeframe": "1d"}, {"kind": "actions"}]
 FULL_ACTIONS_START = "2018-01-01"
 POLL_SECONDS = 20
 # Nightly active-pool update (CSI 500 + 2 ETFs, strictly serial on Baostock).
-# Real-world Baostock latency + adjust_factor/dividend queries take ~2-2.7h; give 3h budget inside systemd's 4h cap.
-DAILY_DEADLINE = 3 * 3600
-MAINTENANCE_DEADLINE = 3 * 3600
-WEEKLY_DEADLINE = 9 * 3600
+# Real-world Baostock latency + adjust_factor/dividend queries take ~2-2.7h; leave margin for slow responses and ETF updates.
+DAILY_DEADLINE = 7 * 3600
+MAINTENANCE_DEADLINE = 10 * 3600
+WEEKLY_DEADLINE = 16 * 3600
 US_DEADLINE = 4 * 3600
 TAIL_RETRY_MAX_ROUNDS = 2
 TAIL_RETRY_MAX_SYMBOLS = 30
@@ -99,7 +99,7 @@ def _extract_transient_failed_symbols(body: dict) -> list[str]:
         if not isinstance(entry, dict):
             continue
         code = ((entry.get("problem") or {}).get("code") or "").strip()
-        if code and code not in TRANSIENT_FAILURE_CODES:
+        if code not in TRANSIENT_FAILURE_CODES:
             continue
         target = str(entry.get("target") or "").strip()
         if target and target not in seen:
@@ -142,6 +142,8 @@ async def fetch_and_wait(session, name: str, request: dict, deadline_seconds: fl
                 }
             if failures > 0 and retry_tail and request.get("data"):
                 retry_symbols = _extract_transient_failed_symbols(body)
+                all_transient = sum(int(v) for k, v in counts.items()
+                                    if k in TRANSIENT_FAILURE_CODES) == failures
                 for attempt in range(1, TAIL_RETRY_MAX_ROUNDS + 1):
                     if not retry_symbols or len(retry_symbols) > TAIL_RETRY_MAX_SYMBOLS:
                         break
@@ -162,19 +164,29 @@ async def fetch_and_wait(session, name: str, request: dict, deadline_seconds: fl
                         session, f"{name} retry#{attempt}", retry_req,
                         remaining - TAIL_RETRY_WAIT_SECONDS, retry_state, retry_tail=False,
                     )
-                    if not retry_done:
-                        break
+                    if retry_state.get("timed_out"):
+                        if state is not None:
+                            state["timed_out"] = True
+                        return False
+                    if not retry_done and not retry_state.get("rawBody"):
+                        return False
                     retry_failures = int((retry_state.get("stats") or {}).get("failures") or 0)
-                    if retry_failures == 0:
+                    if retry_failures == 0 and retry_done:
                         log(f"{name} tail-retry round={attempt} recovered all {len(retry_symbols)} symbol(s)")
-                        if state is not None and "stats" in state:
+                        if all_transient:
+                            failures = 0
+                        if failures == 0 and state is not None and "stats" in state:
                             state["stats"]["failures"] = 0
                             state["stats"]["tailRecovered"] = len(retry_symbols)
                         break
-                    retry_symbols = _extract_transient_failed_symbols(retry_state.get("rawBody") or {})
+                    retry_body = retry_state["rawBody"]
+                    retry_counts = retry_body.get("failureCounts") or {}
+                    all_transient &= sum(int(v) for k, v in retry_counts.items()
+                                         if k in TRANSIENT_FAILURE_CODES) == retry_failures
+                    retry_symbols = _extract_transient_failed_symbols(retry_body)
             if state is not None:
                 state["rawBody"] = body
-            return True
+            return failures == 0
         if state_name in ("failed", "cancelled") or status.get("error"):
             log(f"{name} {state_name} after {round(time.monotonic() - started)}s: "
                 f"{json.dumps(status.get('error') or status, ensure_ascii=False)[:300]}")
@@ -324,10 +336,16 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    lock_handle = open(LOCK, "w")
-    try:
-        fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        log("another update run holds the lock; exiting")
-        raise SystemExit(0) from None
+    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+    lock_handle = open(LOCK, "a")
+    wait_until = time.monotonic() + 1800
+    while True:
+        try:
+            fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= wait_until:
+                log("another update run holds the lock after 30 minutes; update failed")
+                raise SystemExit(75) from None
+            time.sleep(10)
     raise SystemExit(asyncio.run(main()))
