@@ -117,9 +117,19 @@ export function LiveDataPanel({
     setBusyUpdate(true);
     setActionError(null);
     try {
-      const plan = await panelCall<{ requests: FetchInput[] }>(ctx, "updates");
-      for (const req of plan.requests ?? []) {
-        await marketCall(ctx, "fetch", req);
+      const plan = await panelCall<{ requests: (FetchInput & { venue?: string; source?: string })[] }>(ctx, "updates");
+      const batchErrors: string[] = [];
+      for (const rawReq of plan.requests ?? []) {
+        const { venue: _v, source: _s, ...req } = rawReq;
+        try {
+          await marketCall(ctx, "fetch", req as FetchInput);
+        } catch (err) {
+          batchErrors.push(errorText(err));
+        }
+      }
+      if (batchErrors.length > 0) {
+        const unique = [...new Set(batchErrors)];
+        setActionError(unique.length === 1 ? unique[0]! : `${unique[0]} (+${unique.length - 1})`);
       }
       await refresh(false);
     } catch (err) {
@@ -149,10 +159,13 @@ export function LiveDataPanel({
       const rows = await readSeries(ctx, { dataset: ds.id });
       const names = Object.fromEntries(sources.map(s => [s.source.sourceId, t(s.source.name)]));
       const built = seriesOf(rows, library, names, new Set());
+      const titlePart = ds.kind === "derived_value" && ds.provider && ds.key
+        ? `${ds.provider}-${ds.key}-${ds.timeframe || ""}`
+        : `${ds.dataset}-${ds.kind}-${ds.timeframe || ""}`;
       setExportTarget({
-        title: `${ds.dataset}-${ds.kind}-${ds.timeframe || ""}`,
+        title: titlePart,
         series: built,
-        adjustable: ds.kind === "ohlcv" && ["CN", "US", "HK"].includes(ds.dataset),
+        adjustable: ds.kind === "ohlcv" && ["CN", "US", "HK", "TW"].includes(ds.dataset),
       });
     } catch (err) {
       setActionError(errorText(err));
@@ -211,7 +224,7 @@ export function LiveDataPanel({
         />
       )}
     </div>
-    {showImport && <ImportDialog onClose={() => setShowImport(false)} onImported={() => { setShowImport(false); void refresh(false); }} />}
+    {showImport && <ImportDialog onClose={() => setShowImport(false)} onImported={() => { void refresh(false); }} />}
     {exportTarget && <ExportDialog title={exportTarget.title} series={exportTarget.series} adjustable={exportTarget.adjustable} onClose={() => setExportTarget(null)} />}
   </>;
 }

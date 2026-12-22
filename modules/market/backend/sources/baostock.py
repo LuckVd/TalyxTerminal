@@ -423,6 +423,8 @@ class BaostockSource(Source):
             return await self._actions(code, start, end, target.instrument.get("instrumentId"))
         if kind != "bars" or timeframe not in _FREQUENCY:
             raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=self.id)
+        if price_basis != "last":
+            raise MarketError("unsupported", t("{Source} only provides last price bars", Source=self.descriptor["name"]), source_id=self.id)
         now = now_ns()
         stop = min(end, now)
         if timeframe == "1d":

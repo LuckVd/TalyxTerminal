@@ -1,13 +1,14 @@
 /* Per-frame feed event coalescing, indicator/comparison/drawing sync, and feed-flush dispatch for ChartBinding. */
 import type { ChartView } from "../engine/ChartView";
 import { IndicatorView } from "../engine/indicatorView";
+import type { PineLabelHit } from "../engine/pinePrimitives";
 import { ComparisonView } from "../engine/comparisonView";
 import { BRICK_CHART_TYPES } from "../engine/mainSeries";
 import { layerPanes } from "../engine/researchLayer";
 import { chartColorsWith, comparisonColor } from "../engine/theme";
 import type { PriceFormat } from "../engine/precision";
 import type { Drawing } from "../drawings/types";
-import { chartEntry, setAutoScale, type PanelUi } from "../store";
+import { chartEntry, effectiveCutoff, setAutoScale, type PanelUi } from "../store";
 import type { ChartDocument, ChartState } from "../wire";
 import { isDrawingVisibleOnTimeframe } from "./timeframes";
 import { keepsCenterOnTimeframe, visibleCenterTime } from "./timeframeCenter";
@@ -81,6 +82,17 @@ export class BindingSeriesManager {
 
   getIndicator(id: string) { return this.indicators.get(id); }
   getComparison(id: string) { return this.comparisons.get(id); }
+
+  /** Reverse z-order label hit test across all visible indicators on `paneIndex`. */
+  hitLabel(paneIndex: number, x: number, y: number): { indicatorId: string; hit: PineLabelHit } | null {
+    const entries = [...this.indicators.entries()];
+    for (let index = entries.length - 1; index >= 0; index--) {
+      const [indicatorId, entry] = entries[index];
+      const hit = entry.view.hitLabel(paneIndex, x, y);
+      if (hit) return { indicatorId, hit };
+    }
+    return null;
+  }
 
   /** Indicator views follow the document: panes laid out, then each instance kept, rebuilt when its look changed, or dropped. */
   syncIndicators(params: {
@@ -189,16 +201,23 @@ export class BindingSeriesManager {
     });
   }
 
-  /** The drawing group shown now, split by pane and filtered by per-timeframe visibility; hidden when toolbar hides all. */
+  /** The drawing group shown now, split by pane and filtered by per-timeframe visibility & replay cutoff; hidden when toolbar hides all. */
   showDrawings(view: ChartView | null, ui: PanelUi, visibleLayers: ChartDocument["layers"]): void {
-    const chart = chartEntry(this.chartId)?.chart;
+    const entry = chartEntry(this.chartId);
+    const chart = entry?.chart;
     if (!view || !chart) return;
     const timeframe = chart.document.series.timeframe;
+    const cutoff = effectiveCutoff(entry);
     const drawings: Drawing[] = ui.drawingsHidden
       ? []
-      : (chart.document.drawings[chart.drawingGroup] ?? []).filter(item => isDrawingVisibleOnTimeframe(item.visibility, timeframe));
+      : (chart.document.drawings[chart.drawingGroup] ?? []).filter(item => {
+          if (!isDrawingVisibleOnTimeframe(item.visibility, timeframe)) return false;
+          if (cutoff !== null && item.points.length > 0 && item.points.every(p => p.time > cutoff)) return false;
+          return true;
+        });
     layerPanes(chart.document.panes, visibleLayers).forEach((pane, index) => {
-      view.layer(index)?.show(drawings.filter(drawing => drawing.paneId === pane.id), null);
+      // Omit the second argument so DrawingLayer keeps any active making/drag preview intact across live ticks and sync pushes.
+      view.layer(index)?.show(drawings.filter(drawing => drawing.paneId === pane.id));
     });
   }
 }
@@ -213,6 +232,7 @@ export interface FeedFlushHost {
   barsTimeframe: string;
   barsInstrument: string;
   barsBrick: boolean;
+  partialSeriesId?: string;
   backfilling: boolean;
   readonly keepCenterAt: number | null;
   setKeepCenter?(time: number | null): void;
@@ -224,18 +244,24 @@ export interface FeedFlushHost {
   build(resetAfterBuild?: boolean): void;
   format(): PriceFormat;
   reloadCalendarAnchored(document: ChartDocument, lastBarTime: number): void;
+  ensureFutureCoverage?(lastBarTime?: number): void;
   syncIndicators(all: boolean): void;
   syncComparisons(): void;
   syncResearch(force?: boolean): void;
   syncEventMarks(reload: boolean): void;
+  showDrawings?(): void;
   showFocus(): void;
   resendView(): void;
   onBarsReplaced(): void;
+  updateAwayFromLatest?(): void;
+  clearLabelHover?(): void;
 }
 
 /** Apply one coalesced frame of document + feed events to ChartView, indicators, comparisons, overlays, and order flow. */
 export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, document: ChartState | null): void {
   const { replace, bars, format, indicators, comparisons } = pending;
+  const drawingsChanged = [...indicators.values()].some(change => change.rebuild || change.drawings);
+  if (replace || drawingsChanged) host.clearLabelHover?.();
   const viewBefore = host.view;
   if (document) host.documentChanged(document);
   const feed = chartEntry(host.chartId).feed;
@@ -243,15 +269,24 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
     if (replace && host.document && host.futureFor === host.document.series.seriesId) host.build();
     return;
   }
+  const syncCalendarAfterReplace = () => {
+    if (!host.document || host.document.instrument.calendarId === "24_7" || !feed.bars.time.length) return;
+    const lastBarTime = feed.bars.time[feed.bars.time.length - 1];
+    if (host.calendarAnchoredAt === null) host.reloadCalendarAnchored(host.document, lastBarTime);
+    else host.ensureFutureCoverage?.(lastBarTime);
+  };
   if (replace && host.view !== viewBefore) {
     // documentChanged already rebuilt the view directly on the replaced feed.bars (including centerOn/resetView/indicators).
     const awaitingBackfill = host.keepCenterAt !== null
       && feed.bars.time.length > 0
-      && host.keepCenterAt < feed.bars.time[0]
-      && feed.hasMoreBefore
-      && !feed.limitReached;
+      && (
+        (host.keepCenterAt < feed.bars.time[0] && feed.hasMoreBefore)
+        || (host.keepCenterAt > feed.bars.time[feed.bars.time.length - 1] && feed.hasMoreAfter)
+      );
     if (!awaitingBackfill) host.backfilling = false;
+    syncCalendarAfterReplace();
     if (feed.bars.time.length > 0) host.onBarsReplaced();
+    host.updateAwayFromLatest?.();
     return;
   }
   if (replace && host.scaleStale()) {
@@ -268,12 +303,15 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
       host.barsInstrument = host.document?.series.instrumentId ?? "";
       host.barsBrick = host.document ? BRICK_CHART_TYPES.has(host.document.chartType) : false;
       const awaitingBackfill = host.keepCenterAt !== null
-        && host.keepCenterAt < feed.bars.time[0]
-        && feed.hasMoreBefore
-        && !feed.limitReached;
+        && (
+          (host.keepCenterAt < feed.bars.time[0] && feed.hasMoreBefore)
+          || (host.keepCenterAt > feed.bars.time[feed.bars.time.length - 1] && feed.hasMoreAfter)
+        );
       if (!awaitingBackfill) host.clearKeepCenter();
       host.onBarsReplaced();
+      host.updateAwayFromLatest?.();
     }
+    syncCalendarAfterReplace();
     return;
   }
   if (replace) {
@@ -281,7 +319,14 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
     // bar index; a series left with the old indexes is read at positions it no longer has).
     const hasBars = feed.bars.time.length > 0;
     const readyWindow = hasBars && !feed.partial;
-    const seriesChanged = readyWindow && host.barsSeries !== (host.document?.series.seriesId ?? "");
+    const docSeriesId = host.document?.series.seriesId ?? "";
+    const seriesChanged = readyWindow && host.barsSeries !== docSeriesId;
+    const preservedPartialInteraction = Boolean(
+      readyWindow && seriesChanged && host.partialSeriesId === docSeriesId && host.view.hasUserInteracted?.(),
+    );
+    if (hasBars && feed.partial && docSeriesId && host.barsSeries !== docSeriesId) {
+      host.partialSeriesId = docSeriesId;
+    }
     const brickNow = host.document ? BRICK_CHART_TYPES.has(host.document.chartType) : false;
     const brickChanged = readyWindow && host.barsBrick !== brickNow;
     const keepCenter = seriesChanged && !brickChanged && keepsCenterOnTimeframe(host.document, {
@@ -297,7 +342,7 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
     if (center !== null && readyWindow) {
       const earliest = feed.bars.time[0];
       const latest = feed.bars.time[feed.bars.time.length - 1];
-      if (center < earliest && feed.hasMoreBefore && !feed.limitReached && host.fetchOlder) {
+      if ((center < earliest && feed.hasMoreBefore || center > latest && feed.hasMoreAfter) && host.fetchOlder) {
         host.setKeepCenter?.(center);
         awaitingBackfill = true;
       } else {
@@ -306,20 +351,19 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
         host.clearKeepCenter();
       }
     }
-    if ((seriesChanged || brickChanged) && !centered && !awaitingBackfill) { host.view.resetView(false); setAutoScale(host.chartId, true); }
+    if ((seriesChanged || brickChanged) && !centered && !awaitingBackfill && !preservedPartialInteraction) { host.view.resetView(false); setAutoScale(host.chartId, true); }
     else if (centered) { setAutoScale(host.chartId, true); }
     if (readyWindow) {
-      host.barsSeries = host.document?.series.seriesId ?? "";
+      host.barsSeries = docSeriesId;
       host.barsTimeframe = host.document?.series.timeframe ?? "";
       host.barsInstrument = host.document?.series.instrumentId ?? "";
       host.barsBrick = brickNow;
+      host.partialSeriesId = "";
       if (!awaitingBackfill) host.clearKeepCenter();
     }
     host.backfilling = false;
     if (awaitingBackfill && center !== null) host.fetchOlder?.({ to: center });
-    if (host.document && host.document.instrument.calendarId !== "24_7" && host.calendarAnchoredAt === null && feed.bars.time.length) {
-      host.reloadCalendarAnchored(host.document, feed.bars.time[feed.bars.time.length - 1]);
-    }
+    syncCalendarAfterReplace();
     host.series.rebuildAllIndicators();
     host.series.resetAllComparisons();
     host.syncResearch(true);
@@ -327,8 +371,15 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
     host.showFocus();
     host.resendView();
     if (hasBars) host.onBarsReplaced();
+    host.updateAwayFromLatest?.();
   } else if (bars) {
     host.view.barsChanged();
+    if (feed.bars.time.length) host.ensureFutureCoverage?.(feed.bars.time[feed.bars.time.length - 1]);
+    if (effectiveCutoff(chartEntry(host.chartId)) !== null) {
+      host.syncEventMarks(true);
+      host.syncResearch(false);
+      host.showDrawings?.();
+    }
   }
   if (format && !replace) host.view.setFormat(host.format());
   // Price-pane plots show the symbol's format: a new one rebuilds them.

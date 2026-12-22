@@ -92,7 +92,7 @@ def _seed_market(local: LocalMarket, *, suspend_index: int | None = None) -> tup
     seeded_days = days[: session_index + 1]
     times = calendars.local_midnight("XSHG", np.array(seeded_days, dtype="datetime64[D]"))
     session_close = int(calendars.session_closes(
-        "XSHG", calendars.trading_day("XSHG", np.array([np.datetime64(SESSION_ISO, "D")])))[0])
+        "XSHG", np.array([np.datetime64(SESSION_ISO, "D")]))[0])
     listed_from = int(times[0])
     stocks = []
     for i in range(N_STOCKS):

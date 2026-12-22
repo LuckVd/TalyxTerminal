@@ -53,7 +53,7 @@ class IndicatorRequest(Model):
     name: Annotated[str, Field(min_length=1)]
     params: dict[str, Any] | None = None
     id: Annotated[str | None, Field(min_length=1)] = None
-    source: Literal["builtin", "user"] | None = None
+    source: Literal["builtin", "user", "derived"] | None = None
 
 
 class ColumnName(RootModel[str]):
@@ -151,6 +151,7 @@ class ChartChange(Model):
     )
     projection: dict[str, Any] | None = None
     name: Annotated[str | None, Field(min_length=1)] = None
+    source: Literal["builtin", "user", "derived"] | None = None
     params: dict[str, Any] | None = None
     paneId: Annotated[str | None, Field(min_length=1)] = None
     label: Annotated[str | None, Field(min_length=1)] = None
@@ -163,6 +164,7 @@ class ChartChange(Model):
     settings: dict[str, Any] | None = None
     visibility: dict[str, Any] | None = None
     locked: bool | None = None
+    sync: Literal["layout"] | None = None
     scale: Literal["same_percent", "new_left", "new_right"] | None = None
     color: Annotated[str | None, Field(min_length=1)] = None
 
@@ -206,7 +208,7 @@ class ChartRemove(Model):
 
 class CreateIndicator(Model):
     name: str
-    source: Literal["builtin", "user"] = "builtin"
+    source: Literal["builtin", "user", "derived"] = "builtin"
     params: dict[str, Any] = {}
 
 
@@ -270,6 +272,7 @@ class PanelSyncPatch(Model):
     crosshair: bool | None = None
     time: bool | None = None
     dateRange: bool | None = None
+    drawings: bool | None = None
 
 
 class ChartSlotId(RootModel[str]):
@@ -373,7 +376,8 @@ class ReplayInput(Model):
 class BackfillChart(Model):
     chartId: str
     to: str | None = Field(default=None, description="ISO-8601 date or time, instead of bars")
-    bars: int | None = Field(default=None, ge=1, le=30000)
+    bars: int | None = Field(default=None, ge=1, le=50000)
+    direction: Literal["backward", "forward"] = "backward"
 
 
 class TemplateSave(Model):
@@ -408,11 +412,19 @@ class ReadIndicatorInput(Model):
     )
     view: Literal["list", "one"]
     name: Annotated[str | None, Field(min_length=1)] = None
-    source: Literal["builtin", "user"] | None = None
+    source: Literal["builtin", "user", "derived"] | None = None
     query: str | None = None
     category: Annotated[str | None, Field(min_length=1)] = None
     includeSource: bool = False
     file: Annotated[str | None, Field(min_length=1)] = None
+    startChar: Annotated[int | None, Field(ge=0)] = None
+    """
+    Starting character offset into sourceCode when view=one with includeSource=true or file
+    """
+    maxChars: Annotated[int | None, Field(ge=1, le=20_000)] = None
+    """
+    Maximum sourceCode characters to return in one page (bounded by the 20,000-character response limit)
+    """
     cursor: str | None = None
     """
     nextCursor of the previous page

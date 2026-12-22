@@ -222,10 +222,10 @@ def test_archival_succeeds_under_ancestor_junction_and_blocks_inside_tree_juncti
                 migration.run_v03_archival_upgrade(data2, user2)
         finally:
             if inside_link.exists() or inside_link.is_symlink():
-                inside_link.rmdir() if inside_link.is_dir() else inside_link.unlink()
+                inside_link.unlink() if inside_link.is_symlink() else inside_link.rmdir()
     finally:
         if ancestor.exists() or ancestor.is_symlink():
-            ancestor.rmdir() if ancestor.is_dir() else ancestor.unlink()
+            ancestor.unlink() if ancestor.is_symlink() else ancestor.rmdir()
 
 
 def test_snapshot_sequences_skips_null_version_in_trigger_facts(tmp_path):

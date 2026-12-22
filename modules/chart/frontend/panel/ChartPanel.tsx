@@ -33,6 +33,7 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
   const current = useRef(layout);
   current.current = layout;
   const syncDispatch = useMemo(() => createLayoutSyncDispatcher(bindings, () => current.current.sync), [bindings]);
+  useEffect(() => () => syncDispatch.dispose(), [syncDispatch]);
   const shape = layout ? arrangement(layout.arrangement) : arrangement("1");
   const [menu, setMenu] = useState<ChartMenuAt | null>(null);
   // Bindings keep the events they were made with, so these read the layout through a ref.
@@ -45,6 +46,7 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
     crosshair: sync => syncDispatch.crosshair(chartId, sync),
     visibleRange: range => syncDispatch.visibleRange(chartId, range),
     timeClick: time => syncDispatch.timeClick(chartId, time),
+    syncDrawings: () => Boolean(current.current && current.current.charts.length > 1 && current.current.sync.drawings),
   }), [panelId, syncDispatch]);
   const activeChartId = layout?.active ?? "";
   const document = useStore(state => (activeChartId ? state.charts[activeChartId]?.chart?.document : undefined));
@@ -180,6 +182,6 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
       <RightRail ctx={ctx} panelId={panelId} />
     </div>
     <Overlays ctx={ctx} panelId={panelId} />
-    {menu && <ChartMenu ctx={ctx} panelId={panelId} at={menu} onClose={() => setMenu(null)} view={chartId => bindings.get(chartId)?.view ?? null} />}
+    <ChartMenu open={Boolean(menu)} ctx={ctx} panelId={panelId} at={menu} onClose={() => setMenu(null)} view={chartId => bindings.get(chartId)?.view ?? null} />
   </div>;
 }

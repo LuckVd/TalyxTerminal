@@ -94,29 +94,76 @@ export class BandFill implements ICustomSeriesPaneView<number, BandPoint, BandOp
       if (idx >= visTo) return bars[visTo - 1].x + (idx - (visTo - 1)) * spacing;
       return bars[idx].x;
     };
+    const maxStep = Math.max(1, data.conflationFactor ?? 1);
     target.useBitmapCoordinateSpace(({ context, horizontalPixelRatio: hr, verticalPixelRatio: vr }) => {
       const end = Math.min(bars.length - 1, visTo);
+      // Batch contiguous same-color segments into one polygon path so zoomed-out charts issue O(color-runs) fills instead of O(bars).
+      let runColor: string | null = null;
+      const runTopX: number[] = [];
+      const runTopY: number[] = [];
+      const runBotX: number[] = [];
+      const runBotY: number[] = [];
+      const flushRun = () => {
+        if (runColor === null || runTopX.length < 2) {
+          runColor = null;
+          runTopX.length = 0;
+          runTopY.length = 0;
+          runBotX.length = 0;
+          runBotY.length = 0;
+          return;
+        }
+        context.fillStyle = runColor;
+        context.beginPath();
+        context.moveTo(runTopX[0], runTopY[0]);
+        for (let i = 1; i < runTopX.length; i++) context.lineTo(runTopX[i], runTopY[i]);
+        for (let i = runBotX.length - 1; i >= 0; i--) context.lineTo(runBotX[i], runBotY[i]);
+        context.closePath();
+        context.fill();
+        runColor = null;
+        runTopX.length = 0;
+        runTopY.length = 0;
+        runBotX.length = 0;
+        runBotY.length = 0;
+      };
+      const pushSegment = (ax: number, aa: number, ab: number, bx: number, ba: number, bb: number, color: string) => {
+        const axp = ax * hr, bxp = bx * hr, aap = aa * vr, abp = ab * vr, bap = ba * vr, bbp = bb * vr;
+        const canContinue = runColor === color
+          && runTopX.length > 0
+          && runTopX[runTopX.length - 1] === axp
+          && runTopY[runTopY.length - 1] === aap
+          && runBotY[runBotY.length - 1] === abp;
+        if (!canContinue) {
+          flushRun();
+          runColor = color;
+          runTopX.push(axp, bxp);
+          runTopY.push(aap, bap);
+          runBotX.push(axp, bxp);
+          runBotY.push(abp, bbp);
+        } else {
+          runTopX.push(bxp);
+          runTopY.push(bap);
+          runBotX.push(bxp);
+          runBotY.push(bbp);
+        }
+      };
+
       if (!fillgaps) {
         // Default Pine behavior: break fill cleanly on any na/whitespace or non-adjacent logical index.
         const start = Math.max(1, visFrom);
         for (let index = start; index <= end; index++) {
           const first = bars[index - 1].originalData as Partial<BandPoint> | undefined;
           const second = bars[index].originalData as Partial<BandPoint> | undefined;
-          if (!first || !second || first.a === undefined || second.a === undefined) continue;
-          if (first.logical !== undefined && second.logical !== undefined && second.logical - first.logical !== 1) continue;
+          if (!first || !second || first.a === undefined || second.a === undefined) { flushRun(); continue; }
+          if (first.logical !== undefined && second.logical !== undefined) {
+            const delta = second.logical - first.logical;
+            if (delta < 1 || delta > maxStep) { flushRun(); continue; }
+          }
           const ax = xAt(index - 1), bx = xAt(index);
           const aa = toY(first.a), ab = toY(first.b!), ba = toY(second.a), bb = toY(second.b!);
-          if (aa === null || ab === null || ba === null || bb === null) continue;
-          context.fillStyle = second.fill!;
-          // Preserve a→a, b→b vertex order so crossings form clean bowties without overflowing rectangles.
-          context.beginPath();
-          context.moveTo(ax * hr, aa * vr);
-          context.lineTo(bx * hr, ba * vr);
-          context.lineTo(bx * hr, bb * vr);
-          context.lineTo(ax * hr, ab * vr);
-          context.closePath();
-          context.fill();
+          if (aa === null || ab === null || ba === null || bb === null) { flushRun(); continue; }
+          pushSegment(ax, aa, ab, bx, ba, bb, second.fill!);
         }
+        flushRun();
         return;
       }
       // fillgaps=true: bridge across na gaps using exact logical spacing (never reading stale bar.x).
@@ -136,18 +183,14 @@ export class BandFill implements ICustomSeriesPaneView<number, BandPoint, BandOp
             : xAt(prevIdx);
           const aa = toY(first.a!), ab = toY(first.b!), ba = toY(second.a), bb = toY(second.b!);
           if (aa !== null && ab !== null && ba !== null && bb !== null) {
-            context.fillStyle = second.fill!;
-            context.beginPath();
-            context.moveTo(ax * hr, aa * vr);
-            context.lineTo(bx * hr, ba * vr);
-            context.lineTo(bx * hr, bb * vr);
-            context.lineTo(ax * hr, ab * vr);
-            context.closePath();
-            context.fill();
+            pushSegment(ax, aa, ab, bx, ba, bb, second.fill!);
+          } else {
+            flushRun();
           }
         }
         prevIdx = index;
       }
+      flushRun();
     });
   }
 }
@@ -167,14 +210,36 @@ export class BarBackground implements ISeriesPrimitive<number> {
     if (!range) return;
     const spacing = scale.options().barSpacing;
     target.useMediaCoordinateSpace(({ context, mediaSize }) => {
+      const start = Math.max(0, Math.floor(range.from));
       const last = Math.min(this.count() - 1, Math.ceil(range.to));
-      for (let index = Math.max(0, Math.floor(range.from)); index <= last; index++) {
+      const half = spacing / 2;
+      let runColor: string | null = null;
+      let runLeft = 0;
+      let runRight = 0;
+      const flush = () => {
+        if (runColor !== null && runRight > runLeft) {
+          context.fillStyle = runColor;
+          context.fillRect(runLeft, 0, runRight - runLeft, mediaSize.height);
+        }
+        runColor = null;
+      };
+      for (let index = start; index <= last; index++) {
         const color = this.colorAt(index);
-        if (!color) continue;
+        if (!color) { flush(); continue; }
         const x = scale.logicalToCoordinate(index as Logical);
-        if (x === null) continue;
-        context.fillStyle = color; context.fillRect(x - spacing / 2, 0, spacing, mediaSize.height);
+        if (x === null) { flush(); continue; }
+        const left = x - half;
+        const right = x + half;
+        if (color === runColor && left <= runRight + 0.5) {
+          runRight = Math.max(runRight, right);
+        } else {
+          flush();
+          runColor = color;
+          runLeft = left;
+          runRight = right;
+        }
       }
+      flush();
     });
   }
 }
@@ -182,7 +247,8 @@ export class BarBackground implements ISeriesPrimitive<number> {
 // ── line / label / box / polyline / linefill / table ─────────────────────
 
 export interface PineLine { id: number; x1: number | null; y1: number | null; x2: number | null; y2: number | null; xloc: string; extend: string; color: string | null; style: string; width: number; force_overlay?: boolean }
-export interface PineLabel { id: number; x: number | null; y: number | null; text: string; xloc: string; yloc: string; color: string | null; style: string; textcolor: string | null; size: string; textalign: string; force_overlay?: boolean }
+export interface PineLabel { id: number; x: number | null; y: number | null; text: string; xloc: string; yloc: string; color: string | null; style: string; textcolor: string | null; size: string; textalign: string; tooltip?: string | null; force_overlay?: boolean }
+export interface PineLabelHit { label: PineLabel; tooltip: string; x: number; y: number; left: number; top: number; right: number; bottom: number }
 export interface PineBox { id: number; left: number | null; top: number | null; right: number | null; bottom: number | null; xloc: string; extend: string; border_color: string | null; border_width: number; border_style: string; bgcolor: string | null; text: string; text_color: string | null; text_halign: string; text_valign: string; force_overlay?: boolean }
 export interface PinePolyline { id: number; points: { index: number | null; time: number | null; price: number | null }[]; closed: boolean; xloc: string; line_color: string | null; fill_color: string | null; line_style: string; line_width: number; force_overlay?: boolean }
 export interface PineLinefill { id: number; color: string | null; line1_state: PineLine; line2_state: PineLine }
@@ -210,6 +276,7 @@ const DASH: Record<string, number[]> = { dashed: [6, 4], dotted: [1, 3] };
 export class PineDrawings implements ISeriesPrimitive<number> {
   private chart!: IChartApiBase<number>;
   private series!: ISeriesApi<SeriesType, number>;
+  private labelHits: PineLabelHit[] = [];
   requestUpdate: () => void = () => undefined;
   /** `behind`: Pine's `behind_chart` on the price pane, the drawings under the bars (tables stay on top). */
   constructor(
@@ -221,7 +288,16 @@ export class PineDrawings implements ISeriesPrimitive<number> {
     private readonly barIndexOffset: () => number = () => 0,
   ) {}
   attached(param: SeriesAttachedParameter<number>) { this.chart = param.chart; this.series = param.series as ISeriesApi<SeriesType, number>; this.requestUpdate = param.requestUpdate; }
-  replace(set: PineDrawingSet) { this.set = set; this.requestUpdate(); }
+  replace(set: PineDrawingSet) { this.set = set; this.labelHits = []; this.requestUpdate(); }
+
+  /** Hit-test rendered Pine labels with non-empty tooltips in reverse z-order (topmost label first). */
+  hitLabel(x: number, y: number): PineLabelHit | null {
+    for (let index = this.labelHits.length - 1; index >= 0; index--) {
+      const box = this.labelHits[index];
+      if (x >= box.left && x <= box.right && y >= box.top && y <= box.bottom) return box;
+    }
+    return null;
+  }
 
   private isLineTrimmed(line: PineLine): boolean {
     if (line.xloc === "bar_time" || line.extend === "right" || line.extend === "both") return false;
@@ -285,6 +361,7 @@ export class PineDrawings implements ISeriesPrimitive<number> {
 
   private draw(target: CanvasRenderingTarget2D) {
     target.useMediaCoordinateSpace(({ context, mediaSize }) => {
+      this.labelHits = [];
       if (!this.measure(mediaSize.height)) return;
       context.save();
       context.textBaseline = "middle";
@@ -434,6 +511,22 @@ export class PineDrawings implements ISeriesPrimitive<number> {
     context.fillStyle = text; context.textAlign = label.textalign === "left" ? "left" : label.textalign === "right" ? "right" : "center";
     const textX = context.textAlign === "left" ? left + 6 : context.textAlign === "right" ? left + boxWidth - 6 : left + boxWidth / 2;
     lines.forEach((line, row) => context.fillText(line, textX, top + 3 + (size + 3) * row + (size + 3) / 2));
+    const tip = typeof label.tooltip === "string" ? label.tooltip.trim() : "";
+    if (tip) {
+      const hasPointer = hasBg && Boolean(background) && direction !== 0 && style !== "center";
+      const hitTop = hasPointer ? Math.min(top, y) : top;
+      const hitBottom = hasPointer ? Math.max(top + boxHeight, y) : top + boxHeight;
+      this.labelHits.push({
+        label,
+        tooltip: tip,
+        x,
+        y,
+        left,
+        top: hitTop,
+        right: left + boxWidth,
+        bottom: hitBottom,
+      });
+    }
   }
 
   private barPrice(index: number, field: "high" | "low"): number | null {

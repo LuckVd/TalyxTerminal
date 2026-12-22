@@ -28,8 +28,14 @@ from talyx_sdk.atomic import write_atomic
 from talyx_sdk.i18n import t
 
 from vocabulary.identity import normalize_timeframe
-from vocabulary.instruments import MarketInstrument, market_data_series, ohlcv_series
+from vocabulary.instruments import (
+    MarketInstrument,
+    derived_value_series,
+    market_data_series,
+    ohlcv_series,
+)
 
+from . import derived
 from .common import DAY_NS, MarketError, now_ns, ns_of_date, problem_of
 from .data import SERIES_CAPABILITIES, _default_timeframe
 from .display import place_name
@@ -244,6 +250,7 @@ class Jobs:
         wanted["environment"] = value.get("environment", "production")
         if value.get("includePreviousShares"):
             wanted["includePreviousShares"] = True
+        wanted["billing"] = value.get("billing", "free")
         return hashlib.sha256(canonical(wanted).encode()).hexdigest()
 
     async def fetch(self, value: dict, *, workspace_id: str | None, progress=None) -> dict:
@@ -265,6 +272,8 @@ class Jobs:
         return self.result(job)
 
     def _estimate_initial_total(self, value: dict) -> int:
+        from .capabilities import parse_crypto_scope
+
         targets = value.get("targets") or []
         kinds = value.get("kinds") or []
         per_inst = max(1, len(kinds))
@@ -275,27 +284,34 @@ class Jobs:
                 mkt = str(target["market"])
                 inc_inactive = bool(target.get("includeInactive", False))
                 active_sql = "" if inc_inactive else " and active=1"
-                if mkt.lower() == "crypto":
-                    cnt = db.execute(
-                        f"select count(*) from instruments where kind='contract' and merged_into is null{active_sql}"
-                    ).fetchone()[0]
-                elif mkt.lower().startswith("crypto:"):
-                    parts = mkt.split(":")
-                    venue = parts[1] if len(parts) >= 2 else ""
-                    if len(parts) >= 3 and parts[2]:
-                        mt_list = ("swap", "perpetual") if parts[2] in ("swap", "perpetual") else (parts[2],)
+                is_crypto, venue, mt_list = parse_crypto_scope(mkt)
+                if is_crypto:
+                    if venue is not None:
+                        if mt_list:
+                            cnt = sum(
+                                1
+                                for (raw_rec,) in db.execute(
+                                    f"select record from instruments where market=? and merged_into is null{active_sql}",
+                                    (venue,),
+                                )
+                                if (json.loads(raw_rec).get("marketType") or "").lower() in mt_list
+                            )
+                        else:
+                            cnt = db.execute(
+                                f"select count(*) from instruments where market=? and merged_into is null{active_sql}",
+                                (venue,),
+                            ).fetchone()[0]
+                    elif mt_list:
                         cnt = sum(
                             1
                             for (raw_rec,) in db.execute(
-                                f"select record from instruments where market=? and merged_into is null{active_sql}",
-                                (venue,),
+                                f"select record from instruments where kind='contract' and merged_into is null{active_sql}"
                             )
                             if (json.loads(raw_rec).get("marketType") or "").lower() in mt_list
                         )
                     else:
                         cnt = db.execute(
-                            f"select count(*) from instruments where market=? and merged_into is null{active_sql}",
-                            (venue,),
+                            f"select count(*) from instruments where kind='contract' and merged_into is null{active_sql}"
                         ).fetchone()[0]
                 else:
                     cnt = db.execute(
@@ -348,7 +364,13 @@ class Jobs:
             for kind in exact.get(instrument["instrumentId"], value["kinds"]):
                 basis = kind.get("priceBasis")
                 basis_suffix = f":{basis}" if basis and basis != "last" else ""
-                name = kind["kind"] + (f":{normalize_timeframe(kind['timeframe'])}" if kind.get("timeframe") else "") + basis_suffix
+                if kind["kind"] == "derived_value":
+                    provider = kind.get("provider") or ""
+                    mkey = kind.get("key") or ""
+                    tf_part = f":{normalize_timeframe(kind['timeframe'])}" if kind.get("timeframe") else ""
+                    name = f"derived_value:{provider}:{mkey}{tf_part}"
+                else:
+                    name = kind["kind"] + (f":{normalize_timeframe(kind['timeframe'])}" if kind.get("timeframe") else "") + basis_suffix
                 items.append({"id": item_id(instrument["instrumentId"], name), "target": label,
                               "instrument": instrument, "kind": kind, "name": name, "state": "pending",
                               "rows": 0, "bytes": 0, "problem": None})
@@ -367,8 +389,12 @@ class Jobs:
         for target in targets:
             try:
                 if "instrument" in target:
-                    # Identity reads in a worker: "update all" hands in a thousand instruments, 1.9 s on the loop.
-                    record = await in_worker(self.market.instrument_record, target["instrument"])
+                    raw_inst = target["instrument"]
+                    if derived.is_any_global_instrument(raw_inst):
+                        record = MarketInstrument.from_wire(raw_inst).wire_dict()
+                    else:
+                        # Identity reads in a worker: "update all" hands in a thousand instruments, 1.9 s on the loop.
+                        record = await in_worker(self.market.instrument_record, raw_inst)
                     found.setdefault(record["instrumentId"], (record["symbol"], record))
                 elif "symbol" in target:
                     value = {"text": target["symbol"]}
@@ -377,22 +403,22 @@ class Jobs:
                     record = (await instruments.resolve(value))["instrument"]
                     found.setdefault(record["instrumentId"], (target["symbol"], record))
                 elif "market" in target:
+                    from .capabilities import parse_crypto_scope
+
                     mkt = str(target["market"])
                     inc_inactive = bool(target.get("includeInactive", False))
-                    market_types: tuple[str, ...] | None = None
-                    if mkt.lower() == "crypto":
-                        def _crypto_venues():
-                            return sorted(
-                                r[0] for r in self.market.identity.db().execute(
-                                    "select distinct market from instruments where kind='contract' and merged_into is null"
-                                ).fetchall()
-                            )
-                        expand_markets = await in_worker(_crypto_venues)
-                    elif mkt.lower().startswith("crypto:"):
-                        parts = mkt.split(":")
-                        expand_markets = [parts[1]] if len(parts) >= 2 and parts[1] else []
-                        if len(parts) >= 3 and parts[2]:
-                            market_types = ("swap", "perpetual") if parts[2] in ("swap", "perpetual") else (parts[2],)
+                    is_crypto, venue, market_types = parse_crypto_scope(mkt)
+                    if is_crypto:
+                        if venue is not None:
+                            expand_markets = [venue]
+                        else:
+                            def _crypto_venues():
+                                return sorted(
+                                    r[0] for r in self.market.identity.db().execute(
+                                        "select distinct market from instruments where kind='contract' and merged_into is null"
+                                    ).fetchall()
+                                )
+                            expand_markets = await in_worker(_crypto_venues)
                     else:
                         expand_markets = [mkt]
                     for expand_mkt in expand_markets:
@@ -526,6 +552,8 @@ class Jobs:
                 unit = partition_unit(plan.base, plan.key.capability)
                 if unit == "all":
                     parts = 1
+                elif unit == "day":
+                    parts = max(1, int(sum(b - a for a, b in gaps) // DAY_NS) + 1)
                 elif unit == "month":
                     parts = max(1, int(sum(b - a for a, b in gaps) // (30 * DAY_NS)) + 1)
                 else:
@@ -674,6 +702,13 @@ class Jobs:
         model = MarketInstrument.from_wire(item["instrument"])
         if kind["kind"] == "bars":
             series = ohlcv_series(model, kind.get("timeframe") or "1d", price_basis=kind.get("priceBasis") or "last")
+        elif kind["kind"] == "derived_value":
+            series = derived_value_series(
+                model,
+                kind["provider"],
+                kind["key"],
+                timeframe=kind.get("timeframe"),
+            )
         elif kind["kind"] in SERIES_CAPABILITIES:
             series = market_data_series(model, kind["kind"], timeframe=kind.get("timeframe"))
         else:
@@ -725,7 +760,13 @@ class Jobs:
                 async with asyncio.TaskGroup() as group:
                     for _ in range(min(CONCURRENCY, len(pending))):
                         group.create_task(worker())
-            record.update(state="completed", waitingFor=None, waitingUntil=None)
+            items = record["items"]
+            done_cnt = sum(1 for i in items if i["state"] == "done")
+            failed_cnt = sum(1 for i in items if i["state"] == "failed")
+            all_failed = (bool(items) and done_cnt == 0 and failed_cnt > 0) or (
+                not items and bool(record.get("expansionFailures"))
+            )
+            record.update(state="failed" if all_failed else "completed", waitingFor=None, waitingUntil=None)
         except asyncio.CancelledError:
             if record["state"] != "cancelled":
                 record["state"] = "interrupted"
@@ -765,8 +806,19 @@ class Jobs:
                 continue  # one request per instrument is fewer
             targets = {id(item): data.target(item["instrument"], job.record["environment"], source_id)
                        for item, _p in members}
+            lifecycles = {
+                id(item): self._clip_lifecycle(item["instrument"], start, end)
+                for item, _p in members
+            }
             for day_start, day_end in days:
-                wanted = [(item, plan) for item, plan in members if data.missing(plan, day_start, day_end)]
+                wanted = [
+                    (item, plan) for item, plan in members
+                    if id(item) not in handled
+                    and lifecycles[id(item)][0] < lifecycles[id(item)][1]
+                    and day_start >= lifecycles[id(item)][0]
+                    and day_start < lifecycles[id(item)][1]
+                    and data.missing(plan, day_start, day_end)
+                ]
                 if not wanted:
                     continue
                 codes = [targets[id(item)].code_at(day_start) for item, _p in wanted]
@@ -800,6 +852,20 @@ class Jobs:
             for item, plan in members:
                 if id(item) in handled:
                     continue
+                lo, hi = lifecycles[id(item)]
+                if lo < hi and item["instrument"].get("identityVersion") == 2:
+                    while True:
+                        try:
+                            await data.fill_actions(plan, lo, hi, None, job.record["environment"])
+                            break
+                        except MarketError as exc:
+                            if await self.wait_out(job, exc):
+                                continue
+                            item.update(state="failed", problem=exc.problem())
+                            handled.add(id(item))
+                            break
+                    if id(item) in handled:
+                        continue
                 pointer = data.store.pointer(plan.key)
                 rows = int(pointer["rows"]) if pointer and pointer.get("rows") is not None else 0
                 item.update(state="done", rows=rows, bytes=rows * ROW_BYTES)
@@ -945,6 +1011,8 @@ class Jobs:
             raise MarketError("not_found", t("No fetch job {job_id} in this workspace", job_id=job_id))
         if op == "cancel":
             await self.cancel(job_id)
+        elif op == "retry_failed":
+            self.retry_failed(job_id)
         else:
             self.resume(job_id)
         return {"state": job.record["state"]}
@@ -953,12 +1021,44 @@ class Jobs:
     def summary(record: dict) -> dict:
         items = record["items"]
         total = len(items) if items else int(record.get("estimatedTotal") or 0)
-        return {"jobId": record["jobId"], "state": record["state"], "createdAt": str(record["createdAt"]),
-                "request": _request_summary(record["request"]), "done": sum(1 for i in items if i["state"] == "done"),
-                "total": total, "rows": sum(i["rows"] for i in items),
-                "bytes": sum(i["bytes"] for i in items), "failed": sum(1 for i in items if i["state"] == "failed"),
-                "waitingFor": record["waitingFor"], "waitingUntil": str(record["waitingUntil"]) if record["waitingUntil"] else None,
-                "interruption": record.get("interruption")}
+        failed_items = [i for i in items if i["state"] == "failed"]
+        exp_failures = record.get("expansionFailures") or []
+        failed_count = len(failed_items) if items else len(exp_failures)
+        failures = [
+            *exp_failures,
+            *(
+                {
+                    "target": i["target"][:64],
+                    "instrumentId": (i.get("instrument") or {}).get("instrumentId"),
+                    "kind": i["name"],
+                    "problem": i["problem"],
+                }
+                for i in failed_items
+            ),
+        ][:MAX_FAILURES_LISTED]
+        return {
+            "jobId": record["jobId"], "state": record["state"], "createdAt": str(record["createdAt"]),
+            "request": _request_summary(record["request"]), "done": sum(1 for i in items if i["state"] == "done"),
+            "total": total, "rows": sum(i["rows"] for i in items),
+            "bytes": sum(i["bytes"] for i in items), "failed": failed_count,
+            "canRetry": bool(failed_items),
+            "failures": failures,
+            "waitingFor": record["waitingFor"], "waitingUntil": str(record["waitingUntil"]) if record["waitingUntil"] else None,
+            "interruption": record.get("interruption"),
+        }
+
+    def retry_failed(self, job_id: str) -> None:
+        job = self.get(job_id)
+        if job.record["state"] in ("running", "waiting", "queued"):
+            raise MarketError("conflict", t("Download is already running"))
+        failed_items = [item for item in job.record["items"] if item["state"] == "failed"]
+        if not failed_items:
+            raise MarketError("conflict", t("No failed items to retry"))
+        for item in failed_items:
+            item["state"] = "pending"
+            item["problem"] = None
+        job.done.clear()
+        self.start(job)
 
     def resume(self, job_id: str) -> None:
         job = self.get(job_id)
@@ -1049,8 +1149,12 @@ def _market_target_label(market_text: str) -> str:
         return t("US")
     if market_text == "HK":
         return t("HK")
+    if market_text == "TW":
+        return t("Taiwan")
     if market_text == "FX":
         return t("FX and metals")
+    if low.startswith("mt5:"):
+        return f"MT5 · {market_text.split(':', 1)[1]}"
     if low == "crypto":
         return t("Crypto")
     if low.startswith("crypto:"):
@@ -1060,6 +1164,8 @@ def _market_target_label(market_text: str) -> str:
         vname = place_name(venue) if venue else t("Crypto")
         if mt in ("swap", "perpetual"):
             return t("{venue} · Perpetual", venue=vname)
+        if mt in ("future", "futures"):
+            return t("{venue} · Futures", venue=vname)
         if mt == "spot":
             return t("{venue} · Spot", venue=vname)
         return vname

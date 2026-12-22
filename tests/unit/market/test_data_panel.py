@@ -138,13 +138,15 @@ def test_estimate_never_silently_skips_unsupported_kinds_and_501_not_rate_limite
             assert failed_kinds.get("bars:1m") == "unsupported"
             assert failed_kinds.get("funding_rate") == "unsupported"
 
-            # Research kind without configured source (CN financials has no enabled source) -> explicit failure.
+            # Research kind without configured source (disable eastmoney so CN financials has no enabled source) -> explicit failure.
+            market.registry.set_enabled("eastmoney", False)
             est_res_missing = await market.public.estimate_fetch({
                 "symbols": ids[:2],
                 "data": [{"kind": "financials"}],
                 "start": "2024-01-01",
                 "end": "2025-01-01",
             }, call)
+            market.registry.set_enabled("eastmoney", True)
             validated_missing = FetchEstimate.model_validate(est_res_missing)
             assert any(f.kind == "financials" and f.problem.code == "unsupported" for f in validated_missing.failures)
 

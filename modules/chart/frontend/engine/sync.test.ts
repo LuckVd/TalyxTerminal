@@ -128,8 +128,9 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
   it("Chart styles do not swallow pointer events on pure-text OHLC legend children and keep PricePlus on the axis", () => {
     expect(chartStyles).not.toContain(".chart-legend-row > * { pointer-events: auto; }");
     expect(chartStyles).toContain(".chart-legend-row :is(button, a, .chart-legend-actions) { pointer-events: auto; }");
-    expect(chartStyles).toContain(".chart-price-plus { position: absolute; z-index: 3; transform: translate(35%, -50%);");
-    expect(chartStyles).toContain('.chart-price-plus[data-side="left"] { transform: translate(-35%, -50%); }');
+    expect(chartStyles).toContain(".chart-price-plus { position: absolute; top: 0; z-index: 3; will-change: transform; transform: translate3d(35%, -50%, 0);");
+    expect(chartStyles).toContain('.chart-price-plus[data-side="left"] { transform: translate3d(-35%, -50%, 0); }');
+    expect(chartStyles).not.toContain("backdrop-filter: blur(4px)");
   });
 
   it("crosshairPriceKey matches same instrument across timeframes and separates differing symbols, priceBasis, or adjustment", () => {
@@ -215,7 +216,7 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
       ["h1", { view: { syncDateRange: syncRangeA }, syncCrosshair: vi.fn(), syncTimeTo: syncTimeA, anchorToLatest: anchorA }],
       ["m15", { view: { syncDateRange: syncRangeB }, syncCrosshair: vi.fn(), syncTimeTo: syncTimeB, anchorToLatest: anchorB }],
     ]);
-    let sync: SyncOptions = { symbol: false, interval: false, crosshair: false, time: true, dateRange: false };
+    let sync: SyncOptions = { symbol: false, interval: false, crosshair: false, time: true, dateRange: false, drawings: false };
     const dispatch = createLayoutSyncDispatcher(bindings, () => sync);
 
     // Pan/zoom (visibleRange) with only sync.time enabled MUST NOT move sibling charts.
@@ -237,7 +238,7 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
     expect(anchorB).toHaveBeenCalledTimes(1);
 
     // Enabling dateRange (and disabling time): visibleRange syncs range, timeClick becomes a no-op, jumpToLatest still syncs.
-    sync = { symbol: false, interval: false, crosshair: false, time: false, dateRange: true };
+    sync = { symbol: false, interval: false, crosshair: false, time: false, dateRange: true, drawings: false };
     dispatch.visibleRange("h1", { fromTime: 1000, toTime: 5000, centerTime: 3000 });
     expect(syncRangeB).toHaveBeenCalledWith(1000, 5000);
     dispatch.timeClick("h1", 9999);
@@ -247,10 +248,54 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
     expect(anchorB).toHaveBeenCalledTimes(2);
 
     // With both time and dateRange off, jumpToLatest only affects the clicked chart.
-    sync = { symbol: false, interval: false, crosshair: false, time: false, dateRange: false };
+    sync = { symbol: false, interval: false, crosshair: false, time: false, dateRange: false, drawings: false };
     dispatch.jumpToLatest("h1");
     expect(anchorA).toHaveBeenCalledTimes(3);
     expect(anchorB).toHaveBeenCalledTimes(2);
+  });
+
+  it("coalesces burst crosshair sync calls to once per animation frame and cancels cleanly on dispose", () => {
+    const syncCrossA = vi.fn();
+    const syncCrossB = vi.fn();
+    const bindings = new Map<string, SyncableBinding>([
+      ["c1", { view: null, syncCrosshair: syncCrossA, syncTimeTo: vi.fn(), anchorToLatest: vi.fn() }],
+      ["c2", { view: null, syncCrosshair: syncCrossB, syncTimeTo: vi.fn(), anchorToLatest: vi.fn() }],
+    ]);
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancel = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      const id = nextId++;
+      rafQueue.set(id, cb);
+      return id;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = ((id: number) => {
+      rafQueue.delete(id);
+    }) as typeof cancelAnimationFrame;
+    try {
+      const sync: SyncOptions = { symbol: false, interval: false, crosshair: true, time: false, dateRange: false, drawings: false };
+      const dispatch = createLayoutSyncDispatcher(bindings, () => sync);
+      dispatch.crosshair("c1", { time: 1000, price: 10, priceKey: "k" });
+      dispatch.crosshair("c1", { time: 2000, price: 20, priceKey: "k" });
+      dispatch.crosshair("c1", { time: 3000, price: 30, priceKey: "k" });
+      expect(syncCrossB).not.toHaveBeenCalled();
+      expect(rafQueue.size).toBe(1);
+      const [[id, cb]] = [...rafQueue.entries()];
+      rafQueue.delete(id);
+      cb(16);
+      expect(syncCrossB).toHaveBeenCalledTimes(1);
+      expect(syncCrossB).toHaveBeenCalledWith({ time: 3000, price: 30, priceKey: "k" });
+      expect(syncCrossA).not.toHaveBeenCalled();
+
+      dispatch.crosshair("c1", { time: 4000, price: 40, priceKey: "k" });
+      expect(rafQueue.size).toBe(1);
+      dispatch.dispose();
+      expect(rafQueue.size).toBe(0);
+    } finally {
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCancel;
+    }
   });
 
   it("ChartView.timeAtClient resolves plot and bottom time scale clicks while rejecting price scales, separators, and empty bars", () => {
@@ -610,7 +655,8 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
     expect(centerOn).toHaveBeenCalledWith(4_000, false);
     expect(fakeBinding.keepCenterAt).toBeNull();
 
-    // Case 3: history exhausted (!hasMoreBefore) or 30,000-bar cap (limitReached) -> clamps safely to earliest bar.
+    // Case 3: history exhausted (!hasMoreBefore) -> clamps safely to earliest bar;
+    // sliding window allows backfilling even when limitReached flag is set.
     fetchOlder.mockClear();
     syncCenterOn.mockClear();
     feed.hasMoreBefore = false;
@@ -622,8 +668,8 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
     feed.hasMoreBefore = true;
     feed.limitReached = true;
     ChartBinding.prototype.syncTimeTo.call(fakeBinding, 500);
-    expect(syncCenterOn).toHaveBeenCalledWith(2_000);
-    expect(fetchOlder).not.toHaveBeenCalled();
+    expect(fetchOlder).toHaveBeenCalledWith({ to: 500 });
+    expect(syncCenterOn).not.toHaveBeenCalled();
   });
 
   it("handles rapid consecutive time clicks during an in-flight backfill without dropping the newer target or clobbering loading state", async () => {

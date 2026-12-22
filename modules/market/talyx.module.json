@@ -415,7 +415,8 @@
               "label": "Requests per minute",
               "type": "integer",
               "secret": false,
-              "required": false
+              "required": false,
+              "default": 50
             },
             {
               "name": "token",
@@ -457,7 +458,8 @@
               "label": "Requests per minute",
               "type": "integer",
               "secret": false,
-              "required": false
+              "required": false,
+              "default": 60
             },
             {
               "name": "apiKey",
@@ -516,7 +518,8 @@
               "label": "Requests per minute",
               "type": "integer",
               "secret": false,
-              "required": false
+              "required": false,
+              "default": 200
             },
             {
               "name": "keyId",
@@ -561,7 +564,8 @@
               "label": "Requests per minute",
               "type": "integer",
               "secret": false,
-              "required": false
+              "required": false,
+              "default": 200
             },
             {
               "name": "apiKey",
@@ -601,7 +605,8 @@
               "label": "Requests per minute",
               "type": "integer",
               "secret": false,
-              "required": false
+              "required": false,
+              "default": 100
             },
             {
               "name": "apiKey",
@@ -620,7 +625,8 @@
                 "EQUS.SUMMARY"
               ],
               "secret": false,
-              "required": true
+              "required": true,
+              "default": "XNAS.ITCH"
             }
           ]
         }
@@ -653,14 +659,16 @@
               "label": "IB Gateway or TWS API port",
               "type": "integer",
               "secret": false,
-              "required": true
+              "required": true,
+              "default": 4001
             },
             {
               "name": "clientId",
               "label": "API client id",
               "type": "integer",
               "secret": false,
-              "required": false
+              "required": false,
+              "default": 17
             }
           ]
         }
@@ -693,6 +701,59 @@
               "label": "OpenD port",
               "type": "integer",
               "secret": false,
+              "required": true,
+              "default": 11111
+            }
+          ]
+        }
+      },
+      {
+        "id": "futu_openapi",
+        "descriptor": {
+          "name": "Futu OpenAPI",
+          "sourceIds": [
+            "futu_openapi"
+          ],
+          "kinds": [
+            "bars",
+            "quotes"
+          ],
+          "assetClasses": [
+            "equity",
+            "fund",
+            "index",
+            "fx"
+          ],
+          "credentials": "required",
+          "paid": false,
+          "supports": [
+            "history",
+            "quotes",
+            "search",
+            "configure"
+          ],
+          "settings": [
+            {
+              "name": "requestsPerMinute",
+              "label": "Requests per minute",
+              "type": "integer",
+              "secret": false,
+              "required": false,
+              "default": 60
+            },
+            {
+              "name": "appKey",
+              "label": "App Key",
+              "type": "string",
+              "secret": true,
+              "required": true
+            },
+            {
+              "name": "privateKey",
+              "label": "Private Key (PEM)",
+              "type": "string",
+              "secret": true,
+              "multiline": true,
               "required": true
             }
           ]
@@ -710,7 +771,8 @@
             "quotes"
           ],
           "assetClasses": [
-            "precious_metal"
+            "precious_metal",
+            "fx"
           ],
           "credentials": "none",
           "paid": false,
@@ -797,7 +859,8 @@
                 "fixed:14"
               ],
               "secret": false,
-              "required": false
+              "required": false,
+              "default": "auto"
             }
           ]
         }
@@ -858,7 +921,8 @@
           "kinds": [
             "listings",
             "dragon_tiger",
-            "margin"
+            "margin",
+            "financials"
           ],
           "assetClasses": [
             "equity"
@@ -898,6 +962,37 @@
               "type": "string",
               "secret": true,
               "required": false
+            }
+          ]
+        }
+      }
+    ],
+    "developer.development_support": [
+      {
+        "id": "market_dev",
+        "descriptor": {
+          "name": "Market development",
+          "capabilities": [
+            "entry",
+            "template"
+          ],
+          "appliesTo": {},
+          "entries": [
+            {
+              "id": "screener_script",
+              "title": "Market Screener Script",
+              "help": "Write a full-market Python screener script over local bars, financials, and indicators.",
+              "category": "screener",
+              "icon": "filter"
+            }
+          ],
+          "templates": [
+            {
+              "templateId": "market_data_source",
+              "title": "Market Data Source Module",
+              "help": "Standalone external market.data_source module with API key storage, bars, quotes, derived_value metrics, and offline tests.",
+              "category": "data_source",
+              "icon": "layers"
             }
           ]
         }

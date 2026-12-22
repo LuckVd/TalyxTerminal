@@ -3359,7 +3359,7 @@ wheels = [
 
 [[package]]
 name = "talyx"
-version = "0.3.5"
+version = "0.3.90"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -3371,6 +3371,7 @@ dependencies = [
     { name = "catboost" },
     { name = "ccxt" },
     { name = "clarabel" },
+    { name = "cryptography" },
     { name = "cvxpy" },
     { name = "databento" },
     { name = "debugpy" },
@@ -3451,6 +3452,7 @@ requires-dist = [
     { name = "catboost", specifier = ">=1.2.10" },
     { name = "ccxt", specifier = ">=4.5.93" },
     { name = "clarabel", specifier = ">=0.10" },
+    { name = "cryptography", specifier = ">=50,<51" },
     { name = "cvxpy", specifier = ">=1.6" },
     { name = "databento", specifier = ">=0.60,<1" },
     { name = "debugpy", specifier = "==1.8.22" },

@@ -2,7 +2,7 @@
    state (layouts, the pointer, open menus). Chart data streams live in each chart's feed; the store holds the feed. */
 import { createStore } from "zustand/vanilla";
 import { useStore as useZustand } from "zustand";
-import type { ErrorValue, ModuleContext, Subscription } from "@talyx/sdk";
+import { Platform, type ErrorValue, type ModuleContext, type Subscription } from "@talyx/sdk";
 import { t } from "./i18n";
 import { onPageVisible, post, reconnectDelay, subscribeChart, subscribeWorkspace } from "./api";
 import { ARRANGEMENTS } from "./chart/layouts";
@@ -11,7 +11,7 @@ import type { Magnet } from "./drawings/controller";
 import { clampMagnetRange, DEFAULT_STRONG_RANGE, DEFAULT_WEAK_RANGE, MAX_MAGNET_RANGE } from "./drawings/magnet";
 import type { OverlayType } from "./drawings/registry";
 import { PRICE_PANE } from "./wire";
-import type { Alert, AlertDefaults, CatalogEntry, ChartItem, ChartState, Command, Fired, Health, IndicatorRef, MarketProblem, MarketState, PanelCommand, Template, Watchlist, WorkspaceItem } from "./wire";
+import type { Alert, AlertDefaults, CatalogEntry, ChartItem, ChartMutationState, ChartState, Command, Fired, Health, IndicatorRef, MarketProblem, MarketState, PanelCommand, Template, Watchlist, WorkspaceItem } from "./wire";
 import type { ContractTypes as MarketTypes } from "../../market/public/ts/types";
 
 export interface InstrumentCapabilities {
@@ -44,10 +44,6 @@ export interface ChartEntry {
   error: string | null;
   retryOperation?: () => void;
   feed: ChartFeed;
-  /** Bar index under the pointer (null: the newest bar). */
-  hover: number | null;
-  /** The crosshair's place and price in the price pane (the "+" by the price scale follows it). */
-  pricePointer: PricePointer | null;
   selectedDrawing: string | null;
   /** What to bring into view once the bars reach it: a time to centre (go to date, a dated open target) or a range
       (the bottom bar's 1D…All); cleared when shown. */
@@ -75,7 +71,16 @@ export interface ChartEntry {
 /** `seriesId` / `instrumentId`: wait for that target's bars so an old symbol never consumes a pending focus. */
 export type Focus = ({ at: number } | { from: number; to: number | null }) & { seriesId?: string; instrumentId?: string };
 
-export interface SyncOptions { symbol: boolean; interval: boolean; crosshair: boolean; time: boolean; dateRange: boolean }
+export interface SyncOptions {
+  symbol: boolean;
+  interval: boolean;
+  crosshair: boolean;
+  time: boolean;
+  dateRange: boolean;
+  drawings: boolean;
+  replay?: boolean;
+  timeZone?: boolean;
+}
 /** Starred timeframes sit on the top bar; starred chart types head the chart type menu; starred drawing tools float. */
 export interface Favorites { timeframes: string[]; chartTypes: string[]; indicators: string[]; drawingTools: string[] }
 /** The floating favorite-tools toolbar's position in its chart area (top-left, pixels) and whether it is hidden. */
@@ -96,6 +101,8 @@ export interface Layout {
   weakRange?: number;
   strongRange?: number;
   favoriteTools?: FavoriteToolsUi;
+  /** Selected global watchlist ID persisted per Chart panel. */
+  watchlistId?: string | null;
 }
 
 export const DEFAULT_FAVORITES: Favorites = {
@@ -132,8 +139,19 @@ export function withLayoutDefaults(layout: Layout): Layout {
     drawingTools: Array.isArray(rawFavorites.drawingTools) ? rawFavorites.drawingTools : [...DEFAULT_FAVORITES.drawingTools],
   };
   const place = layout.favoriteTools;
+  const rawSync = layout.sync as Partial<SyncOptions> | undefined;
   return {
     ...layout,
+    sync: {
+      symbol: Boolean(rawSync?.symbol),
+      interval: Boolean(rawSync?.interval),
+      crosshair: rawSync?.crosshair !== false,
+      time: Boolean(rawSync?.time),
+      dateRange: Boolean(rawSync?.dateRange),
+      drawings: Boolean(rawSync?.drawings),
+      replay: Boolean(rawSync?.replay),
+      timeZone: Boolean(rawSync?.timeZone),
+    },
     favorites,
     magnet: magnetOf(layout.magnet),
     ...magnetRanges(layout.weakRange, layout.strongRange),
@@ -183,12 +201,16 @@ export type Overlay =
   | { kind: "indicators" }
   | { kind: "indicatorSettings"; chartId: string; indicatorId: string }
   | { kind: "drawingSettings"; chartId: string; drawingId: string; tab?: "text" }
-  | { kind: "alert"; chartId: string; alertId?: string; price?: number; drawingId?: string }
+  | { kind: "alert"; chartId: string; alertId?: string; cloneFromAlertId?: string; initialError?: string; price?: number; drawingId?: string }
   | { kind: "settings"; chartId: string }
   | { kind: "goto"; chartId: string };
 
 export interface State {
   charts: Record<string, ChartEntry>;
+  /** Bar index under the pointer per chart (null/absent: newest bar), decoupled from ChartEntry to avoid tree re-renders on mousemove. */
+  hoverByChart: Record<string, number | null>;
+  /** Crosshair position and price in the price pane per chart for PricePlus, decoupled from ChartEntry. */
+  pricePointerByChart: Record<string, PricePointer | null>;
   overlays: Record<string, Overlay | null>;
   layouts: Record<string, Layout>;
   ui: Record<string, PanelUi>;
@@ -209,9 +231,12 @@ export interface State {
   unsaved: Record<string, boolean>;
   /** Cached real per-instrument data capabilities from market.read_coverage. */
   capabilities: Record<string, InstrumentCapabilities>;
+  /** Platform external signal channels keyed by channelId (for display names in legend and settings). */
+  signalChannels: Record<string, Platform.SignalChannel>;
+  signalChannelsLoaded: boolean;
 }
 
-export const store = createStore<State>(() => ({ charts: {}, overlays: {}, layouts: {}, ui: {}, alerts: {}, watchlists: {}, templates: {}, fired: [], firedClearedAll: 0, clearedFiringIds: {}, alertDefaults: null, catalog: null, indicatorsFolder: null, health: null, workspaceError: null, unsaved: {}, capabilities: {} }));
+export const store = createStore<State>(() => ({ charts: {}, hoverByChart: {}, pricePointerByChart: {}, overlays: {}, layouts: {}, ui: {}, alerts: {}, watchlists: {}, templates: {}, fired: [], firedClearedAll: 0, clearedFiringIds: {}, alertDefaults: null, catalog: null, indicatorsFolder: null, health: null, workspaceError: null, unsaved: {}, capabilities: {}, signalChannels: {}, signalChannelsLoaded: false }));
 export const useStore = <T,>(select: (state: State) => T): T => useZustand(store, select);
 
 export function newPanelUi(layout?: Layout): PanelUi {
@@ -243,6 +268,23 @@ const setChart = (chartId: string, change: (entry: ChartEntry) => Partial<ChartE
 
 export const chartEntry = (chartId: string): ChartEntry => store.getState().charts[chartId];
 
+/** Unified observation cutoff for a chart: `null` in live mode; exact inclusive end ms in replay mode. */
+export function effectiveCutoff(entry: ChartEntry | undefined): number | null {
+  if (!entry?.replay?.active) return null;
+  const times = entry.feed.bars.time;
+  const closes = entry.feed.bars.closeTime;
+  if (times.length > 0) {
+    const lastOpen = times[times.length - 1];
+    const lastClose = closes[times.length - 1];
+    const barEnd = Number.isFinite(lastClose) && lastClose > lastOpen ? lastClose - 1 : lastOpen;
+    if (entry.replay.at !== null && Number.isFinite(entry.replay.at)) {
+      return Math.max(barEnd, entry.replay.at);
+    }
+    return barEnd;
+  }
+  return entry.replay.at ?? null;
+}
+
 /** The zone the chart's times are shown in: the one chosen in its display, else the exchange's. */
 export function shownZone(entry: ChartEntry | undefined): string {
   const chosen = entry?.chart?.document.display.timeZone ?? "exchange";
@@ -257,10 +299,11 @@ function takeChart(chartId: string, chart: ChartState): void {
   // Another series: the old one's bars, rows, order-flow caches and data state go at once; the new series' items follow on the stream.
   if (entry.chart && entry.chart.document.series.seriesId !== chart.document.series.seriesId) {
     const instrumentChanged = entry.chart.document.instrument.instrumentId !== chart.document.instrument.instrumentId;
+    setHover(chartId, null);
+    setPricePointer(chartId, null);
     setChart(chartId, () => ({
       status: null,
       indicatorErrors: {},
-      hover: null,
       footprintDegraded: null,
       footprintLoading: false,
       heatmapState: null,
@@ -268,6 +311,25 @@ function takeChart(chartId: string, chart: ChartState): void {
       ...(instrumentChanged ? { domBook: null, exchangeZone: null } : {}),
     }));
     entry.feed.reset(chart.revision);
+  } else if (entry.chart && entry.indicatorErrors && Object.keys(entry.indicatorErrors).length > 0) {
+    // Clear stale indicator errors (script_error, missing_data, signal_channel_degraded, etc.) when an indicator is
+    // removed or its params/definition change so the legend returns to "calculating" during recomputation.
+    const prevById = new Map((entry.chart.document.indicators ?? []).map(ind => [ind.id, ind]));
+    const nextById = new Map((chart.document.indicators ?? []).map(ind => [ind.id, ind]));
+    let pruned: Record<string, { code: string; message: string; line?: number }> | null = null;
+    for (const id of Object.keys(entry.indicatorErrors)) {
+      const before = prevById.get(id);
+      const after = nextById.get(id);
+      if (
+        !after
+        || JSON.stringify(before?.params ?? null) !== JSON.stringify(after.params)
+        || JSON.stringify(before?.definition ?? null) !== JSON.stringify(after.definition)
+      ) {
+        if (!pruned) pruned = { ...entry.indicatorErrors };
+        delete pruned[id];
+      }
+    }
+    if (pruned) setChart(chartId, () => ({ indicatorErrors: pruned! }));
   }
   setChart(chartId, () => ({ chart, error: null, retryOperation: undefined }));
 }
@@ -544,7 +606,7 @@ export function openChart(ctx: ModuleContext, chartId: string): void {
   }
   lastSyncErrors.delete(chartId);
   const feed = new ChartFeed();
-  store.setState(state => ({ charts: { ...state.charts, [chartId]: { chart: null, status: null, indicatorErrors: {}, replay: null, error: null, feed, hover: null, selectedDrawing: null, focus: null, exchangeZone: null, atStart: false, autoScale: true, pricePointer: null, footprintDegraded: null, footprintLoading: false, dataLoading: null, heatmapState: null, domBook: null } } }));
+  store.setState(state => ({ charts: { ...state.charts, [chartId]: { chart: null, status: null, indicatorErrors: {}, replay: null, error: null, feed, selectedDrawing: null, focus: null, exchangeZone: null, atStart: false, autoScale: true, footprintDegraded: null, footprintLoading: false, dataLoading: null, heatmapState: null, domBook: null } } }));
   const opened = Promise.resolve().then(async () => {
     try {
       const chart = await post(ctx, "/charts/open", { chartId });
@@ -584,11 +646,49 @@ export async function settleCharts(chartIds: readonly string[]): Promise<void> {
 /** Whether this activation of Chart opened the chart (a panel of a stopped activation leaves it to the new one). */
 export function opensChart(ctx: ModuleContext, chartId: string): boolean { return streams.get(chartId)?.ctx === ctx; }
 
+const lastRefreshAt = new Map<string, number>();
+const REFRESH_THROTTLE_MS = 3_000;
+
+/** Drop cached instrument capabilities so subsequent sync re-checks Market coverage (e.g., after enabling recording). */
+export function invalidateInstrumentCapabilities(instrumentId: string): void {
+  if (!instrumentId) return;
+  store.setState(state => {
+    if (!(instrumentId in state.capabilities)) return {};
+    const capabilities = { ...state.capabilities };
+    delete capabilities[instrumentId];
+    return { capabilities };
+  });
+}
+
 /** A failed source stays failed until the user retries: invalidate old stream first, then open a fresh one. */
 export function retryChart(ctx: ModuleContext, chartId: string): void {
   lastSyncErrors.delete(chartId);
+  const instId = store.getState().charts[chartId]?.chart?.document.instrument.instrumentId;
+  if (instId) invalidateInstrumentCapabilities(instId);
   setChart(chartId, () => ({ error: null, status: null, indicatorErrors: {}, retryOperation: undefined }));
   openStream(ctx, chartId);
+}
+
+/** Active chart refresh: reconnects when failed/disconnected, or triggers a throttled backend re-sync when healthy. */
+export function refreshChart(ctx: ModuleContext, chartId: string): void {
+  const entry = store.getState().charts[chartId];
+  const instId = entry?.chart?.document.instrument.instrumentId;
+  if (instId) invalidateInstrumentCapabilities(instId);
+  const handle = streams.get(chartId);
+  const state = entry?.status?.state;
+  const needsReconnect = !entry || !handle || handle.disconnected || Boolean(entry.error)
+    || state === "failed" || entry.feed.bars.time.length === 0;
+  if (needsReconnect) {
+    retryChart(ctx, chartId);
+    return;
+  }
+  if (entry.replay?.active) return;
+  const now = Date.now();
+  if (now - (lastRefreshAt.get(chartId) ?? 0) < REFRESH_THROTTLE_MS) return;
+  lastRefreshAt.set(chartId, now);
+  void post(ctx, "/charts/refresh", { chartId }).catch(error => {
+    reportChartError(chartId, message(error));
+  });
 }
 
 /** Recompute one indicator (or all indicators when `instanceId` is omitted) on an open chart. */
@@ -620,7 +720,22 @@ export function closeChart(chartId: string): void {
   commitQueues.delete(chartId);
   lastSyncErrors.delete(chartId);
   for (const key of waitingCommits.keys()) if (key.startsWith(`${chartId}\n`)) waitingCommits.delete(key);
-  store.setState(state => { const charts = { ...state.charts }; delete charts[chartId]; return { charts }; });
+  store.setState(state => {
+    const charts = { ...state.charts };
+    delete charts[chartId];
+    const next: Partial<State> = { charts };
+    if (chartId in state.hoverByChart) {
+      const hoverByChart = { ...state.hoverByChart };
+      delete hoverByChart[chartId];
+      next.hoverByChart = hoverByChart;
+    }
+    if (chartId in state.pricePointerByChart) {
+      const pricePointerByChart = { ...state.pricePointerByChart };
+      delete pricePointerByChart[chartId];
+      next.pricePointerByChart = pricePointerByChart;
+    }
+    return next;
+  });
 }
 
 function receive(ctx: ModuleContext, chartId: string, item: ChartItem): void {
@@ -641,7 +756,11 @@ function receive(ctx: ModuleContext, chartId: string, item: ChartItem): void {
         setChart(chartId, () => ({ error: null, retryOperation: undefined }));
       }
       break;
-    case "update": entry.feed.takeUpdate(item); break;
+    case "update":
+      // Isolate racing live forming updates from replay streams (and vice versa).
+      if (Boolean(item.replay) !== Boolean(entry.replay?.active)) return;
+      entry.feed.takeUpdate(item);
+      break;
     case "price_format": entry.feed.takePriceFormat(item.priceFormat); break;
     case "status": {
       const healthy = item.state === "live" || item.state === "delayed" || item.state === "history_only" || item.state === "market_closed";
@@ -653,14 +772,73 @@ function receive(ctx: ModuleContext, chartId: string, item: ChartItem): void {
     }
     case "indicator":
       entry.feed.takeIndicator(item);
-      if (entry.indicatorErrors[item.instanceId]) setChart(chartId, current => { const errors = { ...current.indicatorErrors }; delete errors[item.instanceId]; return { indicatorErrors: errors }; });
+      if (entry.indicatorErrors[item.instanceId] && entry.indicatorErrors[item.instanceId].code !== "signal_channel_degraded") {
+        setChart(chartId, current => {
+          const errors = { ...current.indicatorErrors };
+          if (errors[item.instanceId]?.code !== "signal_channel_degraded") delete errors[item.instanceId];
+          return { indicatorErrors: errors };
+        });
+      }
       break;
     case "indicator_error":
-      if (item.code !== "worker_restarted") entry.feed.clearIndicator(item.instanceId);
+      if (item.code === "signal_channel_ok") {
+        if (entry.indicatorErrors[item.instanceId]?.code === "signal_channel_degraded") {
+          setChart(chartId, current => {
+            const errors = { ...current.indicatorErrors };
+            if (errors[item.instanceId]?.code === "signal_channel_degraded") delete errors[item.instanceId];
+            return { indicatorErrors: errors };
+          });
+        }
+        break;
+      }
+      if (item.code !== "worker_restarted" && item.code !== "signal_channel_degraded") entry.feed.clearIndicator(item.instanceId);
       setChart(chartId, current => ({ indicatorErrors: { ...current.indicatorErrors, [item.instanceId]: { code: item.code, message: item.message, line: item.line } } }));
       break;
     case "comparison": entry.feed.takeComparison(item); break;
     case "replay": setChart(chartId, () => ({ replay: item.active ? { active: true, at: item.at, end: item.end } : null })); break;
+  }
+}
+
+/** Peer chart ids sharing a panel layout with `chartId`, for layout drawing sync. */
+export function syncPeersOf(chartId: string): string[] {
+  const peers = new Set<string>();
+  for (const layout of Object.values(store.getState().layouts)) {
+    if (!layout.charts.includes(chartId) || layout.charts.length < 2) continue;
+    for (const id of layout.charts) {
+      if (id !== chartId) peers.add(id);
+    }
+  }
+  return [...peers];
+}
+
+/** Peer chart ids sharing a layout with `chartId` where layout replay sync is enabled. */
+export function replaySyncPeersOf(chartId: string): string[] {
+  const peers = new Set<string>();
+  for (const layout of Object.values(store.getState().layouts)) {
+    if (!layout.sync.replay || !layout.charts.includes(chartId) || layout.charts.length < 2) continue;
+    for (const id of layout.charts) {
+      if (id !== chartId) peers.add(id);
+    }
+  }
+  return [...peers];
+}
+
+/** Peer chart ids sharing a layout with `chartId` where timezone sync is enabled. */
+export function timeZoneSyncPeersOf(chartId: string): string[] {
+  const peers = new Set<string>();
+  for (const layout of Object.values(store.getState().layouts)) {
+    if (!layout.sync.timeZone || !layout.charts.includes(chartId) || layout.charts.length < 2) continue;
+    for (const id of layout.charts) {
+      if (id !== chartId) peers.add(id);
+    }
+  }
+  return [...peers];
+}
+
+function takeChartMutation(chartId: string, result: ChartMutationState): void {
+  takeChart(chartId, result);
+  if (result.syncedCharts) {
+    for (const peer of result.syncedCharts) takeChart(peer.chartId, peer);
   }
 }
 
@@ -675,41 +853,66 @@ function loadsAnotherSeries(commands: Command[]): boolean {
       || command.adjustmentAnchor !== undefined));
 }
 
-/** One group of commands on the chart's current revision; changes of one chart go one after another. A refused change
-    is shown on the chart and resolves false. `field` names a value the user is typing: a change of that field still
-    waiting its turn takes the newer value instead of queueing one change per keystroke. */
+function touchesDrawings(commands: Command[]): boolean {
+  return commands.some(command => command.type.startsWith("drawing"));
+}
+
+/** Serialize an async chart mutation across all chart ids it can update (one chart, or the whole layout for drawing
+    commits and undo/redo) so concurrent edits on synced peers never race on stale base revisions. */
+function enqueueChartOp<T>(chartIds: readonly string[], run: () => Promise<T>): Promise<T> {
+  const keys = [...new Set(chartIds)];
+  const pending: Promise<unknown>[] = [];
+  for (const key of keys) {
+    const prev = commitQueues.get(key);
+    if (prev && !pending.includes(prev)) pending.push(prev);
+  }
+  const after = pending.length ? Promise.allSettled(pending) : Promise.resolve();
+  const done = after.then(run);
+  const settled = done.then(() => undefined, () => undefined);
+  for (const key of keys) commitQueues.set(key, settled);
+  void settled.finally(() => {
+    for (const key of keys) {
+      if (commitQueues.get(key) === settled) commitQueues.delete(key);
+    }
+  });
+  return done;
+}
+
+/** One group of commands on the chart's current revision; changes of one chart (and drawing changes across a synced
+    layout) go one after another. A refused change is shown on the chart and resolves false. `field` names a value the
+    user is typing: a change of that field still waiting its turn takes the newer value instead of queueing one change
+    per keystroke. */
 export function commit(ctx: ModuleContext, chartId: string, commands: Command[], field?: string): Promise<boolean> {
   const slot = field === undefined ? null : `${chartId}\n${field}`;
   const waiting = slot === null ? undefined : waitingCommits.get(slot);
   if (waiting) { waiting.commands = commands; return waiting.done; }
   const change: { commands: Command[]; done: Promise<boolean> } = { commands, done: Promise.resolve(true) };
-  const previous = commitQueues.get(chartId) ?? Promise.resolve(true);
-  const done = previous.then(async () => {
+  const keys = touchesDrawings(commands) ? [chartId, ...syncPeersOf(chartId)] : [chartId];
+  const done = enqueueChartOp(keys, async () => {
+    if (slot !== null) waitingCommits.delete(slot);
+    const current = chartEntry(chartId)?.chart;
+    if (!current) return false;
+    const otherSeries = loadsAnotherSeries(change.commands);
+    if (otherSeries) setDataLoading(chartId, "series");
     try {
-      if (slot !== null) waitingCommits.delete(slot);
-      const current = chartEntry(chartId)?.chart;
-      if (!current) return false;
-      const otherSeries = loadsAnotherSeries(change.commands);
-      if (otherSeries) setDataLoading(chartId, "series");
-      try {
-        const next = await post(ctx, "/charts/commit", { chartId, baseRevision: current.revision, commands: change.commands });
-        lastSyncErrors.delete(chartId);
-        takeChart(chartId, next);
-        return true;
-      } catch (error) {
-        lastSyncErrors.set(chartId, error instanceof Error ? error : new Error(message(error)));
-        reportChartError(chartId, message(error), () => { void commit(ctx, chartId, change.commands, field); });
-        return false;
-      } finally {
-        if (otherSeries) clearDataLoading(chartId, "series");
-      }
+      const syncChartIds = touchesDrawings(change.commands) ? syncPeersOf(chartId) : [];
+      const body = syncChartIds.length
+        ? { chartId, baseRevision: current.revision, commands: change.commands, syncChartIds }
+        : { chartId, baseRevision: current.revision, commands: change.commands };
+      const next = await post(ctx, "/charts/commit", body);
+      lastSyncErrors.delete(chartId);
+      takeChartMutation(chartId, next);
+      return true;
+    } catch (error) {
+      lastSyncErrors.set(chartId, error instanceof Error ? error : new Error(message(error)));
+      reportChartError(chartId, message(error), () => { void commit(ctx, chartId, change.commands, field); });
+      return false;
     } finally {
-      if (commitQueues.get(chartId) === done) commitQueues.delete(chartId);
+      if (otherSeries) clearDataLoading(chartId, "series");
     }
   });
   change.done = done;
   if (slot !== null) waitingCommits.set(slot, change);
-  commitQueues.set(chartId, done);
   return done;
 }
 
@@ -745,8 +948,13 @@ export function switchSymbol(ctx: ModuleContext, panelId: string, instrumentId: 
   for (const chartId of targets) void commit(ctx, chartId, [{ type: "selection.set", instrumentId }], "selection.symbol");
 }
 
-export async function undo(ctx: ModuleContext, chartId: string, redo = false): Promise<void> {
-  takeChart(chartId, await post(ctx, redo ? "/charts/redo" : "/charts/undo", { chartId }));
+export function undo(ctx: ModuleContext, chartId: string, redo = false): Promise<void> {
+  const keys = [chartId, ...syncPeersOf(chartId)];
+  return enqueueChartOp(keys, async () => {
+    const syncChartIds = syncPeersOf(chartId);
+    const body = syncChartIds.length ? { chartId, syncChartIds } : { chartId };
+    takeChartMutation(chartId, await post(ctx, redo ? "/charts/redo" : "/charts/undo", body));
+  });
 }
 
 export async function createChart(ctx: ModuleContext, input: { instrumentId?: string; timeframe?: string; priceBasis?: "last" | "mark" | "index"; importId?: string; copyOf?: string }): Promise<string> {
@@ -756,14 +964,59 @@ export async function createChart(ctx: ModuleContext, input: { instrumentId?: st
   return chart.chartId;
 }
 
+let pendingHoverBatch: Record<string, number | null> | null = null;
+
+/** Coalesce multiple `setHover` calls (e.g. synced multi-chart crosshair fan-out) into one store notification. */
+export function batchHoverUpdates(fn: () => void): void {
+  if (pendingHoverBatch !== null) {
+    fn();
+    return;
+  }
+  const batch: Record<string, number | null> = {};
+  pendingHoverBatch = batch;
+  try {
+    fn();
+  } finally {
+    pendingHoverBatch = null;
+    const keys = Object.keys(batch);
+    if (keys.length > 0) {
+      store.setState(state => {
+        let changed = false;
+        const next = { ...state.hoverByChart };
+        for (const id of keys) {
+          if (!(id in state.charts)) continue;
+          const prev = next[id] ?? null;
+          if (prev !== batch[id]) {
+            next[id] = batch[id];
+            changed = true;
+          }
+        }
+        return changed ? { hoverByChart: next } : state;
+      });
+    }
+  }
+}
+
 export function setHover(chartId: string, hover: number | null): void {
-  if (chartEntry(chartId)?.hover !== hover) setChart(chartId, () => ({ hover }));
+  if (pendingHoverBatch !== null) {
+    const current = chartId in pendingHoverBatch ? pendingHoverBatch[chartId] : (store.getState().hoverByChart[chartId] ?? null);
+    if (current !== hover) pendingHoverBatch[chartId] = hover;
+    return;
+  }
+  const state = store.getState();
+  if (!(chartId in state.charts)) return;
+  const current = state.hoverByChart[chartId] ?? null;
+  if (current === hover) return;
+  store.setState(s => (chartId in s.charts ? { hoverByChart: { ...s.hoverByChart, [chartId]: hover } } : s));
 }
 
 export interface PricePointer { y: number; price: number }
 export function setPricePointer(chartId: string, pointer: PricePointer | null): void {
-  const current = chartEntry(chartId)?.pricePointer ?? null;
-  if (current?.y !== pointer?.y || current?.price !== pointer?.price) setChart(chartId, () => ({ pricePointer: pointer }));
+  const state = store.getState();
+  if (!(chartId in state.charts)) return;
+  const current = state.pricePointerByChart[chartId] ?? null;
+  if (current?.y === pointer?.y && current?.price === pointer?.price) return;
+  store.setState(s => (chartId in s.charts ? { pricePointerByChart: { ...s.pricePointerByChart, [chartId]: pointer } } : s));
 }
 
 export function selectDrawing(chartId: string, id: string | null): void { setChart(chartId, () => ({ selectedDrawing: id })); }
@@ -893,6 +1146,7 @@ export function setUi(panelId: string, change: Partial<PanelUi>): void {
 
 /** TradingView's Source code: the indicator's code in the editor tab of the bottom panel. */
 export function openSource(panelId: string, script: IndicatorRef): void {
+  if (script.source === "derived") return;
   setUi(panelId, { bottomPanel: "editor", script });
 }
 
@@ -911,9 +1165,43 @@ let workspace: {
   watchlistTimer: ReturnType<typeof setTimeout> | null;
   watchlistAttempt: number;
   watchlistDisconnected: boolean;
+  signalChanges: Promise<Subscription | null>;
+  signalTimer: ReturnType<typeof setTimeout> | null;
+  signalAttempt: number;
+  signalDisconnected: boolean;
   stopVisibility: (() => void) | null;
   closed: boolean;
 } | null = null;
+
+/** Refresh the cached platform external signal channels list (for legend display names and settings dropdowns). */
+export async function refreshSignalChannels(ctx: ModuleContext): Promise<Platform.SignalChannel[]> {
+  try {
+    const list = await Platform.createClient(ctx)["signals.channels"]({});
+    const map: Record<string, Platform.SignalChannel> = {};
+    for (const item of list) map[item.channelId] = item;
+    store.setState({ signalChannels: map, signalChannelsLoaded: true });
+    return list;
+  } catch {
+    return Object.values(store.getState().signalChannels);
+  }
+}
+
+function takeSignalChannelChange(item: Platform.SignalChannelChange): void {
+  if (item.kind === "deleted") {
+    store.setState(state => {
+      if (!(item.channelId in state.signalChannels)) return { signalChannelsLoaded: true };
+      const next = { ...state.signalChannels };
+      delete next[item.channelId];
+      return { signalChannels: next, signalChannelsLoaded: true };
+    });
+  } else if (item.channel) {
+    const channel = item.channel;
+    store.setState(state => ({
+      signalChannels: { ...state.signalChannels, [channel.channelId]: channel },
+      signalChannelsLoaded: true,
+    }));
+  }
+}
 
 /** The workspace stream runs while any Chart panel of this activation is open; a restarted Chart opens its own. */
 export function watchWorkspace(ctx: ModuleContext, onChartChanged: ChartChanged): () => void {
@@ -932,6 +1220,10 @@ export function watchWorkspace(ctx: ModuleContext, onChartChanged: ChartChanged)
       watchlistTimer: null as ReturnType<typeof setTimeout> | null,
       watchlistAttempt: 0,
       watchlistDisconnected: false,
+      signalChanges: Promise.resolve<Subscription | null>(null),
+      signalTimer: null as ReturnType<typeof setTimeout> | null,
+      signalAttempt: 0,
+      signalDisconnected: false,
       stopVisibility: null as (() => void) | null,
       closed: false,
     };
@@ -1026,15 +1318,58 @@ export function watchWorkspace(ctx: ModuleContext, onChartChanged: ChartChanged)
         return null;
       });
     };
+    const connectSignals = (reconnecting = false): void => {
+      if (holder.closed) return;
+      if (holder.signalTimer !== null) {
+        clearTimeout(holder.signalTimer);
+        holder.signalTimer = null;
+      }
+      holder.signalDisconnected = false;
+      const scheduleRetry = () => {
+        if (holder.closed) return;
+        holder.signalDisconnected = true;
+        if (holder.signalTimer !== null) return;
+        const delay = reconnectDelay(holder.signalAttempt++);
+        holder.signalTimer = setTimeout(() => {
+          holder.signalTimer = null;
+          connectSignals(true);
+        }, delay);
+      };
+      holder.signalChanges = ctx.streams.subscribe("platform.signals.changes", {}, item => {
+        if (holder.closed) return;
+        holder.signalAttempt = 0;
+        takeSignalChannelChange(item as unknown as Platform.SignalChannelChange);
+      }, {
+        onEnd: error => {
+          if (!holder.closed && error && !TERMINAL_STREAM_CODES.has(error.code)) scheduleRetry();
+        },
+      }).then(value => {
+        if (holder.closed) {
+          void value.close();
+          return null;
+        }
+        holder.signalAttempt = 0;
+        if (reconnecting) void refreshSignalChannels(ctx);
+        return value;
+      }, error => {
+        const rawCode = (error as { code?: string })?.code;
+        if (rawCode && TERMINAL_STREAM_CODES.has(rawCode)) return null;
+        scheduleRetry();
+        return null;
+      });
+    };
     holder.stopVisibility = onPageVisible(() => {
       if (holder.closed) return;
       if (holder.streamDisconnected || holder.streamTimer !== null) connectWorkspace();
       if (holder.watchlistDisconnected || holder.watchlistTimer !== null) connectWatchlists();
+      if (holder.signalDisconnected || holder.signalTimer !== null) connectSignals(true);
     });
     connectWorkspace();
     connectWatchlists();
+    connectSignals();
     workspace = holder;
     void refreshCatalog(ctx).catch(failed);
+    void refreshSignalChannels(ctx);
   }
   const mine = workspace;
   mine.listeners.add(onChartChanged);
@@ -1050,10 +1385,15 @@ export function watchWorkspace(ctx: ModuleContext, onChartChanged: ChartChanged)
       clearTimeout(mine.watchlistTimer);
       mine.watchlistTimer = null;
     }
+    if (mine.signalTimer !== null) {
+      clearTimeout(mine.signalTimer);
+      mine.signalTimer = null;
+    }
     mine.stopVisibility?.();
     mine.stopVisibility = null;
     void mine.stream.then(subscription => subscription?.close());
     void mine.watchlists.then(subscription => subscription?.close());
+    void mine.signalChanges.then(subscription => subscription?.close());
     if (workspace === mine) workspace = null;
   };
 }

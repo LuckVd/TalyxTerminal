@@ -8,18 +8,33 @@ import { BRICK_CHART_TYPES } from "../engine/mainSeries";
 import type { PaneRect } from "../engine/paneLayout";
 import { chartColorsWith, watchUpColor } from "../engine/theme";
 import { shownFormat } from "../engine/precision";
-import type { FutureBars } from "../engine/timeMap";
+import { upperBound, type FutureBars } from "../engine/timeMap";
 import { DrawingController } from "../drawings/controller";
 import { drawingDefaults } from "../drawings/defaults";
 import { positionUnits } from "../drawings/positionMetrics";
+import type { AnchoredVwapPrefix } from "../drawings/statisticalOverlays";
+import type { Drawing } from "../drawings/types";
 import { post } from "../api";
 import { chartAction, chartEntry, commit, message, selectDrawing, setAtStart, setAutoScale, setExchangeZone, setHover, setPricePointer, setViewReady, store, upsertAlert, type PanelUi } from "../store";
-import type { ChartDocument, ChartState } from "../wire";
+import { BRICK_TYPES, type ChartDocument, type ChartState } from "../wire";
 import { isDailyOrLonger, timeframeLabel } from "./timeframes";
 import { keepsCenterOnTimeframe, visibleCenterTime } from "./timeframeCenter";
 import type { FeedEvent } from "../feed";
 import { OrderFlowController } from "./orderFlowController";
-import { ChartViewSync, backfillChartHistory, fetchOlderHistory, focusMatchesChart, isNonNegativeAsset, loadCalendarFuture, showChartFocus } from "./bindingHistory";
+import {
+  ChartViewSync,
+  FUTURE_LOW_WATER,
+  backfillChartForward,
+  backfillChartHistory,
+  fetchOlderHistory,
+  focusMatchesChart,
+  isNonNegativeAsset,
+  loadCalendarFuture,
+  maxDrawingFutureTime,
+  showChartFocus,
+  type BackfillRequest,
+  type CalendarLoadOptions,
+} from "./bindingHistory";
 import { BindingEventsManager, BindingResearchManager, type EventMarkCallbacks } from "./bindingOverlays";
 import { BindingSeriesManager, createPendingFeedBatch, flushFeedBatch, recordFeedEvent, type FeedFlushHost } from "./bindingStream";
 
@@ -36,6 +51,16 @@ export interface CrosshairSync {
   time: number;
   price: number | null;
   priceKey: string;
+}
+
+export interface PaneLabelHoverHit {
+  key: string;
+  paneId: string;
+  x: number;
+  top: number;
+  bottom: number;
+  text: string;
+  tooltip: string;
 }
 
 /** Identity key for comparable price scales across synced charts (same instrument, price basis, adjustment, import). */
@@ -64,6 +89,8 @@ export interface BindingEvents {
   visibleRange?(range: VisibleTimeRange): void;
   /** The user clicked a time point on the plot or bottom time scale (for multi-chart Time sync). */
   timeClick?(time: number): void;
+  /** Whether newly drawn price-pane drawings should carry `sync: "layout"`. */
+  syncDrawings?(): boolean;
 }
 
 /** Max pointer travel (px) between pointerdown and click before treating the gesture as a pan/drag instead of a click. */
@@ -72,6 +99,8 @@ export const CLICK_DRAG_THRESHOLD = 4;
 export const KINETIC_COAST_WINDOW_MS = 80;
 
 const BLOCKED_CLICK_TARGET = "button, a, input, textarea, select, [role=dialog], [role=menu], [role=toolbar]";
+const AVWAP_CACHE_MAX = 128;
+const AVWAP_ERROR_COOLDOWN_MS = 15_000;
 
 export class ChartBinding {
   view: ChartView | null = null;
@@ -85,8 +114,17 @@ export class ChartBinding {
   private future: FutureBars | null = null;
   private futureFor = "";
   private calendarAnchoredAt: number | null = null;
+  private calendarLoading = false;
+  private calendarLoadPending = false;
+  private calendarExhaustedKey: string | null = null;
+  private calendarEpoch = 0;
   private backfilling = false;
   private backfillToken = 0;
+  private anchorOnNextReplace = false;
+  private readonly avwapPrefixes = new Map<string, AnchoredVwapPrefix>();
+  private readonly avwapInflight = new Set<string>();
+  private readonly avwapFailedUntil = new Map<string, number>();
+  private avwapSeriesId = "";
   private clickGesture: { x: number; y: number; pointerId?: number; moved: boolean; blocked: boolean } | null = null;
   private pointerPressed = false;
   private dragCoasting = false;
@@ -96,6 +134,7 @@ export class ChartBinding {
   private barsTimeframe = "";
   private barsInstrument = "";
   private barsBrick = false;
+  private partialSeriesId = "";
   /** Visible center time captured when switching timeframes with `keepCenterOnTimeframe` enabled. */
   private keepCenterAt: number | null = null;
   private wheelZoom: number;
@@ -109,6 +148,7 @@ export class ChartBinding {
   private pointerInside = false;
   private pointerCrosshairActive = false;
   private syncedCrosshair = false;
+  private badgeCursorOwned = false;
   /** Stream items only mark what changed; the engine is touched once per frame, never inside the stream's callback. */
   private pending = createPendingFeedBatch();
   private flushQueued = 0;
@@ -117,10 +157,14 @@ export class ChartBinding {
   private readonly flushHost: FeedFlushHost;
   private readonly clock = setInterval(() => this.tick(), 1000);
 
-  /** The countdown follows the forming bar while the market is open (TradingView hides it when closed). */
+  /** The countdown follows the forming bar while the market is open (hidden when closed or replaying). */
   private tick(): void {
     const entry = chartEntry(this.chartId), bars = entry?.feed.bars;
     if (!this.view || !bars) return;
+    if (entry.replay?.active) {
+      this.view.setCountdown(null);
+      return;
+    }
     const open = (entry.status?.state === "live" || entry.status?.state === "delayed") && this.document?.display.scales?.countdown !== false;
     const close = bars.closeTime[bars.closeTime.length - 1];
     this.view.setCountdown(open && close !== undefined && close > Date.now() ? close : null);
@@ -138,6 +182,7 @@ export class ChartBinding {
     private readonly onAwayFromLatest?: (away: boolean) => void,
     private readonly onNotice?: (title: string, detail: string) => void,
     initialWheelZoom = DEFAULT_WHEEL_ZOOM,
+    private readonly onLabelHover?: (hit: PaneLabelHoverHit | null) => void,
   ) {
     this.activePane = active;
     this.wheelZoom = initialWheelZoom;
@@ -167,6 +212,7 @@ export class ChartBinding {
     const enter = () => { this.pointerInside = true; };
     const leave = (event: PointerEvent) => {
       this.pointerInside = false;
+      this.onLabelHover?.(null);
       if (!(event.relatedTarget instanceof Element && event.relatedTarget.closest(".chart-price-plus"))) setPricePointer(chartId, null);
     };
     // Dragging the price scale turns Auto off and a double click on it turns it on again; the engine says neither.
@@ -187,6 +233,7 @@ export class ChartBinding {
       element.removeEventListener("pointerup", scaled); element.removeEventListener("dblclick", scaled);
     });
     this.stops.push(store.subscribe((state, previous) => {
+      if (state.charts === previous.charts && state.alerts === previous.alerts) return;
       const now = state.charts[chartId]?.chart, before = previous.charts[chartId]?.chart;
       if (now && now !== before) { this.pendingDocument = now; this.queueFlush(); }
       if (state.charts[chartId]?.focus && state.charts[chartId]?.focus !== previous.charts[chartId]?.focus) {
@@ -195,8 +242,26 @@ export class ChartBinding {
       }
       if (state.alerts !== previous.alerts) this.showAlerts();
       const replayNow = state.charts[chartId]?.replay, replayBefore = previous.charts[chartId]?.replay;
-      if (replayNow?.active !== replayBefore?.active && this.document && this.document.instrument.calendarId !== "24_7") {
-        void chartAction(this.chartId, () => this.loadCalendar(this.document!, replayNow?.active ? replayNow.at ?? undefined : undefined));
+      const replayToggled = replayNow?.active !== replayBefore?.active;
+      const replayMoved = replayNow?.at !== replayBefore?.at;
+      if (replayToggled) {
+        this.tick();
+        this.showAlerts();
+        this.view?.setAlertEditing(this.ui.tool === null && !replayNow?.active);
+        this.showDrawings();
+        if (this.document) {
+          this.eventMarks.sync(this.document, true, this.future);
+          if (this.view) this.research.sync(this.view, this.document, true);
+          if (this.document.instrument.calendarId !== "24_7") {
+            void chartAction(this.chartId, () => this.loadCalendar(this.document!, replayNow?.active ? replayNow.at ?? undefined : undefined));
+          }
+        }
+      } else if (replayMoved && replayNow?.active) {
+        this.showDrawings();
+        if (this.document) {
+          this.eventMarks.sync(this.document, true, this.future);
+          if (this.view) this.research.sync(this.view, this.document, false);
+        }
       }
     }));
     // The user's up/down and global theme live on the root element; the canvas holds concrete colours, so it is restyled.
@@ -215,6 +280,9 @@ export class ChartBinding {
 
   dispose(): void {
     this.disposed = true;
+    this.avwapPrefixes.clear();
+    this.avwapInflight.clear();
+    this.viewSync.dispose();
     cancelAnimationFrame(this.flushQueued);
     clearInterval(this.clock);
     for (const stop of this.stops) stop();
@@ -222,12 +290,19 @@ export class ChartBinding {
   }
 
   setUi(ui: PanelUi): void {
+    const toolChanged = ui.tool !== this.ui.tool;
+    const hiddenChanged = ui.drawingsHidden !== this.ui.drawingsHidden;
     this.ui = ui;
-    this.controller?.arm(ui.tool);
+    if (toolChanged) this.controller?.arm(ui.tool);
     this.controller?.setOptions(this.drawingOptions());
-    this.view?.setAlertEditing(ui.tool === null);
+    this.view?.setAlertEditing(ui.tool === null && !chartEntry(this.chartId)?.replay?.active);
+    if (ui.tool !== null) {
+      this.badgeCursorOwned = false;
+      this.onLabelHover?.(null);
+      this.eventCallbacks?.onHover(null);
+    }
     if (this.document) this.orderFlow?.sync(this.document, ui.dom && this.activePane);
-    this.showDrawings();
+    if (hiddenChanged) this.showDrawings();
   }
 
   /** Chart settings › Wheel zoom sensitivity (0.1 to 3.0; default 1.0). */
@@ -295,6 +370,7 @@ export class ChartBinding {
     const arrestingKinetic = this.dragCoasting && this.lastCoastRangeAt > 0
       && (Date.now() - this.lastCoastRangeAt) <= KINETIC_COAST_WINDOW_MS;
     this.pointerPressed = true;
+    this.onLabelHover?.(null);
     this.dragCoasting = false;
     this.lastCoastRangeAt = 0;
     this.clickGesture = {
@@ -374,7 +450,8 @@ export class ChartBinding {
   // ── building ──────────────────────────────────────────────────────────
 
   private updateAwayFromLatest(): void {
-    const away = Boolean(this.view?.isAwayFromLatest());
+    const entry = chartEntry(this.chartId);
+    const away = Boolean(this.view?.isAwayFromLatest()) || Boolean(entry?.feed.hasMoreAfter);
     if (away !== this.awayFromLatest) {
       this.awayFromLatest = away;
       this.onAwayFromLatest?.(away);
@@ -387,6 +464,8 @@ export class ChartBinding {
     this.lastCoastRangeAt = 0;
     this.clickGesture = null;
     this.syncedCrosshair = false;
+    this.badgeCursorOwned = false;
+    this.onLabelHover?.(null);
     if (this.pointerCrosshairActive) {
       this.pointerCrosshairActive = false;
       this.events.crosshair(null);
@@ -396,6 +475,10 @@ export class ChartBinding {
       this.onAwayFromLatest?.(false);
     }
     this.research.clearRendered();
+    this.avwapPrefixes?.clear();
+    this.avwapInflight?.clear();
+    this.avwapFailedUntil?.clear();
+    this.avwapSeriesId = "";
     this.orderFlow?.dispose(); this.orderFlow = null;
     this.eventMarks.detach(this.view);
     this.series.disposeAll();
@@ -432,7 +515,10 @@ export class ChartBinding {
     });
     const pendingCenter = readyWindow && !seriesChanged && !brickChanged ? this.keepCenterAt : null;
     const center = keepCenter ? (this.keepCenterAt ?? visibleCenterTime(this.view)) : pendingCenter;
-    const awaitingBackfill = center !== null && readyWindow && center < feed.bars.time[0] && feed.hasMoreBefore && !feed.limitReached;
+    const awaitingBackfill = center !== null && readyWindow && (
+      (center < feed.bars.time[0] && feed.hasMoreBefore)
+      || (center > feed.bars.time[feed.bars.time.length - 1] && feed.hasMoreAfter)
+    );
     this.teardown();
     if (readyWindow) {
       this.barsSeries = document.series.seriesId;
@@ -451,7 +537,7 @@ export class ChartBinding {
       magnet: false, box: feed.boxSize, future: this.future ?? undefined, panePositions: this.panePositions,
       nonNegativePrice: isNonNegativeAsset(document.instrument.assetClass),
       onAlertMoved: (alertId, price) => this.moveAlert(alertId, price),
-      alertEditing: this.ui.tool === null,
+      alertEditing: this.ui.tool === null && !chartEntry(this.chartId)?.replay?.active,
     }, feed.bars);
     view.setWheelZoom(this.wheelZoom);
     this.view = view;
@@ -460,6 +546,7 @@ export class ChartBinding {
     }
     setViewReady(this.chartId, true);
     view.pointValue = positionUnits(document.instrument).pointValue;
+    view.avwapPrefixResolver = drawing => this.resolveAvwapPrefix(drawing);
     this.applyScale(document);
     this.applyDisplay(document);
     this.wireViewEvents(view);
@@ -510,7 +597,7 @@ export class ChartBinding {
     const earliest = feed.bars.time[0];
     const latest = feed.bars.time[feed.bars.time.length - 1];
     if (time < earliest) {
-      if (feed.hasMoreBefore && !feed.limitReached) {
+      if (feed.hasMoreBefore) {
         this.keepCenterAt = time;
         this.fetchOlder({ to: time });
         return;
@@ -519,16 +606,86 @@ export class ChartBinding {
       this.view.syncCenterOn(earliest);
       return;
     }
+    if (time > latest && feed.hasMoreAfter) {
+      this.keepCenterAt = time;
+      this.fetchOlder({ to: time });
+      return;
+    }
     this.keepCenterAt = null;
     if (!this.view.syncCenterOn(time) && time > latest) {
       this.view.syncCenterOn(latest);
     }
   }
 
-  /** Jump this chart to the latest bar and cancel any pending historical center target. */
+  /** Jump this chart to the latest bar and cancel any pending historical center target.
+      When detached on a historical/extended sliding window, cleanly switch back to the shared live 10k feed. */
   anchorToLatest(): void {
     this.keepCenterAt = null;
+    const feed = chartEntry(this.chartId)?.feed;
+    if (feed && (feed.hasMoreAfter || feed.bars.time.length > 10_000)) {
+      this.anchorOnNextReplace = true;
+      void post(this.ctx, "/charts/jump-latest", { chartId: this.chartId }, { timeoutMs: 30_000 }).then(res => {
+        if (this.disposed) return;
+        if (!res.switched) {
+          this.anchorOnNextReplace = false;
+          this.view?.anchorToLatest();
+          this.updateAwayFromLatest();
+        }
+      }, () => {
+        this.anchorOnNextReplace = false;
+        if (!this.disposed) this.view?.anchorToLatest();
+      });
+      return;
+    }
     this.view?.anchorToLatest();
+  }
+
+  private resolveAvwapPrefix(drawing: Drawing): AnchoredVwapPrefix | null {
+    const entry = chartEntry(this.chartId);
+    const feed = entry?.feed;
+    const doc = this.document;
+    if (!feed || !doc || !feed.bars.time.length || !drawing.points.length) return null;
+    const seriesId = doc.series.seriesId;
+    if (this.avwapSeriesId !== seriesId) {
+      this.avwapSeriesId = seriesId;
+      this.avwapPrefixes.clear();
+      this.avwapFailedUntil.clear();
+    }
+    const windowStart = feed.bars.time[0];
+    const anchorTime = drawing.points[0].time;
+    if (anchorTime >= windowStart) return null;
+    const key = `${seriesId}|${doc.chartType}|${anchorTime}|${windowStart}`;
+    const cached = this.avwapPrefixes.get(key);
+    if (cached !== undefined) return cached;
+    const failedUntil = this.avwapFailedUntil.get(key);
+    if (failedUntil !== undefined && Date.now() < failedUntil) return null;
+    if (!this.avwapInflight.has(key)) {
+      this.avwapInflight.add(key);
+      void post(this.ctx, "/charts/avwap-prefix", {
+        chartId: this.chartId,
+        anchorTime,
+        windowStart,
+      }, { timeoutMs: 60_000 }).then(result => {
+        this.avwapInflight.delete(key);
+        if (this.disposed || this.document?.series.seriesId !== seriesId) return;
+        this.avwapFailedUntil.delete(key);
+        if (this.avwapPrefixes.size >= AVWAP_CACHE_MAX) {
+          const oldest = this.avwapPrefixes.keys().next().value;
+          if (oldest !== undefined) this.avwapPrefixes.delete(oldest);
+        }
+        this.avwapPrefixes.set(key, {
+          cumPV: result.cumPV,
+          cumV: result.cumV,
+          missingVolumeCount: result.missingVolumeCount,
+          hasGap: result.hasGap,
+        });
+        this.view?.redrawDrawingLayers();
+      }, () => {
+        this.avwapInflight.delete(key);
+        if (!this.disposed) this.avwapFailedUntil.set(key, Date.now() + AVWAP_ERROR_COOLDOWN_MS);
+      });
+    }
+    return null;
   }
 
   /** Project another synced chart's crosshair onto this chart: same price scale projects exact price, others vertical line only. */
@@ -552,10 +709,51 @@ export class ChartBinding {
       if (this.pointerInside) {
         setPricePointer(this.chartId, at && price !== null ? { y: at.y, price } : null);
       }
+      const drawingBusy = this.ui.tool !== null || Boolean(this.controller?.isInteracting());
+      let badgeHit = false;
       if (this.eventCallbacks) {
-        const badge = at && this.pointerInside && at.paneIndex === view.pricePane ? this.eventMarks.badgeAt(at.x, at.y) : null;
-        if (!view.alertLineOwnsCursor()) this.element.style.cursor = badge ? "pointer" : "";
+        const badge = !drawingBusy && at && this.pointerInside && at.paneIndex === view.pricePane
+          ? this.eventMarks.badgeAt(at.x, at.y)
+          : null;
+        badgeHit = Boolean(badge);
+        if (!view.alertLineOwnsCursor() && !drawingBusy) {
+          this.element.style.cursor = badge ? "pointer" : "";
+          this.badgeCursorOwned = Boolean(badge);
+        } else if (this.badgeCursorOwned) {
+          this.badgeCursorOwned = false;
+          if (!view.alertLineOwnsCursor() && this.ui.tool === null && this.element.style.cursor === "pointer") {
+            this.element.style.cursor = "";
+          }
+        }
         this.eventCallbacks.onHover(badge);
+      }
+      if (this.onLabelHover) {
+        if (
+          !badgeHit
+          && at
+          && this.pointerInside
+          && !this.pointerPressed
+          && !drawingBusy
+        ) {
+          const paneId = view.paneIdAt(at.paneIndex);
+          const matched = paneId ? this.series.hitLabel(at.paneIndex, at.x, at.y) : null;
+          if (paneId && matched) {
+            const leftScaleWidth = view.chart.priceScale("left").width();
+            this.onLabelHover({
+              key: `${paneId}:${matched.indicatorId}:${matched.hit.label.id}:${matched.hit.tooltip}`,
+              paneId,
+              x: (matched.hit.left + matched.hit.right) / 2 + leftScaleWidth,
+              top: matched.hit.top,
+              bottom: matched.hit.bottom,
+              text: matched.hit.label.text,
+              tooltip: matched.hit.tooltip,
+            });
+          } else {
+            this.onLabelHover(null);
+          }
+        } else {
+          this.onLabelHover(null);
+        }
       }
       if (at?.fromPointer) {
         this.syncedCrosshair = false;
@@ -573,12 +771,15 @@ export class ChartBinding {
       }
     });
     view.onVisibleRange((range, interactive) => {
+      this.onLabelHover?.(null);
       if (interactive) {
         this.keepCenterAt = null;
         if (this.clickGesture) this.clickGesture.moved = true;
         if (!this.pointerPressed && this.dragCoasting) this.lastCoastRangeAt = Date.now();
       }
       if (range && range.from < 30) this.backfill();
+      const totalBars = chartEntry(this.chartId)?.feed.bars.time.length ?? 0;
+      if (range && totalBars > 0 && range.to > totalBars - 30) this.backfillForward();
       setAtStart(this.chartId, range !== null && range.from < 1);
       this.updateAwayFromLatest();
       this.viewSync.send(this.view);
@@ -597,11 +798,19 @@ export class ChartBinding {
   private showAlerts(): void {
     const instrumentId = this.document?.instrument.instrumentId;
     if (!this.view || !instrumentId) return;
+    if (chartEntry(this.chartId)?.replay?.active) {
+      this.view.setAlertLines([]);
+      return;
+    }
     this.view.setAlertLines(linesFromAlerts(Object.values(store.getState().alerts), instrumentId));
   }
 
   /** Submit a dragged alert price line to the backend, updating the store immediately on success to avoid stale revisions. */
   private moveAlert(alertId: string, price: number): void {
+    if (chartEntry(this.chartId)?.replay?.active) {
+      this.showAlerts();
+      return;
+    }
     const alert = store.getState().alerts[alertId];
     const update = alert ? withPrice(alert, price) : null;
     if (!update) { this.showAlerts(); return; }
@@ -631,6 +840,11 @@ export class ChartBinding {
       strongRange: this.ui.strongRange,
       keepDrawing: this.ui.keepDrawing,
       defaults: () => drawingDefaults(this.document?.display),
+      syncDrawings: () => Boolean(
+        this.events.syncDrawings?.()
+        && this.document
+        && !BRICK_TYPES.includes(this.document.chartType),
+      ),
     };
   }
 
@@ -654,12 +868,26 @@ export class ChartBinding {
     this.document = document;
     this.research.load(document, () => this.view);
     const seriesChanged = !previous || previous.series.seriesId !== document.series.seriesId;
+    if (
+      seriesChanged
+      || document.chartType !== previous?.chartType
+      || document.indicators !== previous?.indicators
+      || document.panes !== previous?.panes
+    ) {
+      this.onLabelHover?.(null);
+    }
     if (seriesChanged) {
+      this.calendarExhaustedKey = null;
+      this.partialSeriesId = "";
+      this.avwapPrefixes.clear();
+      this.avwapInflight.clear();
       this.keepCenterAt = keepsCenterOnTimeframe(document, {
         instrumentId: this.barsInstrument,
         timeframe: this.barsTimeframe,
       }) ? (visibleCenterTime(this.view) ?? this.keepCenterAt) : null;
       void chartAction(this.chartId, () => this.loadCalendar(document));
+    } else if (document.drawings !== previous?.drawings) {
+      this.ensureFutureCoverage();
     }
     if (!this.view) { if (chartEntry(this.chartId).feed.loaded && this.futureFor === document.series.seriesId) this.build(); return; }
     if (this.scaleStale()) { this.build(); return; }
@@ -684,18 +912,70 @@ export class ChartBinding {
     if (restyled || document.chartType !== previous?.chartType) this.research.sync(this.view, document, true);
   }
 
-  private async loadCalendar(document: ChartDocument, anchorMs?: number): Promise<void> {
-    const res = await loadCalendarFuture(this.ctx, this.chartId, document, anchorMs);
-    if (this.disposed || this.document?.series.seriesId !== res.seriesId) return;
-    this.exchangeZone = res.zone; this.future = res.future; this.futureFor = res.seriesId;
-    this.calendarAnchoredAt = res.anchoredOnBars ? res.last : null;
-    setExchangeZone(this.chartId, res.zone);
-    if (!this.view || this.scaleStale()) {
-      if (chartEntry(this.chartId).feed.loaded) this.build();
-    } else {
-      this.view.setFuture(res.future);
-      if (this.eventMarks.hasLoadedEvents()) this.eventMarks.sync(this.document, false, this.future);
+  private async loadCalendar(document: ChartDocument, anchorOrOptions?: number | CalendarLoadOptions): Promise<void> {
+    const options: CalendarLoadOptions = typeof anchorOrOptions === "number"
+      ? { anchorMs: anchorOrOptions }
+      : (anchorOrOptions ?? {});
+    const targetSeriesId = document.series.seriesId;
+    if (this.calendarLoading && this.futureFor === targetSeriesId && options.existing !== undefined) {
+      this.calendarLoadPending = true;
+      return;
     }
+    const epoch = ++this.calendarEpoch;
+    this.calendarLoading = true;
+    this.calendarLoadPending = false;
+    try {
+      const res = await loadCalendarFuture(this.ctx, this.chartId, document, options);
+      if (this.disposed || this.document?.series.seriesId !== res.seriesId || epoch !== this.calendarEpoch) return;
+      this.exchangeZone = res.zone; this.future = res.future; this.futureFor = res.seriesId;
+      this.calendarAnchoredAt = res.anchoredOnBars ? res.last : null;
+      const drawingMax = maxDrawingFutureTime(this.document, chartEntry(this.chartId)?.chart?.drawingGroup);
+      this.calendarExhaustedKey = res.exhausted ? `${res.seriesId}|${res.last}|${drawingMax ?? ""}` : null;
+      setExchangeZone(this.chartId, res.zone);
+      if (!this.view || this.scaleStale()) {
+        if (chartEntry(this.chartId).feed.loaded) this.build();
+      } else {
+        this.view.setFuture(res.future);
+        if (this.eventMarks.hasLoadedEvents()) this.eventMarks.sync(this.document, false, this.future);
+      }
+    } finally {
+      if (epoch === this.calendarEpoch) {
+        this.calendarLoading = false;
+        if (this.calendarLoadPending) {
+          this.calendarLoadPending = false;
+          this.ensureFutureCoverage();
+        }
+      }
+    }
+  }
+
+  /** Dynamically page more calendar future bars when live bars consume headroom or a drawing reaches past loaded future coverage. */
+  private ensureFutureCoverage(lastBarTime?: number): void {
+    if (this.disposed || !this.document || this.document.instrument.calendarId === "24_7") return;
+    const seriesId = this.document.series.seriesId;
+    if (this.futureFor !== seriesId || this.future?.kind !== "calendar") return;
+    const entry = chartEntry(this.chartId);
+    const bars = entry?.feed.bars;
+    const last = lastBarTime ?? (entry?.replay?.active && entry.replay.at !== null ? entry.replay.at : bars?.time[bars.time.length - 1]);
+    if (last === undefined) return;
+    const future = this.future;
+    const startIdx = upperBound(future.open, last);
+    const remaining = Math.max(0, future.open.length - startIdx);
+    const lastFutureOpen = future.open.length > 0 ? future.open[future.open.length - 1] : null;
+    const drawingGroup = entry?.chart?.drawingGroup;
+    const drawingMax = maxDrawingFutureTime(this.document, drawingGroup);
+    const needsRefill = remaining < FUTURE_LOW_WATER;
+    const needsDrawingHorizon = drawingMax !== null && drawingMax > last && (lastFutureOpen === null || drawingMax > lastFutureOpen);
+    if (!needsRefill && !needsDrawingHorizon) return;
+    const exhaustedKey = `${seriesId}|${last}|${drawingMax ?? ""}`;
+    if (this.calendarExhaustedKey === exhaustedKey) return;
+    void chartAction(this.chartId, () => this.loadCalendar(this.document!, {
+      anchorMs: last,
+      minUntilMs: drawingMax,
+      existing: this.future,
+      existingZone: this.exchangeZone,
+      drawingGroup,
+    }));
   }
 
   private syncIndicators(all: boolean): void {
@@ -737,23 +1017,35 @@ export class ChartBinding {
       get barsTimeframe() { return self.barsTimeframe; }, set barsTimeframe(v) { self.barsTimeframe = v; },
       get barsInstrument() { return self.barsInstrument; }, set barsInstrument(v) { self.barsInstrument = v; },
       get barsBrick() { return self.barsBrick; }, set barsBrick(v) { self.barsBrick = v; },
+      get partialSeriesId() { return self.partialSeriesId; }, set partialSeriesId(v) { self.partialSeriesId = v ?? ""; },
       get backfilling() { return self.backfilling; }, set backfilling(v) { self.backfilling = v; },
       get keepCenterAt() { return self.keepCenterAt; },
       setKeepCenter: (time: number | null) => { self.keepCenterAt = time; },
       clearKeepCenter: () => { self.keepCenterAt = null; },
-      fetchOlder: (range: { to: number } | { bars: number }) => self.fetchOlder(range),
+      fetchOlder: (range: BackfillRequest) => self.fetchOlder(range),
       documentChanged: chart => this.documentChanged(chart),
       scaleStale: () => this.scaleStale(),
       build: reset => this.build(reset),
       format: () => this.format(),
       reloadCalendarAnchored: (doc, lastTime) => { void chartAction(this.chartId, () => this.loadCalendar(doc, lastTime)); },
+      ensureFutureCoverage: lastTime => this.ensureFutureCoverage(lastTime),
       syncIndicators: all => this.syncIndicators(all),
       syncComparisons: () => this.series.syncComparisons(this.view!, this.document!),
       syncResearch: force => this.research.sync(this.view!, this.document!, force),
       syncEventMarks: reload => this.eventMarks.sync(this.document, reload, this.future),
+      showDrawings: () => this.showDrawings(),
       showFocus: () => this.showFocus(),
       resendView: () => this.viewSync.resend(this.view),
-      onBarsReplaced: () => this.orderFlow?.onBarsReplaced(),
+      onBarsReplaced: () => {
+        if (this.anchorOnNextReplace) {
+          this.anchorOnNextReplace = false;
+          this.view?.anchorToLatest();
+        }
+        this.orderFlow?.onBarsReplaced();
+        this.view?.redrawDrawingLayers();
+      },
+      updateAwayFromLatest: () => this.updateAwayFromLatest(),
+      clearLabelHover: () => this.onLabelHover?.(null),
     };
   }
 
@@ -780,32 +1072,34 @@ export class ChartBinding {
       get backfillToken() { return self.backfillToken; },
       set backfillToken(v: number) { self.backfillToken = v; },
       showFocus: () => this.showFocus(),
-      settleKeepCenter: (completedRange?: { to: number } | { bars: number }, failed?: boolean) => this.settleKeepCenter(completedRange, failed),
-      fetchOlder: (range: { to: number } | { bars: number }) => this.fetchOlder(range),
+      settleKeepCenter: (completedRange?: BackfillRequest, failed?: boolean) => this.settleKeepCenter(completedRange, failed),
+      fetchOlder: (range: BackfillRequest) => this.fetchOlder(range),
+      updateAwayFromLatest: () => this.updateAwayFromLatest(),
       onNotice: (title: string, detail: string) => this.onNotice?.(title, detail),
     };
   }
 
-  private settleKeepCenter(completedRange?: { to: number } | { bars: number }, failed = false): void {
+  private settleKeepCenter(completedRange?: BackfillRequest, failed = false): void {
     const target = this.keepCenterAt;
-    if (target === null) return;
+    if (target == null) return;
     const feed = chartEntry(this.chartId)?.feed;
     if (!this.view || !feed || !feed.bars.time.length) {
       this.keepCenterAt = null;
       return;
     }
     const earliest = feed.bars.time[0];
+    const latest = feed.bars.time[feed.bars.time.length - 1];
     const needsAnotherFetch = !failed
-      && target < earliest
-      && feed.hasMoreBefore
-      && !feed.limitReached
+      && (
+        (target < earliest && feed.hasMoreBefore)
+        || (target > latest && feed.hasMoreAfter)
+      )
       && (!completedRange || !("to" in completedRange) || target < completedRange.to);
     if (needsAnotherFetch) {
       this.fetchOlder({ to: target });
       return;
     }
     this.keepCenterAt = null;
-    const latest = feed.bars.time[feed.bars.time.length - 1];
     if (!this.view.centerOn(Math.max(target, earliest), false) && target > latest) {
       this.view.centerOn(latest, false);
     }
@@ -814,5 +1108,6 @@ export class ChartBinding {
 
   private showFocus(): void { showChartFocus(this.historyHost()); }
   private backfill(): void { backfillChartHistory(this.historyHost()); }
-  private fetchOlder(range: { to: number } | { bars: number }): void { fetchOlderHistory(this.historyHost(), range); }
+  private backfillForward(): void { backfillChartForward(this.historyHost()); }
+  private fetchOlder(range: BackfillRequest): void { fetchOlderHistory(this.historyHost(), range); }
 }

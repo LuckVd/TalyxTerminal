@@ -3,6 +3,7 @@ the panel's private routes and streams, and copying a workspace. The contract is
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -13,7 +14,16 @@ from talyx_sdk.declare import Module
 from talyx_sdk.i18n import t
 from talyx_sdk.process import Call, Context
 
-from . import actions, authoring, changes, exports, migration, object_actions, research
+from . import (
+    actions,
+    authoring,
+    changes,
+    exports,
+    migration,
+    object_actions,
+    profile_migration,
+    research,
+)
 from . import models as m
 from . import wire as w
 from .app import ChartApp
@@ -21,6 +31,9 @@ from .app import ChartApp
 module = Module("chart")
 app: ChartApp | None = None   # the running Chart, set when the process starts
 Answer = dict[str, Any]
+_LOG = logging.getLogger(__name__)
+_OPTIONAL_DEP_ERRORS = frozenset({"unknown_capability", "unavailable", "not_found", "source_disabled", "source_uninstalled"})
+_developer_watch_names: set[str] = set()
 
 
 async def _upgrade_v2_research_layers(ctx: Context) -> None:
@@ -30,6 +43,16 @@ async def _upgrade_v2_research_layers(ctx: Context) -> None:
 
 
 module.data_format(2, {2: _upgrade_v2_research_layers})
+
+module.on_migration(
+    inspect_export=profile_migration.inspect_export,
+    export_bundle=profile_migration.export_bundle,
+    inspect_import=profile_migration.inspect_import,
+    post_import=profile_migration.post_import,
+    replace_paths=profile_migration.CHART_REPLACE_PATHS,
+    extra_replace_paths=profile_migration.CHART_EXTRA_REPLACE_PATHS,
+    preserve_paths=profile_migration.CHART_PRESERVE_PATHS,
+)
 
 module.setting("alertPopup", bool, True, title="Show popup", group="New alerts",
                description="Whether a new alert starts with a desktop popup; each alert can change it.")
@@ -102,6 +125,64 @@ async def start(ctx: Context) -> None:
         app.workspace_opened(workspace)
     app.watch_platform(changes, _follow_workspaces)
     app.watch_platform(await ctx.subscribe("platform.settings.changes"), _follow_settings)
+    app.watch_platform(await ctx.subscribe("platform.modules.changes"), _follow_modules)
+    await _subscribe_developer_events(ctx, app)
+
+
+async def _subscribe_developer_events(ctx: Context, target_app: ChartApp) -> None:
+    """Subscribe to optional Developer document/project events; silently degrade when Developer is absent."""
+    target_app._indicator_fingerprint = target_app._indicator_dir_fingerprint()
+    specs = (
+        ("developer.document_changed", _follow_developer_documents),
+        ("developer.projects_changed", _follow_developer_projects),
+    )
+    for event_name, handler in specs:
+        if event_name in _developer_watch_names:
+            continue
+        try:
+            sub = await ctx.subscribe(event_name)
+        except ContractError as exc:
+            if exc.code in _OPTIONAL_DEP_ERRORS:
+                _LOG.debug("Optional Developer event %s unavailable (%s); falling back to manual/file checks", event_name, exc.code)
+                continue
+            raise
+        _developer_watch_names.add(event_name)
+        target_app.watch_platform(sub, lambda stream, h=handler, name=event_name: _run_developer_watch(stream, h, name, target_app))
+
+
+async def _run_developer_watch(stream, handler, name: str, target_app: ChartApp) -> None:
+    try:
+        await handler(stream, target_app)
+    except ContractError as exc:
+        if exc.code in _OPTIONAL_DEP_ERRORS:
+            _LOG.debug("Optional Developer event %s stopped (%s)", name, exc.code)
+            return
+        raise
+    finally:
+        _developer_watch_names.discard(name)
+
+
+async def _follow_developer_documents(changes, target_app: ChartApp) -> None:
+    """Hot-reload indicator catalog & open charts when Developer saves or deletes a user indicator."""
+    async for change in changes:
+        kind = change.get("kind") if isinstance(change, dict) else None
+        ext = change.get("externalState") if isinstance(change, dict) else None
+        if kind in ("saved", "resolved") or ext == "deleted":
+            target_app.schedule_indicator_sync()
+
+
+async def _follow_developer_projects(changes, target_app: ChartApp) -> None:
+    """Refresh Chart's user indicator catalog when Developer project files change."""
+    async for _change in changes:
+        target_app.schedule_indicator_sync()
+
+
+async def _follow_modules(changes) -> None:
+    """Derived-value indicators, alerts, and optional Developer hooks react when modules change."""
+    async for _change in changes:
+        await app.modules_changed()
+        if app is not None and getattr(app, "ctx", None) is not None:
+            await _subscribe_developer_events(app.ctx, app)
 
 
 async def _follow_workspaces(changes) -> None:
@@ -155,7 +236,7 @@ async def read_chart(input: m.ReadChartInput, call: Call) -> Answer:
 async def read_data(input: m.ReadDataInput, call: Call) -> Answer:
     """Bars and indicator values, as columns: of a chart (chartId: its series and every indicator on it, the values
     it shows), or of a symbol and timeframe with indicators computed without a chart (indicators: [{name,
-    params}], names from read_indicator). Rows are closed bars, oldest first, the latest `limit` (default 100, max
+    params, source?}], names from read_indicator, including source="derived" with "<provider>:<key>" metrics). Rows are closed bars, oldest first, the latest `limit` (default 100, max
     500) of the window Chart computes on (the latest 10,000 bars, the same window charts and alerts use, so the values
     are the chart's; for a series Market has not stored yet, a read with indicators answers once Market has filled
     that window, which can take a minute or more, and bars alone as soon as the asked rows are in); nextCursor pages
@@ -180,9 +261,9 @@ async def read_data(input: m.ReadDataInput, call: Call) -> Answer:
                examples=[{"operation": {"op": "create", "symbol": "AAPL", "timeframe": "1d", "indicators": [{"name": "sma", "params": {"period": 200}}, {"name": "rsi", "params": {"period": 14}}]}},
                          {"operation": {"op": "edit", "chartId": "chart-1a2b", "baseRevision": 7, "changes": [{"kind": "indicator", "name": "ema", "params": {"period": 50}}]}}])
 async def write_chart(input: m.WriteChartInput, call: Call) -> m.ChartChangeResult:
-    """op=create makes a new chart {symbol, timeframe, chartType?, priceBasis?, adjustment?, indicators [{name, params}]}
-    (oscillators get their own pane) and returns chartId, revision and openTarget; show it with platform.panels.open_target.
-    op=edit applies changes at baseRevision (adding or changing selection, chart_type, indicator, drawing, comparison, layer).
+    """op=create makes a new chart {symbol, timeframe, chartType?, priceBasis?, adjustment?, indicators [{name, params, source?}]}
+    (oscillators and external derived metrics get their own pane; external metrics use source="derived" and name="<provider>:<key>") and returns chartId, revision and openTarget; show it with platform.panels.open_target.
+    op=edit applies changes at baseRevision (adding or changing selection, chart_type, indicator, drawing, comparison, layer); edits/removals/undo/redo on sync="layout" drawings automatically mirror to peer charts in the same layout.
     op=remove deletes indicators, drawings, comparisons or layers by id at baseRevision.
     op=delete deletes a chart document and closes its slot in mounted panels.
     op=undo / op=redo steps a chart's undo stack. Create also accepts layers:[ResearchLayer|FileRef], importId or copyOf alone.
@@ -222,7 +303,12 @@ async def backfill_chart(input: m.BackfillChart, call: Call) -> w.BackfillResult
     history with read_data or export_chart. Returns loaded, reachedStart and limitReached."""
     if (input.to is None) == (input.bars is None):
         raise ContractError("invalid_input", t("Give exactly one of to and bars"))
-    body = w.Backfill(chartId=input.chartId, bars=input.bars, to=actions.ms_of(input.to, "to") if input.to is not None else None)
+    body = w.Backfill(
+        chartId=input.chartId,
+        bars=input.bars,
+        to=actions.ms_of(input.to, "to") if input.to is not None else None,
+        direction=input.direction,
+    )
     return await app.backfill(actions.workspace_of(call), body)
 
 
@@ -270,10 +356,10 @@ async def write_template(input: m.WriteTemplate, call: Call) -> Answer:
 @module.action(effects=["read"], errors=["not_found", "invalid_input", "too_large"],
                examples=[{"view": "one", "name": "rsi"}])
 async def read_indicator(input: m.ReadIndicatorInput, call: Call) -> Answer:
-    """The indicator library. view=list: built-in and user indicators (name, source, title, shortTitle, category,
-    overlay), filter by query, category or source, 100 per page. view=one: description, visibleRange, inputs, outputs,
+    """The indicator library. view=list: built-in, user, and external derived indicators (name, source, title, shortTitle, category,
+    overlay), filter by query, category or source ("builtin", "user", "derived"), 100 per page. view=one: description, visibleRange, inputs, outputs,
     alertConditions, load error/line, and user file uri. Pass includeSource=true (and optional file for multi-file
-    folders) to read sourceCode and list folder files directly for both built-in and user indicators."""
+    folders) to read sourceCode and list folder files; long files paginate within 20,000 characters via startChar/nextChar (and nextCursor)."""
     return await actions.read_indicator(app, _value(input), call)
 
 
@@ -285,7 +371,7 @@ async def read_indicator(input: m.ReadIndicatorInput, call: Call) -> Answer:
 }}, errors=["not_found", "invalid_input", "conflict"],
                examples=[{"operation": {"op": "create", "name": "distance.py", "content": "\"\"\"@pyne\"\"\"\nfrom pynecore.lib import close, plot, script, ta\n\n@script.indicator(\"Distance from MA\", overlay=False)\ndef main():\n    plot(close - ta.sma(close, 50), \"Distance\")\n"}}])
 async def write_indicator(input: m.WriteIndicatorInput, call: Call) -> m.IndicatorWritten:
-    """Save a user indicator and run static AST pre-check + load check + 80-bar synthetic smoke run (guide:
+    """Save a user indicator and run static AST pre-check + load check + 260-bar synthetic smoke run (guide:
     platform.ai.guide {module:"chart", topic:"indicators"}). op=create writes a new file, op=update replaces a file,
     op=delete removes an indicator, op=reload hot-reloads the catalog and open charts. Works even without Developer.
     Returns check with title, overlay, inputs, outputs, allNaOutputs, warnings, smokeRun, and error/line."""
@@ -318,7 +404,7 @@ async def write_alert(input: m.WriteAlertInput, call: Call) -> Answer:
     """Create and manage alerts. They watch while the workspace is open, on realtime bars only. op=create {target,
     conditions, frequency, expiresAt, message, name, channels}: target {chartId} (that chart's series), {symbol,
     timeframe} or {watchlistId, timeframe}; up to 5 conditions that must all hold: {left, op, right} with operands
-    price, indicator, drawing (a chart's drawing; not on watchlists), value; channel ops take a
+    price, indicator (builtin, user, or external source="derived" with name="<provider>:<key>" and output="value"), drawing (a chart's drawing; not on watchlists), value; channel ops take a
     channel drawing or right and right2; moving ops take left, amount and bars; triggered takes an alertcondition.
     frequency once (default), once_per_bar, once_per_bar_close, once_per_minute. op=update at its revision merges:
     the fields given replace, null clears an optional one, the rest stay; op=update_latest switches an outdated alert

@@ -31,7 +31,7 @@ from talyx_sdk.i18n import t
 
 from vocabulary.identity import normalize_timeframe, timeframe_nanoseconds
 
-from . import bars, calendars, codes
+from . import bars, calendars, codes, derived
 from .common import DAY_NS, NS, MarketError, now_ns
 from .routing import in_worker
 from .store import DocumentStore, SeriesKey
@@ -333,7 +333,7 @@ class WriteData:
             seen = set()
             for i, (moment, *_, line) in enumerate(items):
                 matches = {id_ for lo, hi, id_ in holders if lo <= moment and (hi is None or moment < hi)}
-                if len(matches) > 1 or not matches and (holders or parsed.market not in ("US", "CN", "HK")):
+                if len(matches) > 1 or not matches and (holders or parsed.market not in ("US", "CN", "HK", "TW")):
                     parsed.rejected.append({"line": line, "reason": t("No unique {market} instrument for {code} on this date", market=parsed.market, code=code)})
                     continue
                 instrument_id = next(iter(matches), None)
@@ -375,19 +375,122 @@ class WriteData:
             keys = [key for key in store.keys(environment=environment) if (store.pointer(key) or {}).get("source") == source]
             actions = [i for i in self.market.actions.documents.ids()
                        if environment == "production" and self.market.actions.read(i).get("source") == source]
+        elif operation.get("market") or operation.get("venue"):
+            wanted = operation.get("kinds")
+            if not wanted:
+                raise MarketError("invalid_input", t("Deleting by market or venue requires kinds"))
+            target_market = str(operation.get("market") or "").strip()
+            target_venue = str(operation.get("venue") or "").strip()
+
+            def _matches_scope(rec: dict | None) -> bool:
+                if rec is None:
+                    return False
+                rec_venue = str(rec.get("venueId") or "")
+                if target_venue:
+                    tv_low = target_venue.lower()
+                    if tv_low == "mt5:*":
+                        if not rec_venue.lower().startswith("mt5:"):
+                            return False
+                    elif rec_venue.lower() != tv_low:
+                        return False
+                if target_market:
+                    tm_low = target_market.lower()
+                    if tm_low == "crypto":
+                        if rec.get("identityVersion") != 1 and str(rec.get("assetClass") or "").lower() != "crypto":
+                            return False
+                    elif tm_low in ("mt5", "mt5:*"):
+                        if not rec_venue.lower().startswith("mt5:"):
+                            return False
+                    elif rec_venue.lower() != tm_low:
+                        return False
+                return True
+
+            rec_cache: dict[str, dict | None] = {}
+            for key in store.keys(environment=environment):
+                if key.import_id:
+                    continue
+                if not any(_kind_matches(item, key) for item in wanted):
+                    continue
+                if key.instrument_id not in rec_cache:
+                    rec_cache[key.instrument_id] = self.market.identity.record(key.instrument_id)
+                if _matches_scope(rec_cache[key.instrument_id]):
+                    keys.append(key)
+            if environment == "production" and any(item["kind"] == "actions" for item in wanted):
+                for inst_id in self.market.actions.documents.ids():
+                    if inst_id not in rec_cache:
+                        rec_cache[inst_id] = self.market.identity.record(inst_id)
+                    if _matches_scope(rec_cache[inst_id]):
+                        actions.append(inst_id)
         else:
-            if not operation.get("symbols"):
-                raise MarketError("invalid_input", t("Name symbols with kinds, an importId or a sourceId"))
             wanted = operation.get("kinds") or [{"kind": "bars"}]
-            for symbol in operation["symbols"]:
-                record = (await self.market.instruments.resolve({"text": symbol, "environment": environment}))["instrument"]
-                for key in store.keys(record["instrumentId"], environment=environment):
+            symbols = operation.get("symbols")
+            if not symbols:
+                derived_only = bool(wanted) and all(
+                    item.get("kind") == "derived_value" and item.get("provider") and item.get("key")
+                    for item in wanted
+                )
+                if not derived_only:
+                    raise MarketError("invalid_input", t("Name symbols, market/venue with kinds, an importId or a sourceId"))
+                for key in store.keys(environment=environment):
                     if key.import_id:
                         continue
                     if any(_kind_matches(item, key) for item in wanted):
                         keys.append(key)
-                if environment == "production" and any(item["kind"] == "actions" for item in wanted):
-                    actions.append(record["instrumentId"])
+            else:
+                for symbol in symbols:
+                    if derived.is_derived_storage_id(symbol):
+                        for key in store.keys(symbol, environment=environment):
+                            if not key.import_id and any(_kind_matches(item, key) for item in wanted):
+                                keys.append(key)
+                        continue
+                    matched_global = next(
+                        (
+                            item
+                            for item in wanted
+                            if item.get("kind") == "derived_value"
+                            and item.get("provider")
+                            and item.get("key")
+                            and derived.is_global_instrument({"instrumentId": symbol}, item["provider"], item["key"])
+                        ),
+                        None,
+                    )
+                    if matched_global is not None:
+                        for key in store.keys(derived.global_storage_id(matched_global["provider"]), environment=environment):
+                            if not key.import_id and any(_kind_matches(item, key) for item in wanted):
+                                keys.append(key)
+                        continue
+                    record = (
+                        self.market.identity.record(symbol)
+                        if symbol.startswith(("vi1_", "vi2_"))
+                        else None
+                    )
+                    if record is None:
+                        record = (await self.market.instruments.resolve({"text": symbol, "environment": environment}))["instrument"]
+                    for key in store.keys(record["instrumentId"], environment=environment):
+                        if key.import_id:
+                            continue
+                        if any(_kind_matches(item, key) for item in wanted):
+                            keys.append(key)
+                    for item in wanted:
+                        if item.get("kind") != "derived_value" or not item.get("provider") or not item.get("key"):
+                            continue
+                        resolved = self.market.registry.resolve_derived(
+                            record, item["provider"], item["key"], item.get("timeframe"), include_unusable=True
+                        )
+                        extra_ids = (
+                            [resolved.storage_instrument_id]
+                            if resolved is not None
+                            else derived.candidate_storage_ids(record, item["provider"], item["key"])
+                        )
+                        for sid in extra_ids:
+                            if sid == record["instrumentId"]:
+                                continue
+                            for key in store.keys(sid, environment=environment):
+                                if not key.import_id and _kind_matches(item, key):
+                                    keys.append(key)
+                    if environment == "production" and any(item["kind"] == "actions" for item in wanted):
+                        actions.append(record["instrumentId"])
+        keys = list(dict.fromkeys(keys))
         deleted = 0
         for key in keys:
             pointer = store.pointer(key) or {}
@@ -434,7 +537,21 @@ def _kind_matches(item: dict, key: SeriesKey) -> bool:
         if item.get("priceBasis") and item["priceBasis"] != key.price_basis:
             return False
         return True
-    return key.capability == kind
+    if kind == "derived_value":
+        if key.capability != "derived_value":
+            return False
+        if item.get("provider") and item["provider"] != key.provider:
+            return False
+        if item.get("key") and item["key"] != key.key:
+            return False
+        if item.get("timeframe") and item["timeframe"] != key.timeframe:
+            return False
+        return True
+    if key.capability != kind:
+        return False
+    if item.get("timeframe") and item["timeframe"] != key.timeframe:
+        return False
+    return True
 
 
 def _common_gap(grouped: dict, date_only: bool) -> str:

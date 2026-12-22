@@ -97,6 +97,7 @@ class Drawing(Model):
     locked: bool = False
     visible: bool = True
     name: Name | None = None
+    sync: Literal["layout"] | None = None
 
     @model_validator(mode="after")
     def tool_rules(self):
@@ -109,6 +110,8 @@ class Drawing(Model):
             raise ValueError(f"A {self.tool} drawing has no text")
         if self.tool in PRICE_PANE_TOOLS and self.paneId != PRICE_PANE:
             raise ValueError(f"A {self.tool} drawing belongs to the price pane")
+        if self.sync is not None and self.paneId != PRICE_PANE:
+            raise ValueError("Only price-pane drawings can sync in layout")
         return self
 
 
@@ -120,9 +123,17 @@ class Pane(Model):
 
 
 class IndicatorRef(Model):
-    """A built-in indicator by name (``rsi``) or a user indicator by its Developer project id."""
-    source: Literal["builtin", "user"]
+    """A built-in indicator (``rsi``), user indicator (Developer project id), or external derived metric (``<provider>:<key>``)."""
+    source: Literal["builtin", "user", "derived"]
     id: Annotated[str, Field(min_length=1, max_length=256)]
+
+    @model_validator(mode="after")
+    def check_derived_id(self):
+        if self.source == "derived":
+            from .derived import parse_derived_id
+            if parse_derived_id(self.id) is None:
+                raise ValueError("A derived indicator id must be '<provider>:<key>' matching ^[a-z][a-z0-9_-]{0,63}$")
+        return self
 
 
 class PlotStyle(Model):
@@ -218,6 +229,9 @@ class ChartDocument(Model):
         if any(item.paneId not in panes for item in self.indicators) or any(
                 item.paneId not in panes for group in self.drawings.values() for item in group):
             raise ValueError("Indicators and drawings sit on existing panes")
+        for key, group in self.drawings.items():
+            if any(key.endswith(f":{bt}") for bt in BRICK_TYPES) and any(item.sync is not None for item in group):
+                raise ValueError("Brick chart drawings cannot sync in layout")
         return self
 
 
@@ -234,7 +248,7 @@ def drawing_group(document: ChartDocument) -> str:
 
 
 class DrawingPatch(Model):
-    """Fields replace; ``text: null`` removes the text."""
+    """Fields replace; ``text: null``, ``name: null`` and ``sync: null`` clear the field."""
     points: list[Point] | None = None
     paneId: Id | None = None
     text: str | None = None
@@ -244,6 +258,7 @@ class DrawingPatch(Model):
     locked: bool | None = None
     visible: bool | None = None
     name: Name | None = None
+    sync: Literal["layout"] | None = None
 
 
 class DrawingAdd(Model):

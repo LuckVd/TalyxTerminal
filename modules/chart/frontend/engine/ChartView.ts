@@ -20,7 +20,8 @@ import type { DrawingLayer } from "./drawingLayer";
 import type { PriceLabels } from "./priceLabels";
 import { PaneLayout } from "./paneLayout";
 import type { DrawingSurface, PaneHit } from "../drawings/controller";
-import type { Point } from "../drawings/types";
+import type { Drawing, Point } from "../drawings/types";
+import type { AnchoredVwapPrefix } from "../drawings/statisticalOverlays";
 import {
   ChartScaleController,
   FOOTPRINT_SCALE_MARGINS,
@@ -85,6 +86,7 @@ export class ChartView implements DrawingSurface {
   private mainPriceLineColor = "";
   private paneIds: string[] = ["price"];
   get pricePane(): number { return this.paneIds.indexOf("price"); }
+  paneIdAt(index: number): string | null { return this.paneIds[index] ?? null; }
   private readonly paneLayout: PaneLayout;
   private readonly priceScale: ChartScaleController;
   private readonly overlays: ChartOverlayManager;
@@ -100,6 +102,8 @@ export class ChartView implements DrawingSurface {
   set side(value: ScaleSide) { this.priceScale.side = value; }
   /** Value of one price unit for position readouts, when the instrument says it. */
   pointValue: number | null = null;
+  /** Optional pre-window VWAP prefix resolver for long Anchored VWAP drawings. */
+  avwapPrefixResolver: ((drawing: Drawing) => AnchoredVwapPrefix | null) | null = null;
 
   constructor(readonly element: HTMLElement, private options: ChartViewOptions, bars: Bars) {
     this.paneLayout = new PaneLayout(element, tops => this.options.panePositions?.(tops));
@@ -151,6 +155,7 @@ export class ChartView implements DrawingSurface {
       getWhitespace: () => this.whitespace, getColors: () => this.options.colors, getBars: () => this.bars,
       getTimeMap: () => this.timeMap, getType: () => this.type, isFootprintCanvasActive: () => this.footprintCanvasActive,
       getSide: () => this.side, getPointValue: () => this.pointValue,
+      getAvwapPrefix: (drawing: Drawing) => this.avwapPrefixResolver?.(drawing) ?? null,
     };
   }
 
@@ -209,6 +214,7 @@ export class ChartView implements DrawingSurface {
     // An empty window (another series loading) has no place of its own: the next one opens at the newest bar.
     const placing = this.nav.beginPlacing(bars.time.length ? keep : null);
     this.bars = bars;
+    this.overlays.invalidateGeometry();
     this.options = { ...this.options, box };
     this.timeMap = new TimeMap(bars, this.future);
     const last = bars.time.length - 1;
@@ -236,6 +242,8 @@ export class ChartView implements DrawingSurface {
     this.timeMap = new TimeMap(this.bars, future);
     this.futureFrom = Number.NaN;
     this.extendFuture();
+    this.overlays.redrawDrawingLayers();
+    this.overlays.notifyPaint();
   }
 
   fitSnapshot(): void { this.nav.fitSnapshot(); }
@@ -431,6 +439,7 @@ export class ChartView implements DrawingSurface {
   }
 
   barSpacing(): number { return this.nav.barSpacing(); }
+  hasUserInteracted(): boolean { return this.nav.hasUserInteracted(); }
   viewportWidth(): number { return this.nav.viewportWidth(); }
   isAwayFromLatest(): boolean { return this.nav.isAwayFromLatest(); }
   anchorToLatest(spacing?: number, interactive?: boolean): void { this.nav.anchorToLatest(spacing, interactive); }
@@ -509,7 +518,7 @@ export class ChartView implements DrawingSurface {
     const price = layer.series.coordinateToPrice(y);
     if (!range || width <= 0 || price === null) return null;
     const logical = (range.from - 0.5) + (x / width) * (range.to - range.from + 1);
-    const instant = this.timeMap.toTime(logical);
+    const instant = this.timeMap.toTimeClamped(logical);
     return instant === null ? null : { time: Math.round(instant), price };
   }
 
@@ -521,6 +530,7 @@ export class ChartView implements DrawingSurface {
   attachDrawingLayers(): void { this.overlays.attachDrawingLayers(); }
   layer(pane: number): DrawingLayer | null { return this.overlays.layer(pane); }
   layers(): DrawingLayer[] { return this.overlays.layers(); }
+  redrawDrawingLayers(): void { this.overlays.redrawDrawingLayers(); }
 
   /** The price at a height in the price pane. */
   priceAt(y: number): number | null { return this.main.coordinateToPrice(y); }

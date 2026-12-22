@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import time
@@ -24,11 +25,13 @@ from pathlib import Path
 
 from talyx_sdk.i18n import t
 
-from ..derived import derived_of
+from ..derived import derived_of, parse_derived_suffix
 from ..marketdata import market_timeframe
 from . import history
-from .process import PineProcess, WorkerGone
+from .process import PineProcess, WorkerGone, extract_log_error_summary
 from .visible import VIEW
+
+LOG = logging.getLogger(__name__)
 
 START_SECONDS = 120.0
 STEP_SECONDS = 10.0
@@ -36,9 +39,21 @@ DESCRIBE_SECONDS = 15.0
 SMOKE_SECONDS = 8.0
 RETIRE_SECONDS = 60.0  # a replaced history file stays this long: children of the runs it fed may still read it
 SLEEP_JUMP_SECONDS = 3.0  # monotonic gap larger than this indicates OS sleep/suspend/process freeze
-MAX_BARS = 30_000
+MAX_BARS = 50_000
 MAX_SECONDARY_BARS = 200_000
 POOL = min(8, max(2, (os.cpu_count() or 2) // 2))  # default worker processes
+
+
+def _norm_need(need: tuple[str, str] | tuple[str, str, str]) -> tuple[str, str] | tuple[str, str, str]:
+    """Normalize secondary feed keys: 2-tuple ``(symbol, tf)`` for live global scope ``""``,
+    3-tuple ``(scope, symbol, tf)`` for isolated historical/replay scopes."""
+    if len(need) == 3 and not need[0]:
+        return (need[1], need[2])
+    return need
+
+
+def _split_need(need: tuple[str, str] | tuple[str, str, str]) -> tuple[str, str, str]:
+    return ("", need[0], need[1]) if len(need) == 2 else need
 
 
 def pool_size(sites: tuple[str, ...]) -> int:
@@ -60,6 +75,12 @@ def series_unavailable(symbol: str, timeframe: str, reason: str) -> str:
         except ValueError:
             pass  # a timeframe Market has no name for: the script's own spelling
         return t("No {timeframe} bars for {symbol}: {reason}", timeframe=timeframe, symbol=symbol, reason=reason)
+    parsed = parse_derived_suffix(derived[1])
+    if parsed is not None:
+        metric = f"{parsed[0]}:{parsed[1]}"
+        if derived[0]:
+            return t("No {kind} for {symbol}: {reason}", kind=metric, symbol=derived[0], reason=reason)
+        return t("No {kind}: {reason}", kind=metric, reason=reason)
     kind = {"_MARK": t("mark price"), "_INDEX": t("index price"), "_OI": t("open interest"),
             "_FR": t("funding rate")}[derived[1]]
     return t("No {kind} for {symbol}: {reason}", kind=kind, symbol=derived[0], reason=reason)
@@ -106,12 +127,14 @@ class Instance:
     needs: set = field(default_factory=set)  # (symbol, timeframe) of request.security
     worker: tuple | None = None  # the key of the worker process it runs in
     run: int = 0  # each start is a new run; messages of an earlier run are dropped
+    signals: dict | None = None  # external signal snapshot for reads_signals instances
+    isolated: bool = False  # standalone snapshot instance (never shared in PineEngine.instances)
 
     def share_key(self) -> tuple:
         return (self.key, self.definition, json.dumps(self.params, sort_keys=True))
 
     def enqueue_step(self, budget: float, kind: str) -> None:
-        if kind == "forming" and self.pending_meta and self.pending_meta[-1][0] == "forming":
+        if kind in ("forming", "signal") and self.pending_meta and self.pending_meta[-1][0] == kind:
             self.pending_meta[-1][1] += 1
             return
         if not self.pending:
@@ -147,7 +170,8 @@ class Instance:
             self.output, self.error = None, message
             return message
         if op == "replace":
-            self.output = {"meta": message["meta"], "behindChart": message["behindChart"],
+            self.output = {"meta": message["meta"], "overlay": bool(message.get("overlay", False)),
+                           "behindChart": message["behindChart"],
                            "noScale": message["noScale"], "time": list(message["time"]),
                            "drawings": keyed(message["drawings"]) if "drawings" in message else None,
                            "values": {key: list(value) for key, value in message["values"].items()},
@@ -196,7 +220,8 @@ class Instance:
         """The kept output as one replace item (for a consumer attaching late), copied: the kept
         columns grow with later appends while the item may still wait to be sent."""
         output = self.output
-        item = {"op": "replace", "meta": output["meta"], "behindChart": output["behindChart"],
+        item = {"op": "replace", "meta": output["meta"], "overlay": bool(output.get("overlay", False)),
+                "behindChart": output["behindChart"],
                 "noScale": output["noScale"], "time": list(output["time"]),
                 "values": {key: list(value) for key, value in output["values"].items()},
                 "colors": {key: list(value) for key, value in output["colors"].items()},
@@ -280,9 +305,14 @@ class Worker:
         if op == "need":  # PyneCore resolved a request.security context of the script
             if self.active is instance:
                 self._pause_active(now)
-            need = (message["symbol"], message["timeframe"])
+            need = _norm_need((str(message.get("scope") or ""), message["symbol"], message["timeframe"]))
             instance.needs.add(need)
             self.engine.need(self, need, instance, calc_bars_count=message.get("calc_bars_count"))
+            return
+        if op == "needs_restart":
+            if self.active is instance:
+                self._pause_active(now)
+            self.start(instance)
             return
         if self.active is instance:
             self._pause_active(now)
@@ -298,6 +328,20 @@ class Worker:
             instance.running = False
             if "series" in message:  # a series the script reads that the worker could not get: said in words
                 message["message"] = worker_series_error(*message.pop("series"))
+            else:
+                err_msg = str(message.get("message") or "")
+                if "died unexpectedly" in err_msg or "exit code" in err_msg:
+                    tail = self.process.log_tail()
+                    summary = extract_log_error_summary(tail)
+                    LOG.warning(
+                        "Pine security child failed (%s, id=%s): %s%s",
+                        self.process.log.name,
+                        instance.id,
+                        err_msg,
+                        f" | log: {summary}" if summary else "",
+                    )
+                    if summary and summary not in err_msg:
+                        message["message"] = f"{err_msg} — {summary}"[:2000]
         item = instance.apply(message)
         for listener in list(instance.listeners):
             listener(item)
@@ -350,9 +394,12 @@ class Worker:
         instance.running = False
         instance.since = time.monotonic()
         definition = instance.definition
-        self.process.send({"op": "start", "id": instance.id, "run": instance.run, "series": instance.key,
-                           "path": str(definition.path), "root": str(definition.root) if definition.root else None,
-                           "params": instance.params})
+        payload = {"op": "start", "id": instance.id, "run": instance.run, "series": instance.key,
+                   "path": str(definition.path), "root": str(definition.root) if definition.root else None,
+                   "params": instance.params}
+        if instance.signals is not None:
+            payload["signals"] = instance.signals
+        self.process.send(payload)
 
     async def close(self) -> None:
         self.watchdog.cancel()
@@ -371,10 +418,11 @@ class PineEngine:
         self.abandoned: set[Instance] = set()
         self.feeds: dict[str, dict] = {}
         # request.security: Chart supplies another symbol's or timeframe's bars from a start time
-        # (``supply`` starts that, the returned callable ends it); bars go to the workers that asked.
+        # (``supply`` / ``supply_scoped`` starts that, the returned callable ends it); bars go to the workers that asked.
         self.supply: Callable[[str, str, int | None], Callable[[], None]] | None = None
-        self.secondaries: dict[tuple[str, str], dict] = {}
-        self.supplies: dict[tuple[str, str], tuple[Callable[[], None], int | None]] = {}  # (stop, start)
+        self.supply_scoped: Callable[[str, str, str, int | None, int | None], Callable[[], None]] | None = None
+        self.secondaries: dict[tuple[str, str] | tuple[str, str, str], dict] = {}
+        self.supplies: dict[tuple[str, str] | tuple[str, str, str], tuple[Callable[[], None], int | None, int | None]] = {}  # (stop, start, end)
         self.history = logs / "history"  # secondary histories for the workers (history.py), beside their logs
         shutil.rmtree(self.history, ignore_errors=True)  # what an earlier run left
         # A feed nothing reads any more is let go after this long: an input change starts the
@@ -388,19 +436,89 @@ class PineEngine:
 
     # ── series ──
 
+    def _uses_scoped_supply(self) -> bool:
+        return self.supply_scoped is not None and (
+            self.supply is None or getattr(self.supply, "__self__", None) is getattr(self.supply_scoped, "__self__", None)
+        )
+
+    def _effective_scope(self, feed: dict) -> str:
+        scope = feed.get("scope", "")
+        if scope and self.supply is not None and not self._uses_scoped_supply():
+            return ""
+        return scope
+
     def series_message(self, key: str) -> dict:
         feed = self.feeds[key]
-        return {"op": "series", "series": key, "syminfo": feed["syminfo"], "bars": feed["bars"],
-                "replay": feed.get("replay", False)}
+        # Snapshot column lists so ``asyncio.to_thread(orjson.dumps, ...)`` never races with
+        # concurrent ``bar()``/``bars()`` mutations on the event loop.
+        return {
+            "op": "series",
+            "series": key,
+            "syminfo": dict(feed["syminfo"]),
+            "bars": {name: list(values) for name, values in feed["bars"].items()},
+            "replay": feed.get("replay", False),
+            "scope": self._effective_scope(feed),
+        }
+
+    def _drop_scoped_secondaries(self, scope: str) -> None:
+        """Cancel and drop all worker-cached secondary feeds bound to ``scope`` before starting a new window."""
+        if not scope:
+            return
+        targets = {need for need in self.supplies if len(need) == 3 and need[0] == scope} | {
+            need for need in self.secondaries if len(need) == 3 and need[0] == scope
+        }
+        for worker in self.workers.values():
+            for need in list(worker.secondaries):
+                if len(need) == 3 and need[0] == scope:
+                    targets.add(need)
+        for need in targets:
+            _sc, symbol, timeframe = _split_need(need)
+            supplied = self.supplies.pop(need, None)
+            if supplied is not None:
+                supplied[0]()
+            old_data = self.secondaries.pop(need, None)
+            if old_data is not None:
+                self.discard(old_data)
+            for worker in self.workers.values():
+                worker.secondaries.discard(need)
+                for inst in worker.instances.values():
+                    if inst.key == scope:
+                        inst.needs.discard(need)
+                if worker.state()[0] == "ok":
+                    worker.process.send({
+                        "op": "feed_drop",
+                        "scope": scope,
+                        "symbol": symbol,
+                        "timeframe": timeframe,
+                    })
 
     def set_series(self, key: str, syminfo: dict, bars: dict, forming: dict | None, *,
-                   whole: bool = True, replay: bool = False, forming_seq: int | None = None) -> None:
+                   whole: bool = True, replay: bool = False, historical: bool = False,
+                   forming_seq: int | None = None, end: int | None = None) -> None:
         """A feed's window (closed bars as columns) and its forming bar; every instance on it
         recomputes and sends a replace. ``whole`` is False for Market's newest page while it fills
-        the rest: shown at once, its instances get no request.security feeds until the whole window."""
+        the rest: shown at once, its instances get no request.security feeds until the whole window.
+        When ``historical`` or ``replay`` is True (and scoped supply is available), secondary feeds
+        are strictly scoped to ``key`` so historical/replay windows never collide with live charts or alerts.
+        ``end`` optionally supplies an explicit upper bound (e.g. a replay feed's full buffer end)."""
+        prev = self.feeds.get(key)
+        allow_scope = self._uses_scoped_supply() or self.supply is None
+        scope = key if ((historical or replay) and allow_scope) else ""
+        times = bars.get("time") or ()
+        close_times = bars.get("closeTime") or ()
+        bound_end = end if end is not None else (close_times[-1] if close_times else (times[-1] if times else None))
+        bounds = (times[0], bound_end) if times else None
+        prev_scope = prev.get("scope", "") if prev is not None else ""
+        prev_times = (prev["bars"].get("time") or ()) if prev is not None else ()
+        prev_closes = (prev["bars"].get("closeTime") or ()) if prev is not None else ()
+        prev_end = prev.get("end") if prev is not None else None
+        prev_bound_end = prev_end if prev_end is not None else (prev_closes[-1] if prev_closes else (prev_times[-1] if prev_times else None))
+        prev_bounds = (prev_times[0], prev_bound_end) if prev_times else None
+        if (scope != "" and bounds != prev_bounds) or (prev_scope != "" and prev_scope != scope):
+            self._drop_scoped_secondaries(prev_scope or scope)
         self.feeds[key] = {"syminfo": syminfo, "bars": {name: list(values) for name, values in bars.items()},
                            "forming": forming, "forming_seq": forming_seq if forming is not None else None,
-                           "whole": whole, "replay": replay}
+                           "whole": whole, "replay": replay, "historical": historical, "scope": scope, "end": end}
         for worker in self.workers.values():
             if key in worker.series and worker.state()[0] == "ok":
                 worker.process.send(self.series_message(key))
@@ -464,15 +582,24 @@ class PineEngine:
 
     # ── other symbols and timeframes (request.security) ──
 
-    def need(self, worker: Worker, need: tuple[str, str], instance: Instance, *, calc_bars_count: int | None = None) -> None:
+    def _start_supply(self, scope: str, symbol: str, timeframe: str, start: int | None, end: int | None) -> Callable[[], None]:
+        if self._uses_scoped_supply():
+            return self.supply_scoped(scope, symbol, timeframe, start, end)
+        return self.supply(symbol, timeframe, start)
+
+    def need(self, worker: Worker, need: tuple[str, str] | tuple[str, str, str], instance: Instance, *,
+             calc_bars_count: int | None = None) -> None:
         """A feed an instance reads, from the start of its chart's window (or bounded by the script's
-        ``calc_bars_count``). A supply that starts later is replaced by one from the earlier start,
-        whose history this worker then gets (not the narrower one: the instance would start again
-        when it is replaced). On Market's newest page the feed is supplied as its own standard window
-        (no start), so the script draws at once; the whole window starts it again from its own first
-        bar, and that start replaces the supply."""
+        ``calc_bars_count``). Historical and replay series carry a non-empty ``scope`` and an explicit
+        ``end`` timestamp so their secondary feeds are strictly isolated from shared live feeds."""
+        scope, symbol, timeframe = _split_need(need)
+        need = _norm_need(need)
         feed = self.feeds[instance.key]
         times = feed["bars"]["time"]
+        close_times = feed["bars"].get("closeTime") or []
+        is_bounded = bool(feed.get("historical") or feed.get("replay"))
+        default_end = (close_times[-1] if close_times else times[-1]) if times else None
+        end = (feed["end"] if feed.get("end") is not None else default_end) if is_bounded else None
         if feed["whole"] and times:
             if isinstance(calc_bars_count, int) and calc_bars_count > 0:
                 start = times[max(0, len(times) - calc_bars_count)]
@@ -481,29 +608,45 @@ class PineEngine:
         else:
             start = None
         supplied = self.supplies.get(need)
-        if supplied is None or start is not None and (supplied[1] is None or start < supplied[1]):
+        should_replace = (
+            supplied is None
+            or (scope != "" and (supplied[1] != start or supplied[2] != end))
+            or (scope == "" and start is not None and (supplied[1] is None or start < supplied[1]))
+        )
+        if should_replace:
             if supplied is not None:
                 supplied[0]()
-            self.supplies[need] = (self.supply(*need, start), start)
+                # Withdraw stale READY in workers before the expanded history arrives so waiting instances
+                # never read the narrower file while the replacement is being fetched.
+                old_data = self.secondaries.get(need)
+                if old_data is not None:
+                    old_data["file"] = None
+                for target_worker in self.workers.values():
+                    if need in target_worker.secondaries and target_worker.state()[0] == "ok":
+                        target_worker.process.send({"op": "feed_drop", "scope": scope, "symbol": symbol, "timeframe": timeframe})
+            self.supplies[need] = (self._start_supply(scope, symbol, timeframe, start, end), start, end)
             return
         data = self.secondaries.get(need)
         if data is not None and data["file"] is not None and need not in worker.secondaries:
             worker.secondaries.add(need)
             worker.process.send(self.secondary_message(need))
 
-    def secondary_message(self, need: tuple[str, str]) -> dict:
+    def secondary_message(self, need: tuple[str, str] | tuple[str, str, str]) -> dict:
         """The history file (with its exact on-disk row count ``file_count``) and the bars after it."""
+        need = _norm_need(need)
+        scope, symbol, timeframe = _split_need(need)
         data = self.secondaries[need]
         columns, count, file_count = data["columns"], data["count"], data["file_count"]
         tail = [{name: columns[name][index] for name in history.FIELDS} for index in range(count, len(columns["time"]))]
-        return {"op": "feed", "symbol": need[0], "timeframe": need[1], "kind": "replace", "file": str(data["file"]),
-                "count": file_count, "tail": tail, "forming": data["forming"]}
+        return {"op": "feed", "scope": scope, "symbol": symbol, "timeframe": timeframe, "kind": "replace",
+                "file": str(data["file"]), "count": file_count, "tail": tail, "forming": data["forming"]}
 
-    def set_secondary(self, need: tuple[str, str], columns: dict, forming: dict | None) -> None:
+    def set_secondary(self, need: tuple[str, str] | tuple[str, str, str], columns: dict, forming: dict | None) -> None:
         """The whole history of a feed a script reads with request.security (closed bars as columns:
         time, closeTime, open, high, low, close, volume), handed to the workers as a file
         (``history.py``). When it replaces one a worker had, the instances reading it start again,
         with a start's time to recompute."""
+        need = _norm_need(need)
         drop = len(columns["time"]) - MAX_SECONDARY_BARS
         if drop > 0:
             columns = {name: list(columns[name][drop:]) for name in history.FIELDS}
@@ -516,7 +659,7 @@ class PineEngine:
         if old is not None:
             self.discard(old)
 
-    async def publish(self, need: tuple[str, str], data: dict, generation: int | None = None) -> None:
+    async def publish(self, need: tuple[str, str] | tuple[str, str, str], data: dict, generation: int | None = None) -> None:
         count = len(data["columns"]["time"])
         path = self.history / f"{uuid.uuid4().hex}.bin"
         try:
@@ -527,8 +670,9 @@ class PineEngine:
         except OSError as error:  # the disk: the scripts reading the feed say why
             path.unlink(missing_ok=True)
             if generation is None or (self.secondaries.get(need) is data and data["generation"] == generation):
-                self.secondary_failed(need, series_unavailable(*need, t("Chart could not write them to disk for the script ({error})",
-                                                                        error=error.strerror or str(error))))
+                _scope, symbol, timeframe = _split_need(need)
+                self.secondary_failed(need, series_unavailable(symbol, timeframe, t("Chart could not write them to disk for the script ({error})",
+                                                                                    error=error.strerror or str(error))))
             return
         if self.secondaries.get(need) is not data or (generation is not None and data["generation"] != generation):
             path.unlink(missing_ok=True)
@@ -543,11 +687,27 @@ class PineEngine:
             if worker.state()[0] != "ok":
                 continue
             changed = need in worker.secondaries
-            if changed or any(need in item.needs for item in worker.instances.values()):
-                worker.secondaries.add(need)
-                worker.process.send(self.secondary_message(need))
+            affected = [item for item in worker.instances.values() if need in item.needs]
+            if not changed and not affected:
+                continue
+            # Live secondary rebuilds (scope == "") must not restart already-running replay instances,
+            # while a replay's own scoped secondary (scope != "") must restart its instances cleanly.
+            need_scope, _sym, _tf = _split_need(need)
+            restart_targets = [
+                item for item in affected
+                if need_scope != "" or not self.feeds.get(item.key, {}).get("replay", False)
+            ]
             if changed and restart:
-                for instance in [item for item in worker.instances.values() if need in item.needs]:
+                # Stop existing live instances BEFORE replacing the .jsonl file so running security children
+                # signal stop_event and exit instead of hitting AcceptedObservationStream mismatch errors.
+                for instance in restart_targets:
+                    if worker.active is instance:
+                        worker.active = None
+                    worker.process.send({"op": "stop", "id": instance.id})
+            worker.secondaries.add(need)
+            worker.process.send(self.secondary_message(need))
+            if changed and restart:
+                for instance in restart_targets:
                     worker.start(instance)
 
     def discard(self, data: dict) -> None:
@@ -557,7 +717,8 @@ class PineEngine:
         if data["file"] is not None:
             asyncio.get_running_loop().call_later(RETIRE_SECONDS, retire, data["file"])
 
-    def secondary_bar(self, need: tuple[str, str], bar: dict, closed: bool) -> None:
+    def secondary_bar(self, need: tuple[str, str] | tuple[str, str, str], bar: dict, closed: bool) -> None:
+        need = _norm_need(need)
         data = self.secondaries.get(need)
         if data is None:
             return  # let go or failed: its link goes when the supply's task ends
@@ -570,6 +731,7 @@ class PineEngine:
                     del data["columns"][name][:drop]
                 data["count"] = max(0, data["count"] - drop)
                 data["generation"] += 1
+                data["pending_restart"] = True
                 writing = data.get("writing")
                 if writing is not None and not writing.done():
                     writing.cancel()
@@ -579,14 +741,17 @@ class PineEngine:
             data["forming"] = bar
         if data["file"] is None:
             return  # the history being written takes it along
+        scope, symbol, timeframe = _split_need(need)
         for worker in self.workers.values():
             if need in worker.secondaries and worker.state()[0] == "ok":
-                worker.process.send({"op": "feed", "symbol": need[0], "timeframe": need[1], "kind": "bar",
-                                     "bar": bar, "closed": closed})
+                worker.process.send({"op": "feed", "scope": scope, "symbol": symbol, "timeframe": timeframe,
+                                     "kind": "bar", "bar": bar, "closed": closed})
 
-    def secondary_failed(self, need: tuple[str, str], message: str) -> None:
+    def secondary_failed(self, need: tuple[str, str] | tuple[str, str, str], message: str) -> None:
         """A feed a script reads cannot be had: the instances waiting for it or reading it fail
         with why (the worker says so for each); asking again supplies it afresh."""
+        need = _norm_need(need)
+        scope, symbol, timeframe = _split_need(need)
         supplied = self.supplies.pop(need, None)
         if supplied is not None:
             supplied[0]()
@@ -596,7 +761,8 @@ class PineEngine:
         for worker in self.workers.values():
             worker.secondaries.discard(need)
             if worker.state()[0] == "ok":
-                worker.process.send({"op": "feed_failed", "symbol": need[0], "timeframe": need[1], "message": message})
+                worker.process.send({"op": "feed_failed", "scope": scope, "symbol": symbol,
+                                     "timeframe": timeframe, "message": message})
 
     def release_secondaries(self) -> None:
         """Lets go of the feeds no instance reads, once no instance is still starting (it may yet
@@ -607,6 +773,7 @@ class PineEngine:
             return
         wanted = {need for item in running for need in item.needs}
         for need in [need for need in self.supplies if need not in wanted]:
+            scope, symbol, timeframe = _split_need(need)
             self.supplies.pop(need)[0]()
             data = self.secondaries.pop(need, None)
             if data is not None:
@@ -615,7 +782,7 @@ class PineEngine:
                 if need in worker.secondaries:  # a run that asks for it again waits for a new history
                     worker.secondaries.discard(need)
                     if worker.state()[0] == "ok":
-                        worker.process.send({"op": "feed_drop", "symbol": need[0], "timeframe": need[1]})
+                        worker.process.send({"op": "feed_drop", "scope": scope, "symbol": symbol, "timeframe": timeframe})
 
     def drop_series(self, key: str) -> None:
         del self.feeds[key]
@@ -630,6 +797,7 @@ class PineEngine:
             del self.instances[share]
         for instance in [item for item in list(self.abandoned) if item.key == key]:
             self.abandoned.discard(instance)
+        self.release_secondaries()
 
     # ── instances ──
 
@@ -650,13 +818,17 @@ class PineEngine:
         """The default pool's processes, started side by side before anything is asked."""
         await asyncio.gather(*(self.worker((), index).started for index in range(pool_size(()))))
 
-    async def attach(self, key: str, definition: Definition, params: dict, listener: Listener) -> Instance:
+    async def attach(self, key: str, definition: Definition, params: dict, listener: Listener, *,
+                     signals: dict | None = None, isolated: bool = False) -> Instance:
         """Starts (or joins) the instance; the listener receives its items from now on, beginning
-        with a replace (or an error)."""
+        with a replace (or an error). When ``isolated=True``, starts a private one-off instance
+        without registering in ``self.instances`` so active chart instances are never disturbed."""
         share = (key, definition, json.dumps(params, sort_keys=True))
-        instance = self.instances.get(share)
+        instance = None if isolated else self.instances.get(share)
         if instance is None:
-            instance = self.instances[share] = Instance(uuid.uuid4().hex, key, definition, params)
+            instance = Instance(uuid.uuid4().hex, key, definition, params, signals=signals, isolated=isolated)
+            if not isolated:
+                self.instances[share] = instance
             worker = self.place(definition.sites, params)
             instance.worker = worker.key
             worker.instances[instance.id] = instance  # counts for the next placement at once
@@ -664,10 +836,14 @@ class PineEngine:
                 await worker.started
             except BaseException:
                 worker.instances.pop(instance.id, None)
-                if self.instances.get(share) is instance:
+                if not isolated and self.instances.get(share) is instance:
                     del self.instances[share]
                 raise
             worker.start(instance)
+        elif signals is not None and instance.signals != signals and instance.error is None:
+            instance.listeners.append(listener)
+            self.update_signals(instance, signals, event_time=None)
+            return instance
         elif instance.output is not None:
             listener(instance.replace())
             forming = instance.output.get("forming")
@@ -677,6 +853,74 @@ class PineEngine:
             listener(instance.error)
         instance.listeners.append(listener)
         return instance
+
+    def update_signals(
+        self,
+        instance: Instance,
+        signals_data: dict,
+        *,
+        event_time: int | None = None,
+        delta: dict | None = None,
+    ) -> None:
+        """Deliver updated external signals to ONLY this indicator instance (never to shared Series)."""
+        if (
+            instance.signals == signals_data
+            and instance.error is None
+            and (instance.output is not None or instance.pending)
+        ):
+            return
+        instance.signals = signals_data
+        if instance.key not in self.feeds:
+            return
+        worker = self.workers.get(instance.worker) if instance.worker is not None else None
+        if worker is None or worker.instances.get(instance.id) is not instance or worker.state()[0] != "ok":
+            return
+        if instance.error is not None:
+            return
+        feed = self.feeds[instance.key]
+        forming = feed.get("forming")
+        can_forming = (
+            instance.output is not None
+            and forming is not None
+            and event_time is not None
+            and event_time >= forming["time"]
+        )
+        if not can_forming:
+            worker.start(instance)
+            return
+        instance.enqueue_step(STEP_SECONDS, "signal")
+        payload = {
+            "op": "signal_update",
+            "id": instance.id,
+            "signals": delta if delta is not None else signals_data,
+            "eventTime": event_time,
+        }
+        if delta is not None:
+            payload["delta"] = True
+        worker.process.send(payload)
+
+    def stage_signals(
+        self,
+        instance: Instance,
+        delta_signals: dict,
+        full_signals: dict | None = None,
+    ) -> None:
+        """Stage incremental signals into a live worker instance before upcoming replay bar(s)
+        so stepping executes incrementally without restarting the instance."""
+        if full_signals is not None:
+            instance.signals = full_signals
+        if instance.key not in self.feeds or instance.error is not None:
+            return
+        worker = self.workers.get(instance.worker) if instance.worker is not None else None
+        if worker is None or worker.instances.get(instance.id) is not instance or worker.state()[0] != "ok":
+            return
+        worker.process.send({
+            "op": "signal_update",
+            "id": instance.id,
+            "signals": delta_signals,
+            "delta": True,
+            "stage": True,
+        })
 
     def detach(self, instance: Instance, listener: Listener) -> None:
         instance.listeners.remove(listener)
@@ -704,7 +948,8 @@ class PineEngine:
         worker = self.place(instance.definition.sites, instance.params)
         instance.worker = worker.key
         worker.instances[instance.id] = instance
-        self.instances.setdefault(instance.share_key(), instance)
+        if not instance.isolated:
+            self.instances.setdefault(instance.share_key(), instance)
         if worker.state()[0] == "ok":
             worker.start(instance)
             return
@@ -737,7 +982,8 @@ class PineEngine:
             worker = self.place(instance.definition.sites, instance.params)
             instance.worker = worker.key
             worker.instances[instance.id] = instance
-        self.instances.setdefault(instance.share_key(), instance)
+        if not instance.isolated:
+            self.instances.setdefault(instance.share_key(), instance)
         await worker.started
         if instance.listeners and instance.key in self.feeds:
             worker.start(instance)

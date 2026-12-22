@@ -359,7 +359,7 @@ class SourceDescriptor(Model):
     credentials: Literal["none", "optional", "required"]
     paid: bool
     supports: Annotated[
-        list[Literal["search", "catalog", "history", "bulk", "live", "research", "configure"]],
+        list[Literal["search", "catalog", "history", "bulk", "live", "quotes", "research", "configure"]],
         Field(min_length=1),
     ]
     localGateway: bool | None = False
@@ -578,6 +578,7 @@ class FootprintSessionParams(Model):
     )
     instrument: Instrument
     timeframe: Timeframe = "1m"
+    mode: Literal["auto", "trades"] = "auto"
     priceStep: Annotated[float | None, Field(gt=0)] = None
     imbalanceRatio: Annotated[float, Field(gt=1.0, le=100.0)] = 3.0
     minImbalanceRun: Annotated[int, Field(ge=1, le=20)] = 3

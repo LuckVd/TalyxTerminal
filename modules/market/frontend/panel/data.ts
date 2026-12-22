@@ -38,10 +38,33 @@ export interface Series {
   priceBasis: string;
   importId: string | null;
   market: string;
+  provider?: string | null;
+  key?: string | null;
+  metricLabel?: string | null;
+}
+
+export interface JobFailure {
+  target: string;
+  instrumentId?: string | null;
+  kind: string;
+  problem?: { code?: string; message?: string } | null;
 }
 
 export interface Group { id: string; label: string }
-export interface Task { id: string; title: string; done: number; total: number; rows?: number; bytes?: number; state: "running" | "waiting" | "failed" | "interrupted" | "done" | "cancelled"; text: string; detail: string }
+export interface Task {
+  id: string;
+  title: string;
+  done: number;
+  total: number;
+  rows?: number;
+  bytes?: number;
+  failed?: number;
+  canRetry?: boolean;
+  failures?: JobFailure[];
+  state: "running" | "waiting" | "failed" | "interrupted" | "done" | "cancelled";
+  text: string;
+  detail: string;
+}
 
 const MARKETS: Record<string, string> = { US: t("US stocks"), CN: t("China A shares"), HK: t("Hong Kong"), TW: t("Taiwan") };
 const VENUES: Record<string, string> = {
@@ -52,12 +75,15 @@ const ORDER = ["us", "cn", "hk", "tw", ...Object.keys(VENUES), "imported"];
 
 export function groupOf(venue: string, importId: string | null): Group {
   if (importId) return { id: "imported", label: t("Imported") };
+  if (venue === "global") return { id: "global", label: t("Global") };
+  if (venue === "asset:crypto") return { id: venue, label: t("Crypto assets") };
+  if (venue.startsWith("asset:")) return { id: venue, label: `${t("Assets")} · ${venue.slice(6)}` };
   const id = MARKETS[venue] ? venue.toLowerCase() : venue;
   return { id, label: MARKETS[venue] ?? VENUES[venue] ?? venue };
 }
 
 const CAPABILITIES: Record<string, string> = { funding_rate: t("Funding"), open_interest: t("Open interest"), long_short_account_ratio: t("Long/short ratio"),
-  taker_volume: t("Taker volume"), option_metrics: t("Option metrics") };
+  taker_volume: t("Taker volume"), option_metrics: t("Option metrics"), derived_value: t("Derived series") };
 
 export function kindLabel(capability: string, timeframe: string | null): string {
   if (capability !== "ohlcv") return CAPABILITIES[capability] ?? capability;
@@ -79,6 +105,7 @@ export interface LibraryRow {
   instrumentId: string; symbol: string; venue: string; kind: string; timeframe: string | null; priceBasis: string; rows: number; first: string; last: string;
   gaps: number; bytes: number; source: string | null; status: "current" | "behind" | "delisted"; name: string | null;
   delistedAt: string | null; importId: string | null; former: { code: string; until: string | null }[] | null;
+  provider?: string | null; key?: string | null; metricLabel?: string | null;
 }
 export interface ImportRecord { importId: string; name: string; createdAt: string; rows: number }
 /** One dataset as Market's library counts it: one market or venue × stored kind × period, or one import. `held` is
@@ -88,6 +115,7 @@ export interface DatasetRow {
   id: string; dataset: string; kind: string; timeframe: string | null; importId: string | null; instruments: number; rows: number;
   bytes: number; fillableGaps: number; first: string; last: string; sources: string[]; statuses: Partial<Record<LibraryRow["status"], number>>;
   held: [string, number, number][]; density: number[];
+  provider?: string | null; key?: string | null; metricLabel?: string | null;
 }
 /** The panel's library: one row a dataset. A dataset's series are read when it is opened, a page at a time
     (`SeriesPage`): all series at once passed the bridge's 2 MB frame at about ten thousand. */
@@ -119,22 +147,31 @@ export function seriesOf(rows: LibraryRow[], library: Library, sourceNames: Reco
   return rows.map(row => {
     const capability = row.importId ? "ohlcv" : row.kind;
     const group = groupOf(row.venue, row.importId);
-    const id = `${row.instrumentId}:${row.kind}:${row.timeframe ?? ""}:${row.priceBasis}`;
+    const id = row.kind === "derived_value"
+      ? `${row.instrumentId}:derived_value:${row.provider ?? ""}:${row.key ?? ""}:${row.timeframe ?? ""}`
+      : `${row.instrumentId}:${row.kind}:${row.timeframe ?? ""}:${row.priceBasis}`;
     const status: SeriesStatus = updating.has(row.instrumentId) && row.status !== "delisted" ? "updating" : row.status;
+    const derivedName = row.kind === "derived_value"
+      ? (row.metricLabel || (row.provider && row.key ? `${row.provider}:${row.key}` : kindLabel(capability, row.timeframe)))
+      : null;
+    const kindText = derivedName
+      ? (row.timeframe ? `${derivedName} · ${row.timeframe}` : derivedName)
+      : kindLabel(capability, row.timeframe);
     return {
-      id, group: group.id, code: row.symbol, name: row.name ?? "", kind: kindLabel(capability, row.timeframe), from: day(row.first), to: day(row.last),
+      id, group: group.id, code: row.symbol, name: row.name ?? "", kind: kindText, from: day(row.first), to: day(row.last),
       rows: row.rows, gapCount: row.gaps, gaps: [], bytes: row.bytes, status,
       source: row.importId ? imports.get(row.importId)?.name ?? row.importId : sourceNames[row.source ?? ""] ?? row.source ?? "",
       statusText: row.status === "delisted" && row.delistedAt ? t("Last traded {date}", { date: dateOfNs(row.delistedAt) }) : row.status === "behind" ? t("Newer rows are at the source") : undefined,
       identity: row.former ? row.former.map(item => ({ from: "", to: dateOfNs(item.until), code: item.code, name: "" })) : undefined,
       instrumentId: row.instrumentId, storedKind: row.kind, capability, timeframe: row.timeframe, priceBasis: row.priceBasis, importId: row.importId, market: row.venue,
+      ...(row.kind === "derived_value" ? { provider: row.provider, key: row.key, metricLabel: row.metricLabel } : {}),
     };
   });
 }
 
 export interface JobRow {
   jobId: string; state: string; createdAt: string; request: { targets: Json[]; targetCount: number; kinds: { kind: string; timeframe?: string }[]; start?: string | null };
-  done: number; total: number; rows: number; bytes: number; failed: number; waitingFor: string | null; waitingUntil: string | null; interruption: string | null;
+  done: number; total: number; rows: number; bytes: number; failed: number; canRetry?: boolean; failures?: JobFailure[]; waitingFor: string | null; waitingUntil: string | null; interruption: string | null;
 }
 
 const targetText = (target: Json) => {
@@ -144,10 +181,12 @@ const targetText = (target: Json) => {
   return (value.instrument as { symbol?: string } | undefined)?.symbol ?? "?";
 };
 
-/** The jobs to list: those still going or stopped (including cancelled until dismissed), and the finished ones in `finished`
-    (an Update the user started here, until dismissed) with what they added. */
+/** The jobs to list: those still going, stopped, or with failed items (never vanish on refresh), plus finished ones in `finished`. */
 export function tasksOf(jobs: JobRow[], finished: Set<string> = new Set(), dismissed: Set<string> = new Set()): Task[] {
-  return jobs.filter(job => !dismissed.has(job.jobId) && (["running", "waiting", "queued", "interrupted", "failed", "cancelled"].includes(job.state) || (job.state === "completed" && finished.has(job.jobId)))).map(job => {
+  return jobs.filter(job => !dismissed.has(job.jobId) && (
+    ["running", "waiting", "queued", "interrupted", "failed", "cancelled"].includes(job.state)
+    || (job.state === "completed" && (finished.has(job.jobId) || job.failed > 0))
+  )).map(job => {
     // The job list names the first target and counts the rest.
     const first = job.request.targets[0] === undefined ? "" : targetText(job.request.targets[0]), count = job.request.targetCount;
     const names = count > 1 ? `${first} +${count - 1}` : first;
@@ -158,7 +197,7 @@ export function tasksOf(jobs: JobRow[], finished: Set<string> = new Set(), dismi
       : state === "failed" ? t("Failed ({n} items)", {n: job.failed}) : state === "done" ? t("Done")
       : state === "cancelled" ? t("Cancelled") : t("Fetching");
     return { id: job.jobId, title: `${names} · ${kinds}${job.request.start ? t(" · from {date}", { date: day(job.request.start) }) : ""}`, done: job.done, total: Math.max(1, job.total),
-      rows: job.rows, bytes: job.bytes, state, text, detail: (job.failed ? t("{done} of {total} done, {failed} failed", { done: job.done, total: job.total, failed: job.failed }) : t("{done} of {total} done", { done: job.done, total: job.total })) };
+      rows: job.rows, bytes: job.bytes, failed: job.failed, canRetry: job.canRetry ?? job.failed > 0, failures: job.failures ?? [], state, text, detail: (job.failed ? t("{done} of {total} done, {failed} failed", { done: job.done, total: job.total, failed: job.failed }) : t("{done} of {total} done", { done: job.done, total: job.total })) };
   });
 }
 
@@ -176,7 +215,11 @@ export function datasetsOf(library: Library, sourceNames: Record<string, string>
   const sets = library.datasets.map((row): Dataset => {
     const group = groupOf(row.dataset, row.importId);
     const imported = row.importId ? imports.get(row.importId)?.name ?? row.importId : null;
-    return { id: row.id, group: group.id, market: group.label, kind: imported ?? kindLabel(row.kind, row.timeframe), instruments: row.instruments,
+    const derivedLabel = row.kind === "derived_value"
+      ? (row.metricLabel || (row.provider && row.key ? `${row.provider}:${row.key}` : kindLabel(row.kind, row.timeframe)))
+      : null;
+    const kindText = imported ?? (derivedLabel ? (row.timeframe ? `${derivedLabel} · ${row.timeframe}` : derivedLabel) : kindLabel(row.kind, row.timeframe));
+    return { id: row.id, group: group.id, market: group.label, kind: kindText, instruments: row.instruments,
       from: day(row.first), to: day(row.last), bytes: row.bytes, rows: row.rows, gaps: row.fillableGaps,
       sources: imported !== null ? [imported] : row.sources.map(source => sourceNames[source] ?? source),
       count: { current: 0, behind: 0, updating: 0, failed: 0, delisted: 0, ended: 0, ...row.statuses }, density: row.density };
@@ -192,8 +235,11 @@ export function datasetsOf(library: Library, sourceNames: Record<string, string>
 export function heldBySource(library: Library): Record<string, { label: string; count: number; bytes: number }[]> {
   const held: Record<string, { label: string; count: number; bytes: number }[]> = {};
   for (const row of library.datasets) {
+    const derivedLabel = row.kind === "derived_value"
+      ? (row.metricLabel || (row.provider && row.key ? `${row.provider}:${row.key}` : kindLabel(row.kind, row.timeframe)))
+      : kindLabel(row.kind, row.timeframe);
     for (const [source, count, bytes] of row.held) {
-      (held[source] ??= []).push({ label: `${groupOf(row.dataset, null).label} · ${kindLabel(row.kind, row.timeframe)}`, count, bytes });
+      (held[source] ??= []).push({ label: `${groupOf(row.dataset, null).label} · ${derivedLabel}`, count, bytes });
     }
   }
   return held;
@@ -201,7 +247,7 @@ export function heldBySource(library: Library): Record<string, { label: string; 
 
 /** What Market says about a dataset: stored raw, adjusted when read. */
 export function datasetFacts(set: Dataset): { adjustment?: string; bias?: string } {
-  if (["us", "cn", "hk"].includes(set.group) && set.kind === t("Daily")) return { adjustment: t("Unadjusted, applied on read") };
+  if (["us", "cn", "hk", "tw"].includes(set.group) && set.kind === t("Daily")) return { adjustment: t("Unadjusted, applied on read") };
   if (set.group === "imported") return { adjustment: t("As imported") };
   return {};
 }
@@ -213,12 +259,15 @@ export type SourceStatus = "ok" | "untested" | "cooling" | "unreachable" | "need
 export interface RequestUsage { used: number; limit: number; day: string }
 export interface Source {
   id: string; name: string; status: SourceStatus; statusText: string; retrying?: boolean; needsAction?: boolean; key: "none" | "optional" | "required" | "local";
-  keySet?: boolean; enabled: boolean; paid: boolean; coverage: CoverageRow[]; settings: { schema: SettingSpec[]; values: Record<string, Json> };
+  keySet?: boolean; enabled: boolean; paid: boolean; coverage: CoverageRow[]; settings: { schema: SettingSpec[]; values: Record<string, Json>; configuredSecrets?: string[] };
   lastTest: SourceTest | null; requestUsage?: RequestUsage;
 }
 export interface CoverageRow { scope: { markets?: string[]; venues?: string[]; assetClasses?: string[]; marketTypes?: string[] }; kind: string;
   periods?: { timeframe: string; depth: string }[]; priceBases?: string[]; live: string; historyRole?: string; delisted?: boolean }
-export interface SettingSpec { name: string; label: string; type: string; secret: boolean; required: boolean; choices?: string[] }
+export interface SettingSpec {
+  name: string; label: string; type: string; secret: boolean; required: boolean;
+  choices?: string[]; multiline?: boolean; default?: string | number | boolean | null;
+}
 
 export interface SourceRow {
   source: { sourceId: string; name: string }; state: string; problem: { code: string; message: string; status?: number | null; retryAt?: string | null } | null;
@@ -363,7 +412,15 @@ export function listOf<L extends readonly unknown[]>(items: L[number][], min: nu
 /** The instrument records and series ids of chosen rows, as fetch and export take them. */
 export async function selectionsOf(ctx: ModuleContext, rows: Series[]): Promise<{ instrument: MarketInstrument; series: SeriesRef }[]> {
   const answer = await panelCall<{ selections: { instrument: MarketInstrument; series: SeriesRef }[] }>(ctx, "selections",
-    { series: rows.map(row => ({ instrumentId: row.instrumentId, kind: row.storedKind, timeframe: row.timeframe, priceBasis: row.priceBasis, importId: row.importId })) });
+    { series: rows.map(row => ({
+      instrumentId: row.instrumentId,
+      kind: row.storedKind,
+      timeframe: row.timeframe,
+      priceBasis: row.priceBasis,
+      importId: row.importId,
+      ...(row.provider ? { provider: row.provider } : {}),
+      ...(row.key ? { key: row.key } : {}),
+    })) });
   return answer.selections;
 }
 

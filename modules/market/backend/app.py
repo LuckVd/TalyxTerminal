@@ -20,6 +20,7 @@ from talyx_sdk.network import (
 
 from vocabulary.instruments import MarketInstrument
 
+from . import calendars
 from .actions import Actions
 from .admin import SourceAdmin
 from .board_data import BoardService
@@ -57,6 +58,7 @@ class Market:
         self.ctx, self.root = ctx, root
         self.user_dir = Path(user_dir) if user_dir is not None else (root / "user")
         root.mkdir(parents=True, exist_ok=True)
+        calendars.set_cache_dir(root / "calendar-cache")
         self.egress = egress or Egress()
         self.identity = IdentityStore(root / "identity.sqlite")
         self.workspace_store = WorkspaceStore(root / "workspace.sqlite")
@@ -120,17 +122,33 @@ class Market:
 
         official_ids: list[str] = []
         ext_ids: list[str] = []
+        secret_tasks: list = []
+
+        async def _load_source_secret(sid: str, entry) -> None:
+            await entry.source.load_secrets(sid)
+            self.registry.restore_rejected(sid)
+
+        async def _load_proxy_password(sid: str) -> None:
+            pwd = await self.secret_get(f"source:{sid}:proxyPassword")
+            if pwd:
+                self._source_proxy_passwords[sid] = pwd
+
         for source_id, entry in list(self.registry.entries.items()):
             if isinstance(entry.source, ExtensionSource):
                 ext_ids.append(source_id)
             else:
-                await entry.source.load_secrets(source_id)
-                self.registry.restore_rejected(source_id)
+                if entry.source.secret_settings:
+                    secret_tasks.append(_load_source_secret(source_id, entry))
+                else:
+                    self.registry.restore_rejected(source_id)
                 official_ids.append(source_id)
-            if not entry.descriptor.get("localGateway"):
-                pwd = await self.secret_get(f"source:{source_id}:proxyPassword")
-                if pwd:
-                    self._source_proxy_passwords[source_id] = pwd
+            if not entry.descriptor.get("localGateway") and isinstance(
+                self.registry.saved.get(source_id, {}).get("network"), dict
+            ):
+                secret_tasks.append(_load_proxy_password(source_id))
+        if secret_tasks:
+            await asyncio.gather(*secret_tasks)
+        for source_id in list(self.registry.entries):
             self._apply_source_network(source_id)
         await asyncio.gather(
             *(self.registry.refresh(sid) for sid in official_ids),
@@ -177,19 +195,25 @@ class Market:
         return True
 
     async def auto_update_once(self) -> int:
-        """Fill small recent gaps for stored free series when ``autoUpdate`` is enabled.
-        Never touches usage-billed sources or live recordings. Returns number of series updated."""
+        """Fill recent tails for locally stored free series when ``autoUpdate`` is enabled:
+        all locally stored bar timeframes + equity corporate actions (splits/dividends) +
+        crypto funding_rate & open_interest. Excludes financials, dragon_tiger, trades, quotes,
+        order_book, imports, delisted symbols, and usage-billed sources."""
         if not await self.auto_update_enabled():
             return 0
-        from vocabulary.instruments import MarketInstrument, ohlcv_series
+        from vocabulary.instruments import MarketInstrument, market_data_series, ohlcv_series
 
         from .common import DAY_NS, now_ns
 
         now = now_ns()
         updated = 0
+        updated_keys = []
+        actions_refreshed: set[tuple[str, str]] = set()
         keys = await in_worker(self.store.keys)
         for key in keys:
-            if key.import_id is not None or key.capability != "ohlcv" or key.timeframe not in ("1d", "1h", "1m"):
+            if key.import_id is not None:
+                continue
+            if key.capability not in ("ohlcv", "funding_rate", "open_interest"):
                 continue
             pointer = await in_worker(self.store.pointer, key)
             if not pointer or pointer.get("last") is None:
@@ -205,10 +229,22 @@ class Market:
             # Only fill recent tails (<= 30 days behind) in background auto-update.
             if now - last_ns > 30 * DAY_NS:
                 continue
-            series = ohlcv_series(MarketInstrument.from_wire(record), key.timeframe, price_basis=key.price_basis,
-                                  session_scope=key.session_scope, adjustment="raw")
+            model = MarketInstrument.from_wire(record)
+            if key.capability == "ohlcv":
+                series = ohlcv_series(
+                    model,
+                    key.timeframe or "1d",
+                    price_basis=key.price_basis,
+                    session_scope=key.session_scope,
+                    adjustment="raw",
+                )
+            else:
+                series = market_data_series(model, key.capability, timeframe=key.timeframe)
             plan = await in_worker(self.data.plan, record, series, last_ns, environment=key.environment)
             if plan.source_id is None:
+                continue
+            plan_entry = self.registry.entries.get(plan.source_id)
+            if plan_entry is not None and getattr(plan_entry.source, "usage_billed", False):
                 continue
             gaps = await in_worker(self.data.missing, plan, last_ns, now)
             if not gaps:
@@ -216,8 +252,32 @@ class Market:
             try:
                 await self.data.fill(plan, last_ns, now, limit=10)
                 updated += 1
+                updated_keys.append(key)
+                if (
+                    key.capability == "ohlcv"
+                    and record.get("identityVersion") == 2
+                    and record.get("adjustmentEligible")
+                    and (key.instrument_id, key.environment) not in actions_refreshed
+                ):
+                    actions_refreshed.add((key.instrument_id, key.environment))
+                    try:
+                        await self.data.fill_actions(plan, last_ns, now, None, key.environment)
+                    except MarketError:
+                        pass
             except MarketError:
                 continue
+
+        if updated_keys:
+            notified: set[int] = set()
+            for target in (getattr(self, "live", None), getattr(self, "sessions", None)):
+                if target is None or id(target) in notified:
+                    continue
+                notify = getattr(target, "notify_history_updated", None)
+                if callable(notify):
+                    notified.add(id(target))
+                    res = notify(updated_keys)
+                    if asyncio.iscoroutine(res):
+                        await res
         return updated
 
     async def _auto_update_loop(self) -> None:
@@ -340,6 +400,7 @@ class Market:
         if entry.failed is not None:
             entry.failed = None
         self.admin.last_tests.pop(source_id, None)
+        self.data.clear_api_refusals(source_id=source_id)
         self.sessions.retry_region_refusals(source_id)
         self.quotes.retry_region_refusals(source_id)
         return self.source_network_view(source_id)
@@ -348,6 +409,7 @@ class Market:
         retire_network_connections()
         await self.egress.reset_global()
         await in_worker(self.store.clear_region_refusals)
+        self.data.clear_api_refusals()
         for source_id, entry in self.registry.entries.items():
             if not entry.descriptor.get("localGateway") and self.source_network_view(source_id)["mode"] == "global":
                 await entry.source.reset_network(source_id)
@@ -551,6 +613,12 @@ class Market:
             if isinstance(entry.source, ExtensionSource) and source_id not in live:
                 self._extension_init_gen.pop(source_id, None)
                 del self.registry.entries[source_id]
+                if self.sessions is not None:
+                    self.sessions.fail_aux_source(
+                        source_id,
+                        "source_unavailable",
+                        t("Data source {source} is no longer available", source=source_id),
+                    )
         return tasks
 
     async def after_catalog(self, source_id: str, venue: str, family: str) -> None:
@@ -744,6 +812,7 @@ def _official(market: Market) -> list:
     from .sources.databento import DatabentoSource
     from .sources.eastmoney import EastmoneySource
     from .sources.fugle import FugleSource
+    from .sources.futu_openapi import FutuOpenApiSource
     from .sources.gateways import FutuSource, IbSource
     from .sources.hkex import HkexListings
     from .sources.indices import Sp500History
@@ -762,4 +831,5 @@ def _official(market: Market) -> list:
             NasdaqListings(market), Sp500History(market), SecFilings(market), CoinGecko(market),
             BaostockSource(market), TushareSource(market), FugleSource(market), HkexListings(market),
             AlpacaSource(market),
-            SharadarSource(market), DatabentoSource(market), IbSource(market), FutuSource(market)]
+            SharadarSource(market), DatabentoSource(market), IbSource(market), FutuSource(market),
+            FutuOpenApiSource(market)]

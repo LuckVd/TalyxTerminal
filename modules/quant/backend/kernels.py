@@ -15,8 +15,12 @@ import ast
 import asyncio
 import contextlib
 import ctypes
+import inspect
 import json
+import os
 import shutil
+import signal
+import sys
 import time
 from pathlib import Path
 from queue import Empty
@@ -30,6 +34,7 @@ from talyx_sdk.i18n import t
 from . import research_process
 from .materials import plain
 from .project_paths import MODULE
+from .runtime import current_task_activity
 
 LAUNCH = MODULE / "native" / "kernel_launch.py"
 READY_SECONDS = 180
@@ -40,24 +45,36 @@ PROCESS_FREE = ("MPLBACKEND", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NU
 
 
 class InterruptEvent:
-    """Named Windows event opened by ``kernel_launch.py`` to interrupt the running cell immediately."""
+    """Named Windows event (or POSIX SIGINT sender) used to interrupt the running cell immediately."""
 
     def __init__(self):
         self.name = "Local\\talyx-kernel-" + uuid4().hex
-        kernel32 = ctypes.windll.kernel32
-        kernel32.CreateEventW.restype = ctypes.c_void_p
-        kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
-        kernel32.SetEvent.argtypes = kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-        self.handle = kernel32.CreateEventW(None, True, False, self.name)
-        if not self.handle:
-            raise ctypes.WinError()
+        self.handle = None
+        self._pid: int | None = None
+        if sys.platform == "win32":
+            kernel32 = ctypes.windll.kernel32
+            kernel32.CreateEventW.restype = ctypes.c_void_p
+            kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
+            kernel32.SetEvent.argtypes = kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            self.handle = kernel32.CreateEventW(None, True, False, self.name)
+            if not self.handle:
+                raise ctypes.WinError()
+
+    def bind_pid(self, pid: int | None) -> None:
+        self._pid = pid
 
     def set(self):
-        if not ctypes.windll.kernel32.SetEvent(self.handle):
-            raise ctypes.WinError()
+        if sys.platform == "win32":
+            if not ctypes.windll.kernel32.SetEvent(self.handle):
+                raise ctypes.WinError()
+        elif self._pid is not None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(self._pid, signal.SIGINT)
 
     def close(self):
-        ctypes.windll.kernel32.CloseHandle(self.handle)
+        if sys.platform == "win32" and self.handle:
+            ctypes.windll.kernel32.CloseHandle(self.handle)
+            self.handle = None
 
 
 def stream_output(content):
@@ -89,7 +106,21 @@ class Panel:
         self.dropped = False
 
 
+def _start_accepts_activity_kwargs(start_fn) -> bool:
+    try:
+        params = inspect.signature(start_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return True
+    return "workspace" in params and "report_activity" in params
+
+
 class KernelSession:
+    workspace_id: str | None = None
+    _work_activity = None
+    _work_done: asyncio.Event | None = None
+
     def __init__(self, manager, workspace_id, record):
         self.manager, self.workspace_id = manager, workspace_id
         self.object_id, self.name, self.directory = record["id"], record["name"], Path(record["directory"])
@@ -114,6 +145,8 @@ class KernelSession:
         self.failed = None
         self.task = None
         self.stopping = self.restarting = False
+        self._work_activity = None
+        self._work_done: asyncio.Event | None = None
 
     # ── views ─────────────────────────────────────────────────────────────────
 
@@ -154,12 +187,53 @@ class KernelSession:
         if panel_id in self.panels:
             self.panels[panel_id].queue.put_nowait(message)
 
+    def _start_work_activity(self) -> None:
+        if self._work_activity is not None or not self.workspace_id:
+            return
+        if current_task_activity() is not None:
+            return
+        ctx = getattr(getattr(self, "manager", None), "ctx", None)
+        sdk = getattr(ctx, "sdk", None)
+        if sdk is None or not hasattr(sdk, "activity"):
+            return
+        activity = sdk.activity(
+            self.workspace_id,
+            t("Quant work"),
+            open_target={"module": "quant", "panelType": "workspace", "objectId": "object:" + self.object_id},
+        )
+        done = asyncio.Event()
+        self._work_activity = activity
+        self._work_done = done
+
+        async def _guard_execution() -> None:
+            await done.wait()
+
+        def _on_guard_done(task: asyncio.Task) -> None:
+            if task.cancelled() and self.event is not None and self.state == "busy":
+                self.event.set()
+
+        guard = asyncio.create_task(_guard_execution())
+        guard.add_done_callback(_on_guard_done)
+        activity.add_task(guard)
+
+    def _finish_work_activity(self) -> None:
+        activity, self._work_activity = self._work_activity, None
+        done, self._work_done = self._work_done, None
+        if done is not None:
+            done.set()
+        if activity is not None:
+            activity.finish()
+
     def set_state(self, state, message=None):
         if state != self.state:
             self.since = int(time.time() * 1000)
             if state in {"restarting", "stopped", "dead"}:
                 self.reset_snapshot()
         self.state, self.message = state, message
+        if state == "busy":
+            self._start_work_activity()
+        else:
+            self._finish_work_activity()
         self.broadcast({"type": "state", **self.view()})
 
     def attach(self, panel_id):
@@ -187,7 +261,15 @@ class KernelSession:
         self.epoch = uuid4().hex
         self.set_state("preparing")
         ctx = self.manager.ctx
-        self.task = ctx.start(self.run())
+        coro = self.run()
+        try:
+            if _start_accepts_activity_kwargs(ctx.start):
+                self.task = ctx.start(coro, workspace=self.workspace_id, report_activity=False)
+            else:
+                self.task = ctx.start(coro)
+        except BaseException:
+            coro.close()
+            raise
 
     async def run(self):
         try:
@@ -283,7 +365,9 @@ class KernelSession:
             self.lease = plain(await launching)
             raise
 
-        run_id = ctx.processes.running[self.lease].run["runId"]
+        proc_entry = ctx.processes.running[self.lease]
+        self.event.bind_pid(getattr(proc_entry.process, "pid", None))
+        run_id = proc_entry.run["runId"]
         self.token_id = run_id
         self.staging_dir = ctx.data_dir / "run-staging" / run_id
         self.client = AsyncKernelClient(connection_file=connection)
@@ -379,6 +463,7 @@ class KernelSession:
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def close_process(self):
+        self._finish_work_activity()
         self.token_id = None
         await self.cancel_children()
         for target, _ in self.table_queries.values():
@@ -789,7 +874,7 @@ class Kernels:
                 "target": {"panel": "quant.workspace", "objectId": "object:" + session.object_id},
             }
             for (workspace, _), session in self.sessions.items()
-            if workspace == workspace_id and session.state not in {"stopped", "dead"}
+            if workspace == workspace_id and (session.state == "busy" or bool(session.cells))
         ]
 
     async def stop_activity(self, workspace_id, activity_id, reason):

@@ -14,7 +14,7 @@ export const BRICK_TYPES: readonly ChartType[] = ["renko", "kagi", "point_figure
 // ── document ─────────────────────────────────────────────────────────────
 
 export interface Pane { id: string; height: number; collapsed: boolean }
-export interface IndicatorRef { source: "builtin" | "user"; id: string }
+export interface IndicatorRef { source: "builtin" | "user" | "derived"; id: string }
 export interface PlotStyle { visible?: boolean | null; color?: string | null; lineWidth?: number | null; lineStyle?: "solid" | "dashed" | "dotted" | null }
 export type Scalar = boolean | number | string;
 export interface Indicator { id: string; definition: IndicatorRef; params: Record<string, Scalar>; paneId: string; visible: boolean; name?: string | null; styles: Record<string, PlotStyle> }
@@ -81,12 +81,13 @@ export interface ChartDocument {
 export type SavedLayer = Omit<ResearchLayer, "markers" | "series"> & { visible: boolean; version: string; symbol: string };
 
 export interface ChartState { chartId: string; revision: number; document: ChartDocument; drawingGroup: string; canUndo: boolean; canRedo: boolean }
+export interface ChartMutationState extends ChartState { syncedCharts?: ChartState[] }
 
 export type Command =
   | { type: "layer.visible"; id: string; visible: boolean }
   | { type: "layer.delete"; id: string }
   | { type: "drawing.add"; value: Drawing }
-  | { type: "drawing.update"; id: string; patch: Partial<Pick<Drawing, "points" | "paneId" | "text" | "style" | "settings" | "visibility" | "locked" | "visible" | "name">> }
+  | { type: "drawing.update"; id: string; patch: Partial<Pick<Drawing, "points" | "paneId" | "text" | "style" | "settings" | "visibility" | "locked" | "visible" | "name" | "sync">> }
   | { type: "drawing.delete"; id: string }
   | { type: "drawing.bulk"; ids?: string[] | null; locked?: boolean; visible?: boolean; remove?: true }
   | { type: "drawing.duplicate"; ids: string[] }
@@ -111,7 +112,7 @@ export type Command =
 // ── objects ──────────────────────────────────────────────────────────────
 
 export interface IndicatorInput { id: string; title: string; type: string; default: unknown; min?: number | null; max?: number | null; step?: number | null; options?: unknown[] | null; group?: string | null; tooltip?: string | null }
-export interface CatalogEntry { source: "builtin" | "user"; id: string; title: string; shortTitle: string; description: string; category: string; overlay: boolean; digest: string; inputs: IndicatorInput[]; alertConditions: string[]; visibleRange: boolean; error?: string | null; line?: number | null }
+export interface CatalogEntry { source: "builtin" | "user" | "derived"; id: string; title: string; shortTitle: string; description: string; category: string; overlay: boolean; digest: string; inputs: IndicatorInput[]; alertConditions: string[]; visibleRange: boolean; readsSignals?: boolean; codeSignalChannels?: string[]; error?: string | null; line?: number | null }
 
 export type Operand =
   | { kind: "price"; field: "close" | "open" | "high" | "low" | "hl2" | "hlc3" | "ohlc4" | "volume" }
@@ -164,20 +165,23 @@ export interface Routes {
   /** Which chart of this workspace stands for each chart a panel names (a copied workspace's panels name the original's). */
   "/charts/adopt": [{ chartIds: string[] }, { charts: Record<string, string> }];
   "/charts/create": [{ instrumentId?: string; timeframe?: string; priceBasis?: "last" | "mark" | "index"; importId?: string; copyOf?: string }, ChartState];
-  "/charts/commit": [{ chartId: string; baseRevision: number; commands: Command[] }, ChartState];
-  "/charts/undo": [{ chartId: string }, ChartState];
-  "/charts/redo": [{ chartId: string }, ChartState];
+  "/charts/commit": [{ chartId: string; baseRevision: number; commands: Command[]; syncChartIds?: string[] }, ChartMutationState];
+  "/charts/undo": [{ chartId: string; syncChartIds?: string[] }, ChartMutationState];
+  "/charts/redo": [{ chartId: string; syncChartIds?: string[] }, ChartMutationState];
   "/charts/save": [{ charts: { chartId: string; revision: number }[] }, Empty];
-  "/charts/backfill": [{ chartId: string; to?: number; bars?: number }, { loaded: number; reachedStart: boolean; limitReached: boolean }];
+  "/charts/backfill": [{ chartId: string; to?: number; bars?: number; direction?: "backward" | "forward"; end?: number }, { loaded: number; reachedStart: boolean; limitReached: boolean; hasMoreAfter?: boolean; reattached?: boolean }];
+  "/charts/jump-latest": [{ chartId: string }, { switched: boolean; rows: number }];
+  "/charts/avwap-prefix": [{ chartId: string; anchorTime: number; windowStart: number }, { cumPV: number; cumV: number; missingVolumeCount: number; hasGap: boolean; barCount: number }];
   /** The visible range for indicators that read it: first and last visible bar times, or the newest `bars` while the
       right edge is on the newest bar, plus empty bar slots visible to the right of the last bar. */
   "/charts/view": [{ chartId: string; left: number; right: number; rightMargin?: number } | { chartId: string; bars: number; rightMargin?: number }, Empty];
+  "/charts/refresh": [{ chartId: string }, Empty];
   "/charts/retry-indicator": [{ chartId: string; instanceId?: string }, Empty];
-  "/charts/export": [{ chartId: string; format: "csv" | "json" | "parquet" }, { filename: string; mediaType: string; data: string; rows: number }];
+  "/charts/export": [{ chartId: string; format: "csv" | "json" | "parquet" }, { filename: string; mediaType: string; rows: number; downloadId: string; file: FileRef }];
   "/panel/ack": [{ requestId: string; ok: boolean; result?: Record<string, unknown> | null; errorCode?: string | null; errorMessage?: string | null; ignored?: boolean }, Empty];
-  "/replay/start": [{ chartId: string; at: number }, Empty];
-  "/replay/step": [{ chartId: string; bars?: number }, Empty];
-  "/replay/stop": [{ chartId: string }, Empty];
+  "/replay/start": [{ chartId: string; at: number; syncChartIds?: string[] }, Empty];
+  "/replay/step": [{ chartId: string; bars?: number; syncChartIds?: string[] }, Empty];
+  "/replay/stop": [{ chartId: string; syncChartIds?: string[] }, Empty];
   /** `folder`: the absolute path of the user's indicators folder. */
   "/indicators/catalog": [Empty, { folder: string; entries: CatalogEntry[] }];
   "/indicators/reload": [Empty, Empty];
@@ -186,7 +190,10 @@ export interface Routes {
   "/alerts/update-latest": [{ alertId: string; revision: number }, Alert];
   "/alerts/check-health": [Empty, Empty];
   "/alerts/state": [{ alertId: string; revision: number; state: "active" | "paused" }, Alert];
+  "/alerts/pause-all": [Empty, { paused: number }];
+  "/alerts/restart-inactive": [Empty, { restarted: number; skippedExpired: number; failed: number }];
   "/alerts/delete": [{ alertId: string }, Empty];
+  "/alerts/delete-inactive": [Empty, { deleted: number }];
   "/alerts/log": [{ alertId?: string; before?: number; limit?: number }, { events: Fired[]; next: number | null }];
   "/alerts/log/clear": [{ id?: string | null }, { cleared: number }];
   "/sounds/list": [Empty, { sounds: SoundEntry[] }];
@@ -207,7 +214,7 @@ export interface MarketProblem { program?: string | null; code: string; message:
 
 export type ChartItem =
   | { type: "document"; revision: number; document: ChartDocument; drawingGroup: string; canUndo: boolean; canRedo: boolean }
-  | ({ type: "bars"; op: "replace" | "append" | "splice"; replay: boolean; start?: number; priceFormat?: PriceFormat; hasMoreBefore?: boolean; limitReached?: boolean; partial?: boolean; windowRows?: number; boxSize?: number | null } & BarColumnsItem)
+  | ({ type: "bars"; op: "replace" | "append" | "splice"; replay: boolean; start?: number; priceFormat?: PriceFormat; hasMoreBefore?: boolean; hasMoreAfter?: boolean; limitReached?: boolean; partial?: boolean; windowRows?: number; boxSize?: number | null } & BarColumnsItem)
   | { type: "price_format"; priceFormat: PriceFormat }
   | { type: "update"; replay: boolean; bar: { time: number; closeTime: number; open: number; high: number; low: number; close: number; volume: number | null } }
   | { type: "status"; state: MarketState; problem: MarketProblem | null; since: number; delayMinutes?: number | null }
@@ -224,7 +231,7 @@ export interface PanelCommand {
   arrangement?: string;
   charts?: string[];
   activeChartId?: string;
-  sync?: Partial<{ symbol: boolean; interval: boolean; crosshair: boolean; time: boolean; dateRange: boolean }>;
+  sync?: Partial<{ symbol: boolean; interval: boolean; crosshair: boolean; time: boolean; dateRange: boolean; drawings: boolean; replay: boolean; timeZone: boolean }>;
   lockedCharts?: Record<string, boolean>;
   dom?: boolean;
   rightPanel?: "watchlist" | "alerts" | "objects" | null;

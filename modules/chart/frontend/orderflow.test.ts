@@ -698,7 +698,7 @@ describe("Chart order flow & v0.3.0 rework frontend", () => {
           arrangement: "2v",
           charts: ["c1", "c2"],
           active: "c1",
-          sync: { symbol: true, interval: false, crosshair: true, time: false, dateRange: false },
+          sync: { symbol: true, interval: false, crosshair: true, time: false, dateRange: false, drawings: false },
           favorites: DEFAULT_FAVORITES,
         },
       },
@@ -729,7 +729,7 @@ describe("Chart order flow & v0.3.0 rework frontend", () => {
           arrangement: "2v",
           charts: ["orig-1", "orig-2"],
           active: "orig-1",
-          sync: { symbol: true, interval: false, crosshair: true, time: false, dateRange: false },
+          sync: { symbol: true, interval: false, crosshair: true, time: false, dateRange: false, drawings: false },
           favorites: DEFAULT_FAVORITES,
           lockedCharts: { "orig-2": true },
         } as Layout,
@@ -878,7 +878,8 @@ describe("Chart order flow & v0.3.0 rework frontend", () => {
           websocket: vi.fn(() => ({ binaryType: "", addEventListener: vi.fn(), close: vi.fn() })),
         },
         streams: {
-          subscribe: vi.fn(async (_name: string, _params: unknown, onItem: (item: unknown) => void) => {
+          subscribe: vi.fn(async (name: string, _params: unknown, onItem: (item: unknown) => void) => {
+            if (name !== "market.watchlists") return { close: vi.fn(async () => undefined) };
             attempts += 1;
             if (attempts === 1) throw new Error("Market unavailable");
             onItem({ type: "snapshot", watchlists: [fakeWatchlist("wl-ok", 2)] });

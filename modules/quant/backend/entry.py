@@ -17,7 +17,7 @@ from talyx_sdk.declare import Module
 from talyx_sdk.i18n import t
 from talyx_sdk.process import Call, Context
 
-from . import changes, data_formats
+from . import changes, data_formats, migration
 from . import models as m
 from . import public_inputs as i
 from . import public_results as r
@@ -26,13 +26,23 @@ from .runtime import CALL, WORKSPACE, Quant
 
 module = Module("quant")
 module.data_format(
-    5,
+    6,
     {
         2: data_formats.benchmarks_chosen,
         3: data_formats.archive_v03_and_reset,
         4: data_formats.upgrade_research_records,
         5: data_formats.snapshot_sequences,
+        6: data_formats.upgrade_v039_compat,
     },
+)
+module.on_migration(
+    inspect_export=migration.inspect_export,
+    export_bundle=migration.export_bundle,
+    inspect_import=migration.inspect_import,
+    post_import=migration.post_import,
+    replace_paths=migration.QUANT_REPLACE_PATHS,
+    preserve_paths=migration.QUANT_PRESERVE_PATHS,
+    extra_replace_paths=migration.QUANT_EXTRA_REPLACE_PATHS,
 )
 
 BACKGROUND: set[asyncio.Task] = set()

@@ -28,6 +28,7 @@ export type Symbol = string
  * Market instrument spelling accepted by public actions: AAPL, 600519.SH, 0700.HK, US:DASH, USDCNY=X, binance:BTC/USDT, okx:BTC/USDT:USDT, or the instrumentId for a delisted or reassigned code.
  */
 export type Symbol1 = string
+export type DerivedIdentifier = string
 export type FailureCountsAdditionalProperty = number
 export type Venue = string
 export type AssetClass = string
@@ -159,6 +160,10 @@ read_data: {
 input: ReadData
 output: (DataPage | MarketFile)
 }
+read_derived_catalog: {
+input: ReadDerivedCatalog
+output: DerivedCatalog
+}
 read_event_body: {
 input: ReadEventBody
 output: EventBody
@@ -208,7 +213,7 @@ input: RunScreen
 output: (ScreenResult | ScreenFileResult)
 }
 write_data: {
-input: WriteDataInput
+input: WriteData
 output: WriteDataOutput
 }
 write_screen: {
@@ -482,7 +487,7 @@ series: SeriesId
 }
 export interface DataKindRef {
 /**
- * bars (any timeframe; Market picks the daily or intraday source by timeframe), a crypto capability (funding_rate, open_interest, long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics), a research kind, or professional.
+ * bars (any timeframe; Market picks the daily or intraday source by timeframe), a crypto capability (funding_rate, open_interest, long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics), derived_value (with provider and key), a research kind, or professional.
  */
 kind: string
 /**
@@ -490,6 +495,14 @@ kind: string
  */
 timeframe?: (string | null)
 priceBasis?: (("last" | "mark" | "index" | "premium") | null)
+/**
+ * derived_value only: data source provider id.
+ */
+provider?: (DerivedIdentifier | null)
+/**
+ * derived_value only: metric key within the provider.
+ */
+key?: (DerivedIdentifier | null)
 /**
  * professional only: the source-specific acquisition request (IB contract fields, Databento symbols/schema, option chain underlying/expiry).
  */
@@ -553,9 +566,17 @@ index?: (Index | null)
  */
 series?: ([ExactSeries, ...(ExactSeries)[]] | null)
 /**
- * bars, a crypto series or a research kind (actions, members, ...).
+ * bars, derived_value (with provider and key), a crypto series or a research kind (actions, members, ...).
  */
 data?: (string | null)
+/**
+ * derived_value only: provider id.
+ */
+provider?: (DerivedIdentifier | null)
+/**
+ * derived_value only: metric key.
+ */
+key?: (DerivedIdentifier | null)
 timeframe?: (Timeframe | null)
 adjustment?: (("raw" | "split" | "split_dividend") | null)
 /**
@@ -1035,12 +1056,20 @@ end?: (string | null)
 symbols?: ([Symbol, ...(Symbol)[]] | null)
 index?: (Index | null)
 /**
- * bars, or a crypto series: funding_rate, open_interest, long_short_account_ratio, top_trader_account_ratio,
- * top_trader_position_ratio, taker_volume, option_metrics.
+ * bars, derived_value (requires provider and key), or a crypto/microstructure series: funding_rate, open_interest,
+ * long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics, quotes, trades.
  */
 data?: string
 /**
- * 1m, 5m, 1h, 4h, 1d, 1w, 1M ... (bars default 1d).
+ * derived_value only: provider id supplying the custom numeric series (^[a-z][a-z0-9_-]{0,63}$).
+ */
+provider?: (DerivedIdentifier | null)
+/**
+ * derived_value only: metric key within the provider (^[a-z][a-z0-9_-]{0,63}$).
+ */
+key?: (DerivedIdentifier | null)
+/**
+ * 1m, 5m, 1h, 4h, 1d, 1w, 1M ... (bars default 1d; optional for derived_value).
  */
 timeframe?: (Timeframe | null)
 /**
@@ -1107,6 +1136,62 @@ export interface FileRef {
 path: string
 sha256: string
 bytes: number
+}
+export interface ReadDerivedCatalog {
+limit?: number
+/**
+ * nextCursor of the previous page.
+ */
+cursor?: (string | null)
+/**
+ * Optional instrumentId to list matching instrument, matching asset, and all global derived_value metrics.
+ */
+instrumentId?: (string | null)
+/**
+ * Optional symbol (e.g. AAPL, binance:BTC/USDT:USDT) as an alternative to instrumentId.
+ */
+symbol?: (Symbol | null)
+/**
+ * Optional filter to one provider id.
+ */
+provider?: (DerivedIdentifier | null)
+/**
+ * Optional filter by binding tier.
+ */
+binding?: (("instrument" | "asset" | "global") | null)
+/**
+ * Optional case-insensitive filter across label, key, provider, sourceName, and description.
+ */
+query?: (string | null)
+environment?: ("production" | "testnet" | "demo")
+}
+export interface DerivedCatalog {
+instrumentId?: (string | null)
+items: DerivedCatalogItem[]
+total: number
+nextCursor?: (string | null)
+}
+export interface DerivedCatalogItem {
+id: string
+provider: string
+sourceId: string
+sourceName: string
+key: string
+label: string
+unit?: (string | null)
+description?: (string | null)
+binding: ("instrument" | "asset" | "global")
+defaultStyle: ("line" | "histogram" | "area")
+periods: string[]
+defaultTimeframe?: (string | null)
+live: ("none" | "realtime" | "delayed")
+assetClasses?: (string[] | null)
+assets?: (string[] | null)
+assetCode?: (string | null)
+instrumentId?: (string | null)
+storageInstrumentId?: (string | null)
+series?: (SeriesId | null)
+hasLocalData?: boolean
 }
 export interface ReadEventBody {
 eventId: string
@@ -1630,6 +1715,10 @@ livePeriods?: (Timeframe[] | null)
  * Price bases supported by this coverage row (default: ["last"]).
  */
 priceBases?: (("last" | "mark" | "index" | "premium")[] | null)
+/**
+ * derived_value only: metrics offered by this provider under this coverage row.
+ */
+metrics?: (DerivedMetric[] | null)
 }
 export interface SourceScope {
 markets?: (string[] | null)
@@ -1686,6 +1775,54 @@ dayZone: string
  * @minItems 1
  */
 priceBases: [("last" | "mark" | "index" | "premium"), ...(("last" | "mark" | "index" | "premium"))[]]
+}
+export interface DerivedMetric {
+/**
+ * Unique metric key within this provider (^[a-z][a-z0-9_-]{0,63}$).
+ */
+key: string
+/**
+ * Human-readable metric label.
+ */
+label: string
+/**
+ * Optional display unit (e.g. %, USD, score, count).
+ */
+unit?: (string | null)
+/**
+ * Attachment tier: exact instrument, normalized underlying asset (crypto default), or global.
+ */
+binding?: ("instrument" | "asset" | "global")
+/**
+ * Eligible assetClasses for asset (or instrument) binding; FX is never matched for asset binding.
+ */
+assetClasses?: (string[] | null)
+/**
+ * Supported normalized underlying asset codes (e.g. ['BTC', 'ETH']); null/empty matches any asset in assetClasses.
+ */
+assets?: (string[] | null)
+/**
+ * Optional source override mapping raw uppercase contract base (e.g. '1000SHIB', 'XBT') to normalized asset code.
+ */
+baseAliases?: ({
+[k: string]: string
+} | null)
+/**
+ * Suggested default plot style.
+ */
+defaultStyle?: ("line" | "histogram" | "area")
+/**
+ * Optional metric-specific periods; falls back to the enclosing coverage row's periods when omitted.
+ */
+periods?: ((Period | Timeframe)[] | null)
+/**
+ * Optional metric-specific live mode; falls back to the enclosing coverage row's live mode when omitted.
+ */
+live?: (("none" | "realtime" | "delayed") | null)
+/**
+ * Optional short description of what this metric measures.
+ */
+description?: (string | null)
 }
 export interface WriteSourceResult {
 /**
@@ -1908,8 +2045,8 @@ elapsedMs: number
 conditionCounts?: number[]
 missingHistory?: (ScreenMissingHistory | null)
 }
-export interface WriteDataInput {
-operation: (Operation | ImportFolder | Operation1)
+export interface WriteData {
+operation: (Operation | ImportFolder | DeleteData)
 }
 export interface Operation {
 op: "import"
@@ -1927,13 +2064,21 @@ op: "import"
 folder: Path
 spec?: (ImportSpec | null)
 }
-export interface Operation1 {
+export interface DeleteData {
 op: "delete"
 /**
  * Environment of stored source series to delete.
  */
 environment?: ("production" | "testnet" | "demo")
 symbols?: (string[] | null)
+/**
+ * Delete stored dataset(s) matching this market (e.g. US, CN, HK, TW, FX, crypto, mt5, mt5:<server>) and kinds.
+ */
+market?: (string | null)
+/**
+ * Delete stored dataset(s) matching this exchange/venue id (e.g. binance, okx) and kinds.
+ */
+venue?: (string | null)
 kinds?: ([]|[DataKindRef]|[DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef] | null)
 importId?: (string | null)
 /**
@@ -2118,6 +2263,7 @@ done?: boolean
 }
 export interface WatchlistMigrateWorkspace {
 workspaceId: string
+name?: (string | null)
 seeded?: boolean
 watchlists?: WatchlistRecord[]
 }
@@ -2146,6 +2292,7 @@ instrument: Instrument
  * s seconds, m minutes, h hours, d days, w weeks, M or mo calendar months, y calendar years; aligned UTC unless instrument calendar specifies otherwise
  */
 timeframe?: string
+mode?: ("auto" | "trades")
 priceStep?: (number | null)
 imbalanceRatio?: number
 minImbalanceRun?: number
@@ -2322,7 +2469,7 @@ paid: boolean
 /**
  * @minItems 1
  */
-supports: [("search" | "catalog" | "history" | "bulk" | "live" | "research" | "configure"), ...(("search" | "catalog" | "history" | "bulk" | "live" | "research" | "configure"))[]]
+supports: [("search" | "catalog" | "history" | "bulk" | "live" | "quotes" | "research" | "configure"), ...(("search" | "catalog" | "history" | "bulk" | "live" | "quotes" | "research" | "configure"))[]]
 /**
  * Connects to a program on this computer (IB Gateway, Futu OpenD) instead of the internet.
  */
@@ -2347,10 +2494,12 @@ type: ("string" | "integer" | "boolean" | "choice")
 choices?: (string[] | null)
 secret: boolean
 required: boolean
+multiline?: boolean
+default?: (string | number | boolean | null)
 }
 
 export const MODULE = "market";
-export const ACTIONS = ["calendar.bar_times", "calendar.sessions", "downloads", "estimate_fetch", "export", "fetch", "instruments.get", "instruments.search", "instruments.terms", "launch_source", "read_coverage", "read_data", "read_event_body", "read_events", "read_footprint", "read_option_chain", "read_quotes", "read_research", "read_screen", "read_series", "read_source", "read_watchlist", "scan_import", "screen", "write_data", "write_screen", "write_source", "write_watchlist"] as const;
+export const ACTIONS = ["calendar.bar_times", "calendar.sessions", "downloads", "estimate_fetch", "export", "fetch", "instruments.get", "instruments.search", "instruments.terms", "launch_source", "read_coverage", "read_data", "read_derived_catalog", "read_event_body", "read_events", "read_footprint", "read_option_chain", "read_quotes", "read_research", "read_screen", "read_series", "read_source", "read_watchlist", "scan_import", "screen", "write_data", "write_screen", "write_source", "write_watchlist"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = ["export", "fetch", "write_data", "write_source"] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

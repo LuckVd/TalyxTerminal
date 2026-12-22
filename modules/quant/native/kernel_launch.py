@@ -76,13 +76,14 @@ def main():
     here = Path(__file__).resolve().parent
     sys.path[:] = [path for path in sys.path if Path(path or os.getcwd()).resolve() != here]
     sys.path[:0] = arguments.path
-    kernel32 = _bind_win32_event_api()
-    handle = kernel32.OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, False, arguments.interrupt_event)
-    if not handle:
-        raise ctypes.WinError()
-    # Prevent ipykernel's ParentPollerWindows from racing on the same handle without waking `_PyOS_SigintEvent()`.
-    os.environ.pop("JPY_INTERRUPT_EVENT", None)
-    start_interrupt_watcher(handle, kernel32)
+    if sys.platform == "win32":
+        kernel32 = _bind_win32_event_api()
+        handle = kernel32.OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, False, arguments.interrupt_event)
+        if not handle:
+            raise ctypes.WinError()
+        # Prevent ipykernel's ParentPollerWindows from racing on the same handle without waking `_PyOS_SigintEvent()`.
+        os.environ.pop("JPY_INTERRUPT_EVENT", None)
+        start_interrupt_watcher(handle, kernel32)
     from ipykernel.kernelapp import launch_new_instance
     startup = Path(__file__).resolve().parent / "kernel_startup.py"
     launch_new_instance(argv=["-f", arguments.connection, f"--IPKernelApp.exec_files=[{str(startup)!r}]"])

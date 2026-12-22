@@ -171,15 +171,19 @@ chartId: string
  */
 to?: (string | null)
 bars?: (number | null)
+direction?: ("backward" | "forward")
 }
 /**
- * ``reachedStart``: Market has nothing older. ``limitReached``: the window is at 30,000 bars;
- * ``to`` was not reached when either is true.
+ * ``reachedStart``: Market has nothing older. ``limitReached``: always False on sliding windows.
+ * ``hasMoreAfter``: newer bars exist after this historical window. ``reattached``: forward slide
+ * smoothly re-attached to live updates.
  */
 export interface BackfillResult {
 loaded: number
 reachedStart: boolean
-limitReached: boolean
+limitReached?: boolean
+hasMoreAfter?: boolean
+reattached?: boolean
 }
 export interface ExportChart {
 chartId: string
@@ -209,6 +213,7 @@ interval?: (boolean | null)
 crosshair?: (boolean | null)
 time?: (boolean | null)
 dateRange?: (boolean | null)
+drawings?: (boolean | null)
 }
 export interface PanelLayoutState {
 panelId: string
@@ -285,16 +290,24 @@ params?: ({
 [k: string]: unknown
 } | null)
 id?: (string | null)
-source?: (("builtin" | "user") | null)
+source?: (("builtin" | "user" | "derived") | null)
 }
 export interface ReadIndicatorInput {
 view: ("list" | "one")
 name?: (string | null)
-source?: (("builtin" | "user") | null)
+source?: (("builtin" | "user" | "derived") | null)
 query?: (string | null)
 category?: (string | null)
 includeSource?: boolean
 file?: (string | null)
+/**
+ * Starting character offset into sourceCode when view=one with includeSource=true or file
+ */
+startChar?: (number | null)
+/**
+ * Maximum sourceCode characters to return in one page (bounded by the 20,000-character response limit)
+ */
+maxChars?: (number | null)
 /**
  * nextCursor of the previous page
  */
@@ -465,7 +478,7 @@ layers?: (ResearchLayer | FileRef)[]
 }
 export interface CreateIndicator {
 name: string
-source?: ("builtin" | "user")
+source?: ("builtin" | "user" | "derived")
 params?: {
 [k: string]: unknown
 }
@@ -498,6 +511,7 @@ projection?: ({
 [k: string]: unknown
 } | null)
 name?: (string | null)
+source?: (("builtin" | "user" | "derived") | null)
 params?: ({
 [k: string]: unknown
 } | null)
@@ -520,6 +534,7 @@ visibility?: ({
 [k: string]: unknown
 } | null)
 locked?: (boolean | null)
+sync?: ("layout" | null)
 scale?: (("same_percent" | "new_left" | "new_right") | null)
 color?: (string | null)
 }
