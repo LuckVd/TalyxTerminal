@@ -191,10 +191,16 @@ _PROXY_FORWARD_HEADERS = frozenset({
 
 
 class LocalControlPlaneGuard:
-    """Pure ASGI middleware protecting the main Host control plane (HTTP + WebSocket) from reverse-proxied exposure."""
+    """Pure ASGI middleware protecting the main Host control plane (HTTP + WebSocket) from reverse-proxied exposure.
 
-    def __init__(self, app: ASGIApp):
+    When the operator explicitly launches Host with a non-local ``--ui-url`` (e.g. behind a local Caddy reverse
+    proxy), requests whose ``Host`` (and optional ``X-Forwarded-Host``) match that configured origin are allowed,
+    while all other non-local hosts remain refused.
+    """
+
+    def __init__(self, app: ASGIApp, *, allowed_proxy_hosts: frozenset[str] = frozenset()):
         self.app = app
+        self.allowed_proxy_hosts = allowed_proxy_hosts
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         scope_type = scope.get("type")
@@ -202,6 +208,7 @@ class LocalControlPlaneGuard:
             await self.app(scope, receive, send)
             return
         host_header: str | None = None
+        forwarded_host: str | None = None
         duplicate_host = False
         has_proxy_header = False
         for key, value in scope.get("headers") or ():
@@ -213,8 +220,20 @@ class LocalControlPlaneGuard:
                 host_header = value.decode("latin-1")
             elif lower in _PROXY_FORWARD_HEADERS:
                 has_proxy_header = True
-                break
-        if duplicate_host or has_proxy_header or not host_header or not _is_local_host_header(host_header):
+                if lower == b"x-forwarded-host":
+                    forwarded_host = value.decode("latin-1").split(",", 1)[0].strip().lower()
+                if not self.allowed_proxy_hosts:
+                    break
+        allowed = False
+        if not duplicate_host and host_header:
+            normalized_host = host_header.strip().lower()
+            if not has_proxy_header and _is_local_host_header(host_header):
+                allowed = True
+            elif self.allowed_proxy_hosts:
+                host_ok = _is_local_host_header(host_header) or normalized_host in self.allowed_proxy_hosts
+                fwd_ok = forwarded_host is None or forwarded_host in self.allowed_proxy_hosts
+                allowed = host_ok and fwd_ok
+        if not allowed:
             if scope_type == "websocket":
                 await send({"type": "websocket.close", "code": 4403})
                 return
@@ -308,8 +327,15 @@ def create_app(host: Host) -> FastAPI:
             finally:
                 await proxy.aclose()
 
+    ui_netloc = ui.netloc.decode("ascii").strip().lower()
+    allowed_proxy_hosts = (
+        frozenset({h for h in (ui_netloc, (ui.host or "").strip().lower()) if h})
+        if ui_netloc and not _is_local_host_header(ui_netloc)
+        else frozenset()
+    )
+
     app = FastAPI(lifespan=lifespan)
-    app.add_middleware(LocalControlPlaneGuard)
+    app.add_middleware(LocalControlPlaneGuard, allowed_proxy_hosts=allowed_proxy_hosts)
 
     @app.get("/api/platform/health")
     async def health():
