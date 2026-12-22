@@ -730,23 +730,33 @@ def compute_hard_filter(data: Any, *, staleness_days: float = FIN_STALENESS_DAYS
     }
 
 
-def compute_factor_bundle(data: Any, *, staleness_days: float = FIN_STALENESS_DAYS) -> dict[str, Any]:
-    """Compute all 10 pre-registered factors and the hard filter from one snapshot."""
+def compute_factor_bundle(
+    data: Any,
+    *,
+    staleness_days: float = FIN_STALENESS_DAYS,
+    factor_names: tuple[str, ...] | None = None,
+    include_hard_filter: bool = True,
+) -> dict[str, Any]:
+    """Compute pre-registered factors (optionally a subset) and the hard filter from one snapshot."""
     v = _view(data)
-    fin = _financial_snapshot(v, staleness_days=staleness_days)
-    factors = {
-        "F_OVN_INTRA": f_ovn_intra(data, _view_obj=v),
-        "F_IVOL": f_ivol(data, _view_obj=v),
-        "F_VP_CORR": f_vp_corr(data, _view_obj=v),
-        "F_HIGH52": f_high52(data, _view_obj=v),
-        "F_ABNORM_TURN": f_abnorm_turn(data, _view_obj=v),
-        "F_SKEW": f_skew(data, _view_obj=v),
-        "F_IND_MOM": f_ind_mom(data, _view_obj=v),
-        "F_NP_ACCEL": f_np_accel(data, _v=v, _fin=fin),
-        "F_ROE_DELTA": f_roe_delta(data, _v=v, _fin=fin),
-        "F_REV_CFO": f_rev_cfo(data, _v=v, _fin=fin),
+    fin = _financial_snapshot(v, staleness_days=staleness_days) if (
+        include_hard_filter or factor_names is None or any(n in {"F_NP_ACCEL", "F_ROE_DELTA", "F_REV_CFO"} for n in factor_names)
+    ) else None
+    builders = {
+        "F_OVN_INTRA": lambda: f_ovn_intra(data, _view_obj=v),
+        "F_IVOL": lambda: f_ivol(data, _view_obj=v),
+        "F_VP_CORR": lambda: f_vp_corr(data, _view_obj=v),
+        "F_HIGH52": lambda: f_high52(data, _view_obj=v),
+        "F_ABNORM_TURN": lambda: f_abnorm_turn(data, _view_obj=v),
+        "F_SKEW": lambda: f_skew(data, _view_obj=v),
+        "F_IND_MOM": lambda: f_ind_mom(data, _view_obj=v),
+        "F_NP_ACCEL": lambda: f_np_accel(data, _v=v, _fin=fin),
+        "F_ROE_DELTA": lambda: f_roe_delta(data, _v=v, _fin=fin),
+        "F_REV_CFO": lambda: f_rev_cfo(data, _v=v, _fin=fin),
     }
-    hard = compute_hard_filter(data, staleness_days=staleness_days, _v=v, _fin=fin)
+    selected = FACTOR_NAMES if factor_names is None else tuple(factor_names)
+    factors = {name: builders[name]() for name in selected}
+    hard = compute_hard_filter(data, staleness_days=staleness_days, _v=v, _fin=fin) if include_hard_filter else None
     return {"factors": factors, "hardFilter": hard}
 
 
@@ -768,31 +778,54 @@ def _bit_equal(a: np.ndarray, b: np.ndarray) -> tuple[bool, int]:
 
 
 def _perturb_panel_after(panel: Any, cutoff_index: int, *, seed: int = 20261223) -> Any:
+    """Return a shallow-copied panel with only mutable, perturbed state duplicated.
+
+    ``copy.deepcopy(panel)`` over a 4,500-column ``panel_all`` duplicates every
+    array, the instrument metadata and cached frames (multi-GB RSS spike).  A
+    shallow copy plus per-array copies of just the fields we overwrite keeps the
+    memory bound to the preserved output while keeping the source panel intact.
+    """
     rng = np.random.default_rng(seed)
-    perturbed = copy.deepcopy(panel)
-    t_len = len(perturbed.labels)
+    perturbed = copy.copy(panel)
+    t_len = len(panel.labels)
     cut = cutoff_index + 1
     if cut >= t_len:
+        perturbed._derived = {}
+        perturbed._cache = {}
         return perturbed
+    # Copy only the mutable containers/arrays we overwrite after the cutoff.
+    source_fields = getattr(panel, "fields", None)
+    if isinstance(source_fields, dict):
+        fields = dict(source_fields)
+        for key in (
+            "open", "high", "low", "close", "raw_open", "raw_high", "raw_low", "raw_close",
+            "volume", "raw_volume", "turnover", "mp", "mv",
+        ):
+            if key in fields:
+                arr = np.array(fields[key], dtype=np.float64, copy=True)
+                fields[key] = arr
+        perturbed.fields = fields
     # OHLCV / turnover / raw fields after the cutoff.
     for key in ("open", "high", "low", "close", "raw_open", "raw_high", "raw_low", "raw_close"):
-        if key in perturbed.fields:
+        if isinstance(perturbed.fields, dict) and key in perturbed.fields:
             shape = perturbed.fields[key][cut:].shape
             mult = rng.uniform(0.5, 3.5, size=shape)
             perturbed.fields[key][cut:] = perturbed.fields[key][cut:] * mult + rng.uniform(-2.0, 5.0, size=shape)
     for key in ("volume", "raw_volume", "turnover"):
-        if key in perturbed.fields:
+        if isinstance(perturbed.fields, dict) and key in perturbed.fields:
             shape = perturbed.fields[key][cut:].shape
             perturbed.fields[key][cut:] = perturbed.fields[key][cut:] * rng.uniform(0.2, 5.0, size=shape)
     # Adjustment multipliers after the cutoff (corporate-action regime changes).
     for key in ("mp", "mv"):
-        if key in perturbed.fields:
+        if isinstance(perturbed.fields, dict) and key in perturbed.fields:
             shape = perturbed.fields[key][cut:].shape
             perturbed.fields[key][cut:] = perturbed.fields[key][cut:] * rng.uniform(0.5, 2.0, size=shape)
     # Corporate actions whose exDate/knownAt is after the cutoff close.
-    cutoff_ms = int(perturbed.close_times[cutoff_index])
-    if getattr(perturbed, "corporate_actions", None):
-        for iid, events in list(perturbed.corporate_actions.items()):
+    cutoff_ms = int(panel.close_times[cutoff_index])
+    source_actions = getattr(panel, "corporate_actions", None)
+    if source_actions:
+        new_actions: dict[str, list[dict[str, Any]]] = {}
+        for iid, events in source_actions.items():
             mutated = []
             for event in events or []:
                 row = dict(event)
@@ -805,11 +838,15 @@ def _perturb_panel_after(panel: Any, cutoff_index: int, *, seed: int = 20261223)
                     row["cashDividend"] = float(rng.uniform(0.0, 10.0))
                     row["knownAt"] = max(int(known_ms or cutoff_ms) + 86_400_000, cutoff_ms + 86_400_000)
                 mutated.append(row)
-            perturbed.corporate_actions[iid] = mutated
+            new_actions[iid] = mutated
+        perturbed.corporate_actions = new_actions
+    elif hasattr(panel, "corporate_actions"):
+        perturbed.corporate_actions = {}
     # Financial rows published after the cutoff close: randomise value/period and push knownAt later.
-    if getattr(perturbed, "financials", None):
+    source_fin = getattr(panel, "financials", None)
+    if source_fin is not None:
         mutated_fin: dict[str, list[dict[str, Any]]] = {}
-        for col, rows in perturbed.financials.items():
+        for col, rows in source_fin.items():
             out_rows = []
             for row in rows or []:
                 item = dict(row)
@@ -828,18 +865,27 @@ def _perturb_panel_after(panel: Any, cutoff_index: int, *, seed: int = 20261223)
             mutated_fin[col] = out_rows
         perturbed.financials = mutated_fin
     # ST grid rows after the cutoff: randomise booleans / NA.
-    if isinstance(getattr(perturbed, "st", None), pd.DataFrame):
-        st = perturbed.st.copy()
-        for row_idx in range(cut, t_len):
-            for col_idx in range(st.shape[1]):
-                st.iat[row_idx, col_idx] = bool(rng.integers(0, 2))
+    source_st = getattr(panel, "st", None)
+    if isinstance(source_st, pd.DataFrame):
+        st = source_st.copy()
+        if cut < t_len:
+            block = pd.DataFrame(
+                rng.integers(0, 2, size=(t_len - cut, st.shape[1]), dtype=np.int64).astype(bool),
+                index=st.index[cut:], columns=st.columns,
+            )
+            st.iloc[cut:] = block
         perturbed.st = st.astype("boolean")
     # Industry labels after the cutoff (should never influence earlier cross-sections).
-    if getattr(perturbed, "industry", None) is not None and isinstance(perturbed.industry, pd.DataFrame):
-        ind = perturbed.industry.copy()
-        for row_idx in range(cut, t_len):
-            for col_idx in range(ind.shape[1]):
-                ind.iat[row_idx, col_idx] = f"PERTURB_{int(rng.integers(0, 5))}"
+    source_ind = getattr(panel, "industry", None)
+    if source_ind is not None and isinstance(source_ind, pd.DataFrame):
+        ind = source_ind.copy()
+        if cut < t_len:
+            codes = rng.integers(0, 5, size=(t_len - cut, ind.shape[1]), dtype=np.int64)
+            block = pd.DataFrame(
+                np.vectorize(lambda x: f"PERTURB_{x}")(codes),
+                index=ind.index[cut:], columns=ind.columns,
+            )
+            ind.iloc[cut:] = block
         perturbed.industry = ind
     perturbed._derived = {}
     perturbed._cache = {}
@@ -853,6 +899,8 @@ def g07_perturbation_check(
     cutoff_date: str | None = None,
     seed: int = 20261223,
     staleness_days: float = FIN_STALENESS_DAYS,
+    factor_names: tuple[str, ...] | None = None,
+    include_hard_filter: bool = True,
 ) -> dict[str, Any]:
     """Perturb OHLCV/actions/financials/st after T and verify all factor values & hard filter up to T are bit-exact."""
     panel = getattr(data, "_panel", data)
@@ -868,12 +916,16 @@ def g07_perturbation_check(
     cutoff_index = max(0, min(int(cutoff_index), t_len - 1))
     perturbed = _perturb_panel_after(panel, cutoff_index, seed=seed)
 
-    original_bundle = compute_factor_bundle(panel, staleness_days=staleness_days)
-    perturbed_bundle = compute_factor_bundle(perturbed, staleness_days=staleness_days)
+    original_bundle = compute_factor_bundle(
+        panel, staleness_days=staleness_days, factor_names=factor_names, include_hard_filter=include_hard_filter,
+    )
+    perturbed_bundle = compute_factor_bundle(
+        perturbed, staleness_days=staleness_days, factor_names=factor_names, include_hard_filter=include_hard_filter,
+    )
     prefix = slice(0, cutoff_index + 1)
     factor_report: dict[str, dict[str, Any]] = {}
     all_exact = True
-    for name in FACTOR_NAMES:
+    for name in (FACTOR_NAMES if factor_names is None else tuple(factor_names)):
         a = original_bundle["factors"][name].to_numpy(dtype=np.float64)[prefix]
         b = perturbed_bundle["factors"][name].to_numpy(dtype=np.float64)[prefix]
         exact, mismatches = _bit_equal(a, b)
@@ -887,26 +939,27 @@ def g07_perturbation_check(
 
     hard_a = original_bundle["hardFilter"]
     hard_b = perturbed_bundle["hardFilter"]
-    exclude_a = np.asarray(hard_a["exclude"], dtype=bool)[prefix]
-    exclude_b = np.asarray(hard_b["exclude"], dtype=bool)[prefix]
-    hard_mismatches = int(np.sum(exclude_a != exclude_b))
-    reasons_exact = all(
-        _bit_equal(np.asarray(hard_a["reasons"][key], dtype=np.float64)[prefix],
-                   np.asarray(hard_b["reasons"][key], dtype=np.float64)[prefix])[0]
-        for key in hard_a["reasons"]
-    )
-    hard_exact = hard_mismatches == 0 and reasons_exact
+    if hard_a is None or hard_b is None:
+        hard_exact = True
+        hard_report = {"exact": True, "skipped": True, "excludeMismatches": 0, "reasonsExact": True}
+    else:
+        exclude_a = np.asarray(hard_a["exclude"], dtype=bool)[prefix]
+        exclude_b = np.asarray(hard_b["exclude"], dtype=bool)[prefix]
+        hard_mismatches = int(np.sum(exclude_a != exclude_b))
+        reasons_exact = all(
+            _bit_equal(np.asarray(hard_a["reasons"][key], dtype=np.float64)[prefix],
+                       np.asarray(hard_b["reasons"][key], dtype=np.float64)[prefix])[0]
+            for key in hard_a["reasons"]
+        )
+        hard_exact = hard_mismatches == 0 and reasons_exact
+        hard_report = {"exact": hard_exact, "excludeMismatches": hard_mismatches, "reasonsExact": reasons_exact}
     return {
         "passed": bool(all_exact and hard_exact),
         "cutoffIndex": int(cutoff_index),
         "cutoffDate": str(pd.Timestamp(panel.dates[cutoff_index]).date()),
         "cutoffCloseMs": int(panel.close_times[cutoff_index]),
         "factors": factor_report,
-        "hardFilter": {
-            "exact": hard_exact,
-            "excludeMismatches": hard_mismatches,
-            "reasonsExact": reasons_exact,
-        },
+        "hardFilter": hard_report,
         "perturbation": {
             "rowsAfterCutoff": int(max(0, t_len - cutoff_index - 1)),
             "seed": int(seed),
