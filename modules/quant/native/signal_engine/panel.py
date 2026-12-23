@@ -963,6 +963,7 @@ class SignalPanel:
     def truncate(self, cut_len: int) -> SignalPanel:
         """Return a strictly prefix-truncated panel `[:cut_len]` for code lookahead verification."""
         cut = max(1, min(int(cut_len), len(self.labels)))
+        cutoff_ms = int(self.close_times[cut - 1])
         panel = copy(self)
         for name in ("labels", "dates", "raw_member", "member", "eligible", "open_times", "close_times",
                      "bar_opens", "bar_closes", "session_days", "fx"):
@@ -971,6 +972,16 @@ class SignalPanel:
         panel.library = {k: v[:cut] for k, v in self.library.items()}
         panel.industry = None if self.industry is None else self.industry.iloc[:cut]
         panel.shares = None if self.shares is None else self.shares[:cut]
+        # Derived membership coordinates may point beyond the truncated prefix or past its last bar.
+        delisted_ms = dict(zip(self.columns, self.delisted_ms))
+        panel.delisted_last_bar = {
+            col: int(idx)
+            for col, idx in self.delisted_last_bar.items()
+            if int(idx) < cut and delisted_ms[col] <= cutoff_ms
+        }
+        panel.stale_removed = {
+            col: int(idx) for col, idx in self.stale_removed.items() if int(idx) < cut
+        }
         panel._derived = {}
         panel._cache = {}
         return panel
