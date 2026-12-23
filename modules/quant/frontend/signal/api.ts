@@ -30,7 +30,7 @@ export interface SignalOptions {
   fields: string[];
   alpha158Count: number;
   returnClocks: ("close_to_close" | "next_open_to_next_open")[];
-  algorithms: ("lightgbm" | "xgboost" | "catboost" | "ridge" | "lasso" | "linear")[];
+  algorithms: ("lightgbm" | "xgboost" | "catboost" | "ridge" | "lasso" | "elasticnet" | "linear")[];
   minNames: number;
   parameters: Parameter[];
   codeErrors: ParameterError[];

@@ -16,7 +16,7 @@ from ..native.signal_engine import (
     normalize_return_clock,
 )
 
-ALGORITHMS = ("lightgbm", "xgboost", "catboost", "ridge", "lasso", "linear")
+ALGORITHMS = ("lightgbm", "xgboost", "catboost", "ridge", "lasso", "elasticnet", "linear")
 
 
 class Filters(BaseModel):

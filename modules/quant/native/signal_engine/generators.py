@@ -441,7 +441,7 @@ def _fit_tabular_estimator(
     hyperparams: dict[str, Any] | None = None,
     seed: int = 42,
 ):
-    """Fit one native tabular model (LightGBM / XGBoost / CatBoost / Ridge / Lasso / Linear)."""
+    """Fit one native tabular model (LightGBM / XGBoost / CatBoost / Ridge / Lasso / ElasticNet / Linear)."""
     algo = (algorithm or "lightgbm").strip().lower()
     hp = dict(hyperparams or {})
     if algo == "lightgbm":
@@ -463,6 +463,8 @@ def _fit_tabular_estimator(
             params["max_depth"] = int(hp["max_depth"])
         if hp.get("reg_lambda") is not None:
             params["reg_lambda"] = float(hp["reg_lambda"])
+        if hp.get("reg_alpha") is not None:
+            params["reg_alpha"] = float(hp["reg_alpha"])
         model = lgb.LGBMRegressor(**params)
         if x_val is not None and y_val is not None and len(x_val):
             model.fit(x_train, y_train, eval_X=x_val, eval_y=y_val, callbacks=[lgb.early_stopping(15, verbose=False)])
@@ -528,6 +530,17 @@ def _fit_tabular_estimator(
         model.fit(x_train, y_train)
         return model, np.abs(np.asarray(model.coef_, dtype=np.float64))
 
+    if algo == "elasticnet":
+        from sklearn.linear_model import ElasticNet
+
+        model = ElasticNet(
+            alpha=float(hp.get("alpha", 0.05)),
+            l1_ratio=float(hp.get("l1_ratio", 0.5)),
+            max_iter=int(hp.get("max_iter", 2000)),
+        )
+        model.fit(x_train, y_train)
+        return model, np.abs(np.asarray(model.coef_, dtype=np.float64))
+
     if algo == "linear":
         from sklearn.linear_model import LinearRegression
 
@@ -535,7 +548,10 @@ def _fit_tabular_estimator(
         model.fit(x_train, y_train)
         return model, np.abs(np.asarray(model.coef_, dtype=np.float64))
 
-    raise ValueError(f"Unsupported tabular_ml algorithm: {algorithm!r}; choose lightgbm, xgboost, catboost, ridge, lasso, or linear.")
+    raise ValueError(
+        f"Unsupported tabular_ml algorithm: {algorithm!r}; choose lightgbm, xgboost, catboost, "
+        "ridge, lasso, elasticnet, or linear."
+    )
 
 
 def build_feature_matrix(

@@ -2661,5 +2661,9 @@
   "{{count} key}": "{{count} 个键}",
   "× equity": "× 净值",
   "★ Kept": "★ 已保留",
-  "☆ Keep": "☆ 保留"
+  "☆ Keep": "☆ 保留",
+  "Linear (ElasticNet)": "线性模型（ElasticNet）",
+  "Elastic net penalty (alpha)": "ElasticNet 惩罚系数 (alpha)",
+  "Elastic net mix (l1_ratio)": "ElasticNet 混合比例 (l1_ratio)",
+  "Max iterations": "最大迭代次数"
 }

@@ -29,6 +29,7 @@ export const ALGO_LABELS: Record<string, string> = {
   catboost: "CatBoost",
   ridge: t("Linear (Ridge)"),
   lasso: t("Linear (Lasso)"),
+  elasticnet: t("Linear (ElasticNet)"),
   linear: t("Linear (OLS)"),
 };
 
@@ -67,6 +68,11 @@ export const TABULAR_ML_HYPERPARAMS: Record<string, HyperparamSpec[]> = {
   ],
   lasso: [
     { key: "alpha", label: () => t("L1 penalty (alpha)"), defaultValue: 0.001, min: 0.000001, max: 1000 },
+  ],
+  elasticnet: [
+    { key: "alpha", label: () => t("Elastic net penalty (alpha)"), defaultValue: 0.05, min: 0.000001, max: 1000 },
+    { key: "l1_ratio", label: () => t("Elastic net mix (l1_ratio)"), defaultValue: 0.5, min: 0, max: 1 },
+    { key: "max_iter", label: () => t("Max iterations"), defaultValue: 2000, integer: true, min: 100, max: 100000 },
   ],
   linear: [],
 };
