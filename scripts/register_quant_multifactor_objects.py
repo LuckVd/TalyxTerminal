@@ -224,6 +224,9 @@ CANDIDATES: dict[str, dict[str, Any]] = {
 }
 
 RUN_ID_PREFIX = "run-qac1214-wf-"
+# The three original archived Quant signals that must never be modified or deleted.
+ARCHIVED_SIGNAL_IDS = frozenset({"sig_50bef25b59d647", "sig_cdff5b11ca8e49", "sig_ce8a9382e9f943"})
+ARCHIVED_SIGNAL_NAMES = frozenset({"沪深300股息率(月)", "中证500低波动(月)", "中证500反转(月)"})
 
 
 def _wf_run_id(best: str) -> str:
@@ -266,12 +269,14 @@ def _dir_digest(directory: str | None) -> dict[str, str]:
 
 def _archive_snapshot(records: list[dict[str, Any]], workspace_id: str,
                       target_names: set[str]) -> dict[str, dict[str, Any]]:
-    """Snapshot every pre-existing non-target object (the 3 archived Quant signals)."""
+    """Snapshot the 3 original archived Quant signals (never unrelated workspace objects)."""
     out: dict[str, dict[str, Any]] = {}
     for obj in records:
-        if obj.get("kind") not in ("signal", "strategy", "allocation", "notebook"):
+        if obj.get("kind") != "signal":
             continue
         if obj.get("workspaceId") != workspace_id or obj.get("deleted") or obj.get("name") in target_names:
+            continue
+        if obj.get("id") not in ARCHIVED_SIGNAL_IDS and obj.get("name") not in ARCHIVED_SIGNAL_NAMES:
             continue
         out[obj["id"]] = {
             "name": obj.get("name"), "kind": obj.get("kind"), "version": obj.get("version"),
