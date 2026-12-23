@@ -71,57 +71,129 @@ TRACK1_CONFIG: dict[str, dict[str, Any]] = {
            "baseBounds": [0.15, 0.50], "satBounds": [0.05, 0.20], "exposure": 0.95, "targetVol": 0.12},
 }
 
-ALLOCATION_CODE_TEMPLATE = '''"""Representative TALYX Quant Allocation snapshot for QAC-1228 {scheme}.
+ALLOCATION_CODE_TEMPLATE = '''"""Representative TALYX Quant Allocation snapshot for QAC-1228 $SCHEME.
 
-Pre-registered Option B Track 1 portfolio weighting ({kind}, lookback={lookback},
-total exposure={exposure}, targetVol={target_vol}).
-The full audited implementation (strict causality, 20d sh Monotone cov target-vol,
-3% leg-weight drift / 5% exposure threshold) lives in scripts/quant_option_b_lib.py.
+Pre-registered Option B Track 1 portfolio weighting ($KIND, lookback=$LOOKBACK,
+total exposure=$EXPOSURE, targetVol=$TARGET_VOL).
+Causal monthly leg-weight snapshot aligned with scripts/quant_option_b_lib.py:
+- equal: 1/n projected to bounds
+- invvol: bounded trailing-lookback inverse volatility
+- risk_parity: Quant-native allocation_solver.fit_period(risk_parity, ledoit_wolf)
+  for uniform bounds, else skfolio RiskBudgeting(LedoitWolf) for heterogeneous bounds
+- target-vol: 20-day realised leg-return covariance, exposure=clip(VOL_TARGET/sigma,0.35,0.95)
 """
+import math
 import numpy as np
 import pandas as pd
 
-SCHEME = "{scheme}"
-LEGS = {legs!r}
-BASE_BOUNDS = {base_bounds!r}
-SAT_BOUNDS = {sat_bounds!r}
-TARGET_VOL = {target_vol!r}
-BASE_EXPOSURE = {exposure!r}
+SCHEME = "$SCHEME"
+KIND = "$KIND"
+LOOKBACK = $LOOKBACK
+LEGS = $LEGS
+BASE_BOUNDS = $BASE_BOUNDS
+SAT_BOUNDS = $SAT_BOUNDS
+TARGET_VOL = $TARGET_VOL
+BASE_EXPOSURE = $EXPOSURE
+COV_ANNUAL = 252.0
+MIN_EFFECTIVE_OBS = 20
 
 
 def _project(raw, lower, upper):
-    w = np.clip(np.asarray(raw, dtype=float), lower, upper)
-    if w.sum() <= 0:
-        return np.full_like(w, 1.0 / len(w))
-    return w / w.sum()
+    w = np.asarray(raw, dtype=float).copy()
+    lo = np.asarray(lower, dtype=float)
+    hi = np.asarray(upper, dtype=float)
+    if not np.isfinite(w).all():
+        w = lo.copy()
+    w = np.maximum(w, 1e-12)
+    for _ in range(200):
+        w = np.clip(w, lo, hi)
+        diff = 1.0 - float(w.sum())
+        if abs(diff) <= 1e-13:
+            break
+        if diff > 0:
+            room = hi - w
+            act = room > 1e-15
+            if not act.any():
+                break
+            w[act] += diff * room[act] / float(room[act].sum())
+        else:
+            room = w - lo
+            act = room > 1e-15
+            if not act.any():
+                break
+            w[act] -= (-diff) * room[act] / float(room[act].sum())
+    w = np.clip(w, lo, hi)
+    return w / float(w.sum())
+
+
+def _risk_parity(window, cols, lower, upper):
+    clean = window.dropna(axis=0, how="any")
+    if len(clean) < MIN_EFFECTIVE_OBS:
+        raise ValueError("insufficient observations for risk parity")
+    uniform = bool(np.allclose(lower, lower[0]) and np.allclose(upper, upper[0]))
+    if uniform:
+        try:
+            from modules.quant.native import allocation_solver as ALLOC
+            settings = {
+                "objective": "risk_parity", "covariance": "ledoit_wolf",
+                "pool": [{"ticker": str(c)} for c in cols],
+                "frequency": "daily", "risk_free": "zero",
+                "min_weight": float(lower[0]) * 100.0,
+                "max_weight": float(upper[0]) * 100.0, "costs": [],
+            }
+            result = ALLOC.fit_period(clean, settings, cov_annual=COV_ANNUAL)
+            w = np.asarray([float(result["weights"].get(c, np.nan)) for c in cols], dtype=float)
+            if (str(result.get("status")) in ("optimal", "optimal_inaccurate")
+                    and np.isfinite(w).all() and abs(float(w.sum()) - 1.0) <= 1e-6
+                    and bool(np.all(w >= lower - 1e-8)) and bool(np.all(w <= upper + 1e-8))):
+                return w, "allocation_solver.fit_period(risk_parity,ledoit_wolf)"
+        except Exception:
+            pass
+    from skfolio.moments import EmpiricalMu, LedoitWolf
+    from skfolio.optimization import RiskBudgeting
+    from skfolio.prior import EmpiricalPrior
+    prior = EmpiricalPrior(covariance_estimator=LedoitWolf(), mu_estimator=EmpiricalMu())
+    model = RiskBudgeting(prior_estimator=prior, min_weights=lower, max_weights=upper)
+    model.fit(clean)
+    w = np.asarray(model.weights_, dtype=float)
+    return _project(w, lower, upper), "skfolio.RiskBudgeting(LedoitWolf)"
 
 
 def weights(returns_window: pd.DataFrame, prev_weights: pd.Series, ctx=None) -> pd.Series:
-    """Causal monthly leg weights (momentum/weights snapshot for Quant review)."""
     cols = [c for c in LEGS if c in returns_window.columns]
     if not cols:
         return pd.Series(dtype=float)
-    lo = np.array([(SAT_BOUNDS if (c == "A4" and SAT_BOUNDS) else BASE_BOUNDS)[0] for c in cols])
-    hi = np.array([(SAT_BOUNDS if (c == "A4" and SAT_BOUNDS) else BASE_BOUNDS)[1] for c in cols])
-    hist = returns_window[cols].tail(int({lookback}))
-    if "{kind}" == "equal":
-        w = np.full(len(cols), 1.0 / len(cols))
-    else:
-        vol = hist.std().to_numpy(dtype=float)
-        vol = np.where(np.isfinite(vol) & (vol > 0), vol, np.nan)
-        if np.isfinite(vol).all():
-            w = 1.0 / vol
+    lower = np.array([(SAT_BOUNDS if (c == "A4" and SAT_BOUNDS) else BASE_BOUNDS)[0] for c in cols], dtype=float)
+    upper = np.array([(SAT_BOUNDS if (c == "A4" and SAT_BOUNDS) else BASE_BOUNDS)[1] for c in cols], dtype=float)
+    history = returns_window[cols]
+    window = history.tail(int(LOOKBACK)).dropna(axis=0, how="any")
+    if KIND == "equal":
+        w = _project(np.full(len(cols), 1.0 / len(cols)), lower, upper)
+    elif len(window) < MIN_EFFECTIVE_OBS:
+        w = _project(np.full(len(cols), 1.0 / len(cols)), lower, upper)
+    elif KIND == "invvol":
+        vol = window.std(ddof=1).to_numpy(dtype=float)
+        if np.isfinite(vol).all() and (vol > 0.0).all():
+            w = _project(1.0 / vol, lower, upper)
         else:
-            w = np.ones(len(cols))
-    w = _project(w, lo, hi)
+            w = _project(np.full(len(cols), 1.0 / len(cols)), lower, upper)
+    elif KIND == "risk_parity":
+        try:
+            w, _ = _risk_parity(window, cols, lower, upper)
+        except Exception:
+            w = _project(np.full(len(cols), 1.0 / len(cols)), lower, upper)
+    else:
+        w = _project(np.full(len(cols), 1.0 / len(cols)), lower, upper)
     exposure = float(BASE_EXPOSURE)
-    if TARGET_VOL is not None and len(hist) >= 5:
-        cov = hist.cov().to_numpy(dtype=float) * 252.0
-        sigma = float(np.sqrt(max(w @ cov @ w, 0.0)))
-        if sigma > 1e-12:
-            exposure = float(np.clip(TARGET_VOL / sigma, 0.35, 0.95))
-    out = pd.Series(w * exposure, index=cols, dtype=float)
-    return out
+    if TARGET_VOL is not None:
+        hist20 = history.tail(20).dropna(axis=0, how="any")
+        if len(hist20) >= 5:
+            cov = hist20.cov().to_numpy(dtype=float) * COV_ANNUAL
+            var = float(w @ cov @ w)
+            sigma = math.sqrt(var) if var > 0.0 and math.isfinite(var) else float("nan")
+            if math.isfinite(sigma) and sigma > 1e-12:
+                exposure = float(np.clip(float(TARGET_VOL) / sigma, 0.35, 0.95))
+    return pd.Series(w * exposure, index=cols, dtype=float)
 '''
 
 MULTILEG_STRATEGY_CODE = '''"""QAC-1228 Option B Track 1 stock-level aggregated multi-leg strategy snapshot.
@@ -366,10 +438,16 @@ def _load_results(out_dir: Path) -> dict[str, Any]:
 
 
 def _allocation_settings(scheme: str, cfg: dict[str, Any]) -> dict[str, Any]:
-    code = ALLOCATION_CODE_TEMPLATE.format(
-        scheme=scheme, kind=cfg["kind"], lookback=cfg["lookback"],
-        exposure=cfg["exposure"], target_vol=cfg["targetVol"], legs=cfg["legs"],
-        base_bounds=cfg["baseBounds"], sat_bounds=cfg["satBounds"],
+    code = (
+        ALLOCATION_CODE_TEMPLATE
+        .replace("$SCHEME", scheme)
+        .replace("$KIND", cfg["kind"])
+        .replace("$LOOKBACK", str(cfg["lookback"]))
+        .replace("$EXPOSURE", repr(cfg["exposure"]))
+        .replace("$TARGET_VOL", repr(cfg["targetVol"]))
+        .replace("$LEGS", repr(cfg["legs"]))
+        .replace("$BASE_BOUNDS", repr(cfg["baseBounds"]))
+        .replace("$SAT_BOUNDS", repr(cfg["satBounds"]))
     )
     pool = [{"ticker": leg, "group": "Stocks"} for leg in cfg["legs"]]
     raw = {

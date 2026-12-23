@@ -610,17 +610,48 @@ def run_legs(ctx: _Context, use_cache: bool = True) -> dict[str, Any]:
 
 # ── Phase: track1 ─────────────────────────────────────────────────────────────────────────────
 
-def _layer_a_backtest(returns_df: pd.DataFrame, weights_df: pd.DataFrame, exposure: pd.Series,
-                      days: list[str], ew_series: pd.Series, idx_series: pd.Series,
-                      scheme: str) -> dict[str, Any]:
+LEG_BASE_EXPOSURE = 0.95  # single-leg runs already embed invest=0.95 cash buffer
+
+
+def _layer_a_effective_weights(schedule: dict[str, Any], days: list[str], columns: list[str]) -> tuple[pd.DataFrame, pd.Series]:
+    """Shift the FULL-HISTORY schedule one bar before slicing to OOS days.
+
+    A decision made at close t is only tradable at nextOpen t+1, so the OOS first
+    day (2021-01-04) must consume the 2020-12-31 close decision, not 2021-01-04's.
+    """
     idx = pd.DatetimeIndex(pd.to_datetime(days, utc=True))
-    rets = returns_df.reindex(index=idx).to_numpy(dtype=np.float64)
-    w = weights_df.reindex(index=idx).to_numpy(dtype=np.float64)
-    e = exposure.reindex(index=idx).to_numpy(dtype=np.float64)
-    # Decisions at close t take effect from next bar; shift one bar to stay strictly causal.
-    w_eff = np.vstack([w[:1], w[:-1]])
-    e_eff = np.concatenate([e[:1], e[:-1]])
-    risky = w_eff * e_eff[:, None]
+    wdf = schedule.get("weights") if isinstance(schedule, dict) else schedule
+    eser = schedule.get("exposure") if isinstance(schedule, dict) else None
+    if not isinstance(wdf, pd.DataFrame):
+        raise ValueError("layer A schedule requires a full-history weights DataFrame")
+    if not isinstance(eser, pd.Series):
+        raise ValueError("layer A schedule requires a full-history exposure Series")
+    w_eff = wdf.reindex(columns=columns).shift(1).reindex(index=idx)
+    e_eff = eser.shift(1).reindex(index=idx)
+    if not np.isfinite(w_eff.to_numpy(dtype=np.float64)).all():
+        raise ValueError("layer A shifted weights have missing/non-finite OOS rows; full-history schedule must cover prior bar")
+    if not np.isfinite(e_eff.to_numpy(dtype=np.float64)).all():
+        raise ValueError("layer A shifted exposure has missing/non-finite OOS rows; full-history schedule must cover prior bar")
+    return w_eff, e_eff
+
+
+def _layer_a_backtest(returns_df: pd.DataFrame, schedule: dict[str, Any],
+                      days: list[str], ew_series: pd.Series, idx_series: pd.Series,
+                      scheme: str, *, columns: list[str] | None = None,
+                      base_exposure: float = LEG_BASE_EXPOSURE) -> dict[str, Any]:
+    if base_exposure <= 0.0:
+        raise ValueError("base_exposure must be positive")
+    cols = list(columns) if columns is not None else [str(c) for c in returns_df.columns]
+    idx = pd.DatetimeIndex(pd.to_datetime(days, utc=True))
+    rets = returns_df.reindex(index=idx, columns=cols).to_numpy(dtype=np.float64)
+    w_eff_df, e_eff_ser = _layer_a_effective_weights(schedule, days, cols)
+    w_eff = w_eff_df.to_numpy(dtype=np.float64)
+    e_eff = e_eff_ser.to_numpy(dtype=np.float64)
+    # Single-leg returns already embed invest=0.95.  Scale by exposure/0.95 so
+    # e=0.95 is 1:1 comparable (no second 0.95 multiplication); P4/P6 scale down
+    # proportionally via their causal target-vol exposure.
+    scale = e_eff / float(base_exposure)
+    risky = w_eff * scale[:, None]
     gross = np.nansum(risky * rets, axis=1)
     prev = np.vstack([np.zeros((1, risky.shape[1])), risky[:-1]])
     delta = risky - prev
@@ -633,7 +664,11 @@ def _layer_a_backtest(returns_df: pd.DataFrame, weights_df: pd.DataFrame, exposu
     m["grossCagr"] = float(MS.perf_metrics(gross, risk_free=0.0)["cagr"])
     m["layer"] = "A_leg_returns"
     m["scheme"] = scheme
-    m["layerACostAssumption"] = "leg-weight rebalance cost: 3bp commission + 5bp slippage buys; sells add historical stamp duty (10bp/5bp)"
+    m["layerACostAssumption"] = (
+        "Single-leg daily returns already embed invest=0.95; Layer A scales by exposure/0.95 so e=0.95 is 1:1 comparable "
+        "(no double 0.95); full-history schedule shifted 1 bar for nextOpen; leg-weight rebalance cost 3bp commission + "
+        "5bp slippage buys, sells add historical stamp duty (10bp/5bp)."
+    )
     return m
 
 
@@ -678,6 +713,14 @@ def run_track1(ctx: _Context, use_cache: bool = True) -> dict[str, Any]:
         cols = ["#8", "S3", "S7"] if cfg_s["legs"] == 3 else ["#8", "S3", "S7", "A4"]
         hist_sub = hist[cols]
         sched = OBLIB.compute_leg_weight_schedule(hist_sub, scheme, rebalance_every=20)
+        oos_diag = [d for d in sched["diagnostics"] if str(d.get("date"))[:10] >= OOS_START]
+        warmup_diag = [d for d in sched["diagnostics"] if str(d.get("date"))[:10] < OOS_START]
+        def _method_counts(items: list[dict[str, Any]]) -> dict[str, int]:
+            counts: dict[str, int] = {}
+            for d in items:
+                mkey = str(d.get("method"))
+                counts[mkey] = counts.get(mkey, 0) + 1
+            return counts
         schedules_out[scheme] = {
             "scheme": scheme, "columns": list(cols),
             "diagnostics": sched["diagnostics"],
@@ -687,17 +730,18 @@ def run_track1(ctx: _Context, use_cache: bool = True) -> dict[str, Any]:
                          for i, d in enumerate(sched["exposure"].index) if i % 20 == 0},
             "bounds": sched["bounds"], "targetVol": sched["targetVol"],
             "fallbackCount": sum(1 for d in sched["diagnostics"] if d.get("fallback")),
-            "methodCounts": {},
+            "methodCounts": _method_counts(sched["diagnostics"]),
+            "oosEvaluationCount": len(oos_diag),
+            "oosFallbackCount": sum(1 for d in oos_diag if d.get("fallback")),
+            "oosMethodCounts": _method_counts(oos_diag),
+            "warmupEvaluationCount": len(warmup_diag),
+            "warmupFallbackCount": sum(1 for d in warmup_diag if d.get("fallback")),
+            "warmupMethodCounts": _method_counts(warmup_diag),
         }
-        for d in sched["diagnostics"]:
-            mkey = str(d.get("method"))
-            schedules_out[scheme]["methodCounts"][mkey] = schedules_out[scheme]["methodCounts"].get(mkey, 0) + 1
 
-        # Layer A
-        w_oos = sched["weights"].reindex(index=pd.DatetimeIndex(pd.to_datetime(oos_days, utc=True)))[cols]
-        e_oos = sched["exposure"].reindex(index=pd.DatetimeIndex(pd.to_datetime(oos_days, utc=True)))
+        # Layer A: full-history schedule shifted 1 bar, no double 0.95 (per prereg).
         layerA[scheme] = _layer_a_backtest(
-            leg_oos_full[cols], w_oos, e_oos, oos_days, benches["ew_800"], benches["idx_906"], scheme)
+            leg_oos_full[cols], sched, oos_days, benches["ew_800"], benches["idx_906"], scheme, columns=cols)
         print(f"[study] track1 LayerA {scheme}: cagr={layerA[scheme]['cagr']:.4f} "
               f"sharpe={layerA[scheme]['sharpe0']:.3f} mdd={layerA[scheme]['maxDrawdown']:.3f}", flush=True)
 

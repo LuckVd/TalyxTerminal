@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from scripts import quant_option_b_study as STUDY
 from scripts import register_quant_option_b_objects as REG
@@ -95,3 +96,60 @@ def test_registration_specs_cover_all_pre_registered_objects(tmp_path: Path):
     assert len(specs["strategies"]) == 6
     assert specs["wfRecord"]["runId"] == "run-qac1228-wf-m3"
     assert specs["wfRecord"]["strategyName"].startswith("QAC-1228 M3")
+
+
+def _layer_a_schedule(weights: list[list[float]], exposure: list[float]):
+    idx = pd.DatetimeIndex(pd.to_datetime(["2020-12-31", "2021-01-04"], utc=True))
+    wdf = pd.DataFrame(weights, index=idx, columns=["L1", "L2"], dtype=float)
+    eser = pd.Series(exposure, index=idx, dtype=float)
+    return {"weights": wdf, "exposure": eser}
+
+
+def test_layer_a_no_double_exposure_and_uses_prior_bar_weights():
+    # 2021-01-04 must consume 2020-12-31 close weights, unaffected by 2021-01-04 schedule values.
+    sched = _layer_a_schedule([[0.25, 0.75], [0.75, 0.25]], [0.95, 0.95])
+    sched_perturbed = _layer_a_schedule([[0.25, 0.75], [0.99, 0.01]], [0.95, 0.95])
+    idx = pd.DatetimeIndex(["2021-01-04"], tz="UTC")
+    rets = pd.DataFrame([[0.02, 0.0]], index=idx, columns=["L1", "L2"], dtype=float)
+    ew = pd.Series([0.0], index=["2021-01-04"], dtype=float)
+    idx_bench = pd.Series([0.0], index=["2021-01-04"], dtype=float)
+    m1 = STUDY._layer_a_backtest(rets, sched, ["2021-01-04"], ew, idx_bench, "P1")
+    m2 = STUDY._layer_a_backtest(rets, sched_perturbed, ["2021-01-04"], ew, idx_bench, "P1")
+    # gross = 0.25*0.02 = 0.005; initial leg build cost (sum risky=1, buy) = 8bp -> net 0.0042.
+    assert m1["dailyReturns"]["2021-01-04"] == pytest.approx(0.005 - 0.0008, abs=1e-12)
+    # If exposure 0.95 were applied twice (risky=0.95) gross=0.00475 and net=0.00399, not 0.0042.
+    assert m1["dailyReturns"]["2021-01-04"] != pytest.approx(0.95 * 0.005 - 0.95 * 0.0008, abs=1e-8)
+    # Perturbing first OOS bar's schedule must not change this OOS bar.
+    assert m2["dailyReturns"]["2021-01-04"] == m1["dailyReturns"]["2021-01-04"]
+    # Target-vol style exposure <0.95 scales by exposure/0.95 against the already-95%-invested leg returns.
+    sched_half = _layer_a_schedule([[0.25, 0.75], [0.75, 0.25]], [0.475, 0.475])
+    mhalf = STUDY._layer_a_backtest(rets, sched_half, ["2021-01-04"], ew, idx_bench, "P4")
+    expected_scale = 0.475 / 0.95
+    assert mhalf["dailyReturns"]["2021-01-04"] == pytest.approx(
+        expected_scale * 0.005 - expected_scale * 0.0008, abs=1e-12)
+
+
+def test_layer_a_rejects_missing_prior_bar_schedule():
+    idx = pd.DatetimeIndex(pd.to_datetime(["2021-01-04"], utc=True))
+    sched = {
+        "weights": pd.DataFrame([[0.5, 0.5]], index=idx, columns=["L1", "L2"], dtype=float),
+        "exposure": pd.Series([0.95], index=idx, dtype=float),
+    }
+    rets = pd.DataFrame([[0.0, 0.0]], index=idx, columns=["L1", "L2"], dtype=float)
+    bench = pd.Series([0.0], index=["2021-01-04"], dtype=float)
+    with pytest.raises(ValueError, match="full-history schedule must cover prior bar"):
+        STUDY._layer_a_backtest(rets, sched, ["2021-01-04"], bench, bench, "P1")
+
+
+def test_allocation_template_uses_native_risk_parity_and_20d_target_vol():
+    assert "allocation_solver" in REG.ALLOCATION_CODE_TEMPLATE
+    assert "RiskBudgeting" in REG.ALLOCATION_CODE_TEMPLATE
+    assert "tail(20).dropna" in REG.ALLOCATION_CODE_TEMPLATE
+    for scheme in ("P1", "P2", "P3", "P4", "P5", "P6"):
+        spec = REG._allocation_settings(scheme, REG.TRACK1_CONFIG[scheme])
+        code = spec["files"]["allocation.py"]
+        compile(code, f"<{scheme}_allocation>", "exec")
+        if REG.TRACK1_CONFIG[scheme]["kind"] == "risk_parity":
+            assert "allocation_solver" in code and "RiskBudgeting" in code
+        if REG.TRACK1_CONFIG[scheme]["targetVol"] is not None:
+            assert "hist20 = history.tail(20)" in code
