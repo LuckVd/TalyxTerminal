@@ -145,11 +145,43 @@ def test_allocation_template_uses_native_risk_parity_and_20d_target_vol():
     assert "allocation_solver" in REG.ALLOCATION_CODE_TEMPLATE
     assert "RiskBudgeting" in REG.ALLOCATION_CODE_TEMPLATE
     assert "tail(20).dropna" in REG.ALLOCATION_CODE_TEMPLATE
+    assert "raw = 1.0 / vol" in REG.ALLOCATION_CODE_TEMPLATE
+    assert "raw / float(raw.sum())" in REG.ALLOCATION_CODE_TEMPLATE
+    # Heteroscedastic daily returns: low-vol legs must receive strictly higher
+    # normalized weights than high-vol legs for both invvol and risk_parity schemes.
+    rng = np.random.default_rng(20261223)
+    idx = pd.date_range("2021-01-04", periods=240, freq="B", tz="UTC")
+    std_map = {"#8": 0.010, "S3": 0.015, "S7": 0.020, "A4": 0.030}
+    returns_data = {}
+    for col, std in std_map.items():
+        x = rng.normal(0.0002, 1.0, len(idx))
+        returns_data[col] = (x - x.mean()) / x.std(ddof=1) * std
+    returns = pd.DataFrame(returns_data, index=idx)
     for scheme in ("P1", "P2", "P3", "P4", "P5", "P6"):
         spec = REG._allocation_settings(scheme, REG.TRACK1_CONFIG[scheme])
         code = spec["files"]["allocation.py"]
-        compile(code, f"<{scheme}_allocation>", "exec")
+        ns: dict[str, object] = {}
+        exec(compile(code, f"<{scheme}_allocation>", "exec"), ns)
         if REG.TRACK1_CONFIG[scheme]["kind"] == "risk_parity":
             assert "allocation_solver" in code and "RiskBudgeting" in code
         if REG.TRACK1_CONFIG[scheme]["targetVol"] is not None:
             assert "hist20 = history.tail(20)" in code
+        if scheme == "P1":
+            continue
+        out = ns["weights"](returns, pd.Series(dtype=float))
+        legs = REG.TRACK1_CONFIG[scheme]["legs"]
+        assert list(out.index) == legs
+        assert np.isfinite(out.to_numpy(dtype=float)).all()
+        total = float(out.sum())
+        if REG.TRACK1_CONFIG[scheme]["targetVol"] is not None:
+            assert 0.35 - 1e-9 <= total <= 0.95 + 1e-9
+        else:
+            assert total == pytest.approx(0.95, abs=1e-9)
+        norm = out / total
+        vals = [float(norm[c]) for c in legs]
+        assert all(vals[i] > vals[i + 1] + 1e-3 for i in range(len(vals) - 1)), (scheme, vals)
+        base_lo, base_hi = REG.TRACK1_CONFIG[scheme]["baseBounds"]
+        sat = REG.TRACK1_CONFIG[scheme]["satBounds"]
+        for col in legs:
+            lo, hi = (sat if (col == "A4" and sat) else (base_lo, base_hi))
+            assert lo - 1e-9 <= float(norm[col]) <= hi + 1e-9

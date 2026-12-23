@@ -352,12 +352,12 @@
 
 | 类别 | 数量 | 对象 |
 | --- | --- | --- |
-| Allocation（赛道一） | 6 | `QAC-1228 P1 Port-3Base-EW 配权快照` ~ `P6 Port-3Base-SatA4-InvVol-VT12 配权快照`（mode=code，当前 V2：初版 V1 后经复验修正 risk_parity 原生求解与 20d 目标波动率保真度；内置 P1–P6 权重/目标波动率/边界规则代码快照） |
+| Allocation（赛道一） | 6 | `QAC-1228 P1 Port-3Base-EW 配权快照` ~ `P6 Port-3Base-SatA4-InvVol-VT12 配权快照`（mode=code，当前 V3：初版 V1 后经复验修正 risk_parity 原生求解与 20d 目标波动率保真度，终验再修正 invvol 先归一化后投影；内置 P1–P6 权重/目标波动率/边界规则代码快照） |
 | Signal（赛道二） | 5 | `QAC-1228 M1 LT-CSI800-SlowICIR-20d [multi_factor]`、`M2 LT-CSI800-ElasticNet-20d [tabular_ml]`、`M3 LT-CSI800-LGBMEns-20d [tabular_ml]`、`M4 LT-CSI800-LGBMEns-40d [tabular_ml]`、`M5 LT-CSI800-LGBMEns-Sticky20d [tabular_ml]` |
 | Strategy（赛道一+赛道二） | 6 | 1 条 `QAC-1228 多腿真实个股聚合策略 (P1-P6 配置快照)`（3M 配置）+ 5 条 `QAC-1228 M1~M5 低换手策略`（Top20/Buf60/Reb20 等，M5 含 0.35σ 粘性） |
 | Walk-Forward 记录（qrun） | 1 | `run-qac1228-wf-m3`（最佳赛道二候选 M3，12 窗 rolling 24m/6m、`continuous_carry`，已写 `walk_forward.json`、`report.json`、`analyses/lookahead.json`） |
 
-- 幂等性实测：首次 `--dry-run` => `{"create": 18}`（18 项全 create）；首次实跑 => `{"created": 18}`；第二次 `--dry-run` => `{"unchanged": 18}`；第二次实跑 => `{"unchanged": 18}`。复验修复 Allocation 快照保真度后实跑 => `{"updated": 6, "unchanged": 12}`（6 个 Allocation 升至 V2、其余 12 项 unchanged）；随后两次 `--dry-run` 均为 `{"unchanged": 18}` / `{"unchanged": 18}`（版本固定：Allocation V2、Signal/Strategy V1，无进一步递增）。
+- 幂等性实测：首次 `--dry-run` => `{"create": 18}`（18 项全 create）；首次实跑 => `{"created": 18}`；第二次 `--dry-run` => `{"unchanged": 18}`；第二次实跑 => `{"unchanged": 18}`。复验修复 Allocation 快照保真度后实跑 => `{"updated": 6, "unchanged": 12}`（6 个 Allocation 升至 V2、其余 12 项 unchanged）；随后两次 `--dry-run` 均为 `{"unchanged": 18}` / `{"unchanged": 18}`（版本固定：Allocation V2、Signal/Strategy V1，无进一步递增）。终验修复 invvol 先归一化再投影后实跑 => `{"updated": 6, "unchanged": 12}`（6 个 Allocation 升至 V3、其余 12 项 unchanged）；随后 `--dry-run` => `{"unchanged": 18}`（版本固定：Allocation V3、Signal/Strategy V1；归档 3 信号与非目标 15 对象完好）。
 - 归档保护：原有 3 个归档信号（`中证500低波动(月)`、`中证500反转(月)`、`沪深300股息率(月)`）内容摘要与文件目录哈希前后完全一致（`archiveSignalsIntact=True`）；非目标既有对象 15 个内容摘要与文件哈希完全一致（`nonTargetObjectsIntact=True`）；`output/quant-store-backup-qac1212/` 未被触碰。
 
 ---

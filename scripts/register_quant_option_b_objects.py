@@ -174,7 +174,8 @@ def weights(returns_window: pd.DataFrame, prev_weights: pd.Series, ctx=None) -> 
     elif KIND == "invvol":
         vol = window.std(ddof=1).to_numpy(dtype=float)
         if np.isfinite(vol).all() and (vol > 0.0).all():
-            w = _project(1.0 / vol, lower, upper)
+            raw = 1.0 / vol
+            w = _project(raw / float(raw.sum()), lower, upper)
         else:
             w = _project(np.full(len(cols), 1.0 / len(cols)), lower, upper)
     elif KIND == "risk_parity":
