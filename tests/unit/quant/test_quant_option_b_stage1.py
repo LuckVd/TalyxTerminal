@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from modules.quant.native.signal_engine import SignalPanel
+from modules.quant.native.signal_engine import SignalCodeData, SignalPanel
 from modules.quant.native.signal_engine import generators as GEN
 from modules.quant.native.strategy_engine.clock import ClockEngine
 from modules.quant.native.strategy_engine.market_data import build_market_data
@@ -179,20 +179,41 @@ def test_fit_tabular_estimator_elasticnet_and_lightgbm_hyperparam_contract(monke
         def __init__(self, **params):
             captured.update(params)
 
-        def fit(self, x_train, y_train):
+        def fit(self, x_train, y_train, **kwargs):
+            captured["fit_kwargs"] = dict(kwargs)
             return self
 
     fake = types.ModuleType("lightgbm")
     fake.LGBMRegressor = FakeLGBM
+
+    def fake_early_stopping(rounds, verbose=False):
+        captured["early_stopping_rounds"] = int(rounds)
+        captured["early_stopping_verbose"] = verbose
+        return lambda *args, **kwargs: None
+
+    fake.early_stopping = fake_early_stopping
     monkeypatch.setitem(__import__("sys").modules, "lightgbm", fake)
     model2, imp2 = GEN._fit_tabular_estimator(
         "lightgbm", x, y, hyperparams={"max_depth": 3, "reg_lambda": 5.0, "reg_alpha": 1.0}, seed=9,
     )
     assert isinstance(model2, FakeLGBM)
     assert captured["max_depth"] == 3 and captured["reg_lambda"] == 5.0 and captured["reg_alpha"] == 1.0
+    assert "early_stopping_rounds" not in captured
     captured.clear()
     GEN._fit_tabular_estimator("lightgbm", x, y, hyperparams={"num_leaves": 7}, seed=9)
     assert "reg_alpha" not in captured and "reg_lambda" not in captured and "max_depth" not in captured
+
+    # Optional early_stopping_rounds passthrough (default stays 15) when validation data is supplied.
+    captured.clear()
+    GEN._fit_tabular_estimator(
+        "lightgbm", x, y, x_val=x[:8], y_val=y[:8],
+        hyperparams={"early_stopping_rounds": 20}, seed=9,
+    )
+    assert captured["early_stopping_rounds"] == 20
+    assert captured["fit_kwargs"].get("callbacks")
+    captured.clear()
+    GEN._fit_tabular_estimator("lightgbm", x, y, x_val=x[:8], y_val=y[:8], hyperparams={}, seed=9)
+    assert captured["early_stopping_rounds"] == 15
 
 
 # ── 2. A4 & SLOW_V2 numeric correctness + G07 perturbation ──────────────────────────────────
@@ -642,3 +663,182 @@ def test_top_n_uniqueness_diagnostics_and_tie_detection():
     df = pd.DataFrame(signal, index=idx, columns=[f"S{i}" for i in range(n_cols)])
     diag_df = OPT.top_n_uniqueness_diagnostics(df, member, [5], top_n=20)
     assert diag_df["rebalance"][0]["date"] == str(idx[5])
+
+
+# ── 6. Review fixes: dynamic P2-P6 schedules & solver provenance ─────────────────────────────
+
+def test_p2_to_p6_dynamic_weights_solver_provenance_and_causal_truncation():
+    rng = np.random.default_rng(2027)
+    idx = pd.bdate_range("2022-01-03", periods=300, tz="UTC")
+    expected_methods = {
+        "P2": "invvol60",
+        "P3": "allocation_solver.fit_period(risk_parity,ledoit_wolf)",
+        "P4": "invvol60+vt12",
+        "P5": "skfolio.RiskBudgeting(LedoitWolf)",
+        "P6": "invvol60+vt12",
+    }
+    for scheme, method in expected_methods.items():
+        if scheme in ("P2", "P3", "P4"):
+            cols = ["#8", "S3", "S7"]
+            scales = np.array([0.01, 0.02, 0.04])
+        else:
+            cols = ["#8", "S3", "S7", "A4"]
+            scales = np.array([0.01, 0.02, 0.03, 0.05])
+        leg_returns = pd.DataFrame(rng.normal(0.0, scales, (len(idx), len(cols))), index=idx, columns=cols)
+        result = OPT.compute_leg_weight_schedule(leg_returns, scheme, rebalance_every=20)
+        weights = result["weights"]
+        assert len(weights.drop_duplicates()) > 1, f"{scheme} weights must be dynamic after warm-up"
+        # After warm-up (>= lookback 120) every solve succeeds with the expected audited method.
+        warm_diag = [d for d in result["diagnostics"] if d["barIndex"] >= 120]
+        assert warm_diag, scheme
+        for diag in warm_diag:
+            assert diag["fallback"] is False, (scheme, diag)
+            assert diag["method"] == method, (scheme, diag["method"])
+        last_w = weights.iloc[-1]
+        assert last_w["#8"] > last_w["S7"] + 0.05, (scheme, last_w.to_dict())
+        if scheme in ("P5", "P6"):
+            assert last_w["A4"] < last_w["S7"], (scheme, last_w.to_dict())
+            assert 0.05 - 1e-9 <= last_w["A4"] <= 0.20 + 1e-9
+        # Causal truncation under dynamic weights: perturbing t > cut leaves prefix bit-exact.
+        cut = 150
+        perturbed = leg_returns.copy()
+        noise = rng.uniform(0.2, 3.0, (len(idx) - cut - 1, len(cols)))
+        perturbed.iloc[cut + 1:, :] = perturbed.iloc[cut + 1:, :].to_numpy() * noise + 0.2
+        again = OPT.compute_leg_weight_schedule(perturbed, scheme, rebalance_every=20)
+        stop = cut + 1
+        exact_w, mis_w = LIB._bit_equal(weights.to_numpy()[:stop], again["weights"].to_numpy()[:stop])
+        exact_e, mis_e = LIB._bit_equal(result["exposure"].to_numpy()[:stop], again["exposure"].to_numpy()[:stop])
+        assert exact_w and mis_w == 0, (scheme, mis_w)
+        assert exact_e and mis_e == 0, (scheme, mis_e)
+
+    # P2 manual causal 60d inverse-vol projection at t=120 must match within 1e-10.
+    rng2 = np.random.default_rng(91)
+    r2 = pd.DataFrame(rng2.normal(0.0, [0.01, 0.02, 0.04], (300, 3)), index=idx, columns=["#8", "S3", "S7"])
+    p2 = OPT.compute_leg_weight_schedule(r2, "P2", rebalance_every=20)
+    window = r2.iloc[61:121]
+    vol = window.std(ddof=1).to_numpy()
+    raw = (1.0 / vol) / (1.0 / vol).sum()
+    lo = np.array([0.15, 0.15, 0.15])
+    hi = np.array([0.55, 0.55, 0.55])
+    manual = raw.copy()
+    for _ in range(100):
+        manual = np.clip(manual, lo, hi)
+        diff = 1.0 - manual.sum()
+        if abs(diff) < 1e-14:
+            break
+        room = (hi - manual) if diff > 0 else (manual - lo)
+        add = diff * room / room.sum()
+        manual = manual + add
+    manual = np.clip(manual, lo, hi)
+    manual = manual / manual.sum()
+    assert np.allclose(p2["weights"].iloc[120].to_numpy(), manual, atol=1e-10, rtol=0)
+
+
+def test_a4_signalpanel_and_signalcodedata_consistency_and_industry_na():
+    panel = _make_panel(n_days=320, n_cols=10, seed=13)
+    from_panel = OPT.compute_a4_frog_pan_score(panel)
+    from_code = OPT.compute_a4_frog_pan_score(SignalCodeData(panel))
+    a_panel = from_panel.to_numpy()
+    a_code = from_code.to_numpy()
+    assert np.array_equal(np.isnan(a_panel), np.isnan(a_code))
+    assert np.allclose(a_panel, a_code, atol=1e-12, rtol=0, equal_nan=True)
+
+    # pd.NA / None / literal 'nan' industry labels must not collapse into one peer group.
+    panel2 = _make_panel(n_days=320, n_cols=10, seed=14)
+    labels = panel2.industry.to_numpy(dtype=object).copy()
+    labels[:, 8] = pd.NA
+    labels[:, 9] = None
+    panel2.industry = pd.DataFrame(labels, index=panel2.dates, columns=panel2.columns)
+    slow = OPT.compute_slow_v2_factors(panel2)["factors"]["S_IND_MOM_SLOW"]
+    # Names with missing industry must stay NaN rather than forming a shared "nan"/"<NA>" group.
+    assert slow.iloc[-30:, 8].isna().all()
+    assert slow.iloc[-30:, 9].isna().all()
+
+
+# ── 7. Review fixes: MultiLeg actual drift / set equality / empty submission ─────────────────
+
+def test_multileg_p1_style_price_drift_triggers_monthly_rebalance_and_set_order_ignored():
+    n_bars = 45
+    symbols = ["A", "B"]
+    sig1 = np.tile(np.array([[3.0, 1.0]]), (n_bars, 1))  # leg1 selects A only
+    sig2 = np.tile(np.array([[1.0, 3.0]]), (n_bars, 1))  # leg2 selects B only
+    prices = np.array([[10.0 * (1.16 ** (t / 20.0)), 10.0] for t in range(n_bars)])
+    md = _build_md(n_bars, symbols, {"leg1": sig1, "leg2": sig2}, prices=prices)
+    wdf = pd.DataFrame({"leg1": 0.5, "leg2": 0.5}, index=range(n_bars))
+    exp = pd.Series(0.95, index=range(n_bars))
+    strat = OPT.MultiLegPortfolioStrategy(
+        [
+            {"name": "leg1", "signal": "leg1", "top_n": 1, "buffer": 0, "rebalance_every": 1000},
+            {"name": "leg2", "signal": "leg2", "top_n": 1, "buffer": 0, "rebalance_every": 1000},
+        ],
+        {"weights": wdf, "exposure": exp}, rebalance_every=20,
+    )
+    ClockEngine(md, strat, _engine_config()).run()
+    by_bar = {snap["barIndex"]: snap for snap in strat.snapshots}
+    snap20 = by_bar[20]
+    assert snap20["weightEvalDue"] is True
+    assert snap20["actualLegWeights"]["leg1"] > 0.53
+    assert snap20["drift"] > 0.03
+    assert snap20["weightTrigger"] is True
+    assert snap20["submittedTargets"]
+
+    # Same held set, only intra-leg score order swaps at bar 10 -> must not set legTrigger.
+    n_bars2 = 25
+    syms2 = ["A", "B", "C"]
+    scores_leg = np.tile(np.array([[3.0, 2.0, 1.0]]), (n_bars2, 1))
+    scores_leg[10:, :] = np.array([[2.0, 3.0, 1.0]])  # same top2 set {A,B}, swapped order
+    md2 = _build_md(n_bars2, syms2, {"leg1": scores_leg})
+    w2 = pd.DataFrame({"leg1": 1.0}, index=range(n_bars2))
+    e2 = pd.Series(0.95, index=range(n_bars2))
+    strat2 = OPT.MultiLegPortfolioStrategy(
+        [{"name": "leg1", "signal": "leg1", "top_n": 2, "buffer": 0, "rebalance_every": 10}],
+        {"weights": w2, "exposure": e2}, rebalance_every=50,
+    )
+    ClockEngine(md2, strat2, _engine_config()).run()
+    snaps2 = {snap["barIndex"]: snap for snap in strat2.snapshots}
+    assert snaps2[0]["legTrigger"] is True  # initial empty -> {A,B}
+    assert snaps2[10]["legTrigger"] is False
+    assert snaps2[10]["submittedTargets"] == {}
+
+
+def test_multileg_all_deadband_skips_broker_call_on_real_engine():
+    n_bars = 45
+    symbols = ["A", "B"]
+    # Both legs hold the same two names; changing leg weights does not change aggregate stock targets.
+    sig = np.tile(np.array([[3.0, 2.0]]), (n_bars, 1))
+    prices = np.tile(np.array([[10.0, 10.0]]), (n_bars, 1))
+    md = _build_md(n_bars, symbols, {"leg1": sig, "leg2": sig}, prices=prices)
+    wdf = pd.DataFrame({"leg1": 0.5, "leg2": 0.5}, index=range(n_bars))
+    wdf.loc[20:, "leg1"] = 0.54
+    wdf.loc[20:, "leg2"] = 0.46
+    exp = pd.Series(0.95, index=range(n_bars))
+    strat = OPT.MultiLegPortfolioStrategy(
+        [
+            {"name": "leg1", "signal": "leg1", "top_n": 2, "buffer": 0, "rebalance_every": 1000},
+            {"name": "leg2", "signal": "leg2", "top_n": 2, "buffer": 0, "rebalance_every": 1000},
+        ],
+        {"weights": wdf, "exposure": exp}, rebalance_every=20,
+    )
+    res = ClockEngine(md, strat, _engine_config()).run()
+    snaps = {snap["barIndex"]: snap for snap in strat.snapshots}
+    assert snaps[20]["weightTrigger"] is True  # leg-weight schedule drift 0.04 > 0.03
+    assert snaps[20]["triggered"] is True
+    assert snaps[20]["submittedTargets"] == {}
+    assert snaps[20]["rebalanced"] is False
+    assert strat.submitted_orders_calls == 1  # only the initial investment call
+    assert len(res.trades) == 2  # no churn orders at bar 20
+
+
+def test_schedule_arrays_reject_mismatched_datetime_index_and_bad_industry_groups():
+    panel_sched = pd.DataFrame(
+        {"leg1": [0.5, 0.5], "leg2": [0.5, 0.5]},
+        index=pd.bdate_range("2024-01-02", periods=2, tz="UTC"),
+    )
+    with pytest.raises(ValueError, match="does not match panel bars"):
+        OPT._schedule_arrays(panel_sched, ["leg1", "leg2"], n_bars=10, default_exposure=0.95)
+    # Integer bar-indexed partial schedule is explicitly aligned by bar index with ffill.
+    int_sched = pd.DataFrame({"leg1": [0.4, 0.6], "leg2": [0.6, 0.4]}, index=[0, 5])
+    w, e = OPT._schedule_arrays(int_sched, ["leg1", "leg2"], n_bars=7, default_exposure=0.95)
+    assert w.shape == (7, 2) and np.allclose(w.sum(axis=1), 1.0)
+    assert np.allclose(w[:5, 0], 0.4) and np.allclose(w[5:, 0], 0.6)
+    assert np.allclose(e, 0.95)

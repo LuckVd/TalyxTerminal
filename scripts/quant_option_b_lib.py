@@ -217,7 +217,18 @@ def compute_a4_frog_pan_score(panel: Any, member: Any = None) -> pd.DataFrame:
     raw = (mom * pos_ratio).replace([np.inf, -np.inf], np.nan)
     z = _mad3_zscore(raw, mask)
     if v.shares is not None:
-        raw_close = panel.fields.get("raw_close") if hasattr(panel, "fields") else v.close
+        fields = getattr(panel, "fields", None)
+        if isinstance(fields, dict) and fields.get("raw_close") is not None:
+            raw_close = np.asarray(fields["raw_close"], dtype=np.float64)
+        else:
+            fallback = v.close.to_numpy(dtype=np.float64)
+            candidate = getattr(panel, "raw_close", fallback)
+            try:
+                raw_close = np.asarray(candidate, dtype=np.float64)
+            except (TypeError, ValueError):
+                raw_close = fallback
+            if raw_close.shape != v.close.shape:
+                raw_close = fallback
         with np.errstate(invalid="ignore"):
             size = np.where((raw_close > 0.0) & (v.shares > 0.0), raw_close * v.shares, np.nan)
     else:
@@ -328,10 +339,18 @@ def _mixed_industry_momentum(v: LIB._View, short: int, long: int) -> pd.DataFram
                 keys.append(None)
                 continue
             item = lab[j]
-            if item is None or (isinstance(item, float) and math.isnan(item)) or not str(item).strip():
+            try:
+                missing = bool(pd.isna(item))
+            except (TypeError, ValueError):
+                missing = False
+            if item is None or missing:
                 keys.append(None)
                 continue
-            keys.append(str(item).strip())
+            text_label = str(item).strip()
+            if not text_label or text_label.lower() in ("nan", "none", "<na>"):
+                keys.append(None)
+                continue
+            keys.append(text_label)
         usable = np.array([k is not None for k in keys], dtype=bool)
         if usable.sum() < 2:
             continue
@@ -435,37 +454,37 @@ def compute_leg_weight_schedule(
     weights_out = np.full((t_len, n_legs), np.nan, dtype=np.float64)
     exposure_out = np.full(t_len, np.nan, dtype=np.float64)
     diagnostics: list[dict[str, Any]] = []
-    current_w = _equal_weights(n_legs, lower, upper)
     current_exp = base_exposure
-    first_valid = False
+    min_effective_obs = 20
 
     for t in range(0, t_len, step):
         decision_t = int(t)
         history = returns.iloc[: decision_t + 1]
         fallback_reason = None
-        method = cfg["kind"]
+        method = str(cfg["kind"])
         attempts: list[dict[str, Any]] = []
-        w = current_w
-        if not first_valid:
-            if cfg["kind"] == "equal":
+        if cfg["kind"] == "equal":
+            w = _equal_weights(n_legs, lower, upper)
+            method = "equal_weight"
+        else:
+            window = history.tail(int(lookback)).dropna(axis=0, how="any")
+            try:
+                if len(window) < min_effective_obs:
+                    raise ValueError(
+                        f"insufficient observations: {len(window)} < {min_effective_obs} for {method}{int(lookback)}"
+                    )
+                if cfg["kind"] == "invvol":
+                    w = _invvol_weights(window, lower, upper)
+                    method = f"invvol{int(lookback)}"
+                else:
+                    w, meta = _risk_parity_weights(window, lower, upper, columns, cov_annual=cov_annual)
+                    method = str(meta["method"])
+                    attempts = list(meta.get("attempts") or [])
+            except Exception as exc:  # noqa: BLE001 - explicit audited fallback
+                fallback_reason = f"{type(exc).__name__}: {exc}"
                 w = _equal_weights(n_legs, lower, upper)
-                method = "equal_weight"
-            else:
-                window = history.tail(int(lookback)).dropna(axis=0, how="any")
-                try:
-                    if cfg["kind"] == "invvol":
-                        w = _invvol_weights(window, lower, upper)
-                        method = f"invvol{int(lookback)}"
-                    else:
-                        w, meta = _risk_parity_weights(window, lower, upper, columns, cov_annual=cov_annual)
-                        method = str(meta["method"])
-                        attempts = list(meta.get("attempts") or [])
-                except Exception as exc:  # noqa: BLE001 - explicit audited fallback
-                    fallback_reason = f"{type(exc).__name__}: {exc}"
-                    w = _equal_weights(n_legs, lower, upper)
-                    method = "fallback_equal_bounded"
-            current_w = w
-        w = np.asarray(current_w, dtype=np.float64)
+                method = "fallback_equal_bounded"
+        w = np.asarray(w, dtype=np.float64)
         exp_val = base_exposure
         if vol_target is not None:
             hist20 = history.tail(20).dropna(axis=0, how="any")
@@ -483,7 +502,6 @@ def compute_leg_weight_schedule(
                 fallback_reason = (fallback_reason + "; " if fallback_reason else "") + "insufficient 20d observations for target volatility"
                 exp_val = base_exposure
         current_exp = float(exp_val)
-        first_valid = True
         stop = min(t_len, t + step)
         weights_out[t:stop, :] = w[None, :]
         exposure_out[t:stop] = current_exp
@@ -494,6 +512,7 @@ def compute_leg_weight_schedule(
             "method": method,
             "weights": {c: float(v) for c, v in zip(columns, w, strict=True)},
             "exposure": current_exp,
+            "effectiveObs": int(len(window)) if cfg["kind"] != "equal" else int(len(history)),
             "fallback": fallback_reason is not None,
             "reason": fallback_reason,
             "attempts": attempts,
@@ -562,22 +581,42 @@ def _schedule_arrays(schedule: Any, leg_names: list[str], n_bars: int,
     if not isinstance(wdf, pd.DataFrame):
         wdf = pd.DataFrame(wdf, columns=leg_names)
     wdf = wdf.reindex(columns=leg_names).astype(np.float64)
-    # Positional alignment when length matches; otherwise integer bar index with ffill only.
+    # Positional alignment when length matches; otherwise require an integer bar index.
     if len(wdf) == n_bars:
         wdf = wdf.reset_index(drop=True)
     else:
-        try:
-            wdf = wdf.reindex(range(n_bars)).ffill()
-        except Exception:
-            wdf = wdf.reset_index(drop=True).reindex(range(n_bars)).ffill()
+        idx = wdf.index
+        integer_index = isinstance(idx, pd.RangeIndex) or pd.api.types.is_integer_dtype(idx)
+        if not integer_index:
+            raise ValueError(
+                f"weight_schedule length {len(wdf)} does not match panel bars {n_bars} and its index "
+                f"({type(idx).__name__}) is not an integer bar index; pass a full-length positional or integer-indexed schedule"
+            )
+        wdf = wdf.reindex(range(n_bars))
+        if wdf.isna().all(axis=1).all():
+            raise ValueError("weight_schedule integer index has no overlap with panel bar indices")
+        wdf = wdf.ffill().bfill()
     if isinstance(exposure_series, pd.Series):
         exp_arr = np.array(exposure_series.to_numpy(dtype=np.float64), copy=True)
         if len(exp_arr) != n_bars:
-            exp_arr = pd.Series(exp_arr).reindex(range(n_bars)).ffill().to_numpy(dtype=np.float64)
+            idx = exposure_series.index
+            integer_index = isinstance(idx, pd.RangeIndex) or pd.api.types.is_integer_dtype(idx)
+            if not integer_index:
+                raise ValueError(
+                    f"exposure_schedule length {len(exp_arr)} does not match panel bars {n_bars} and its index "
+                    f"({type(idx).__name__}) is not an integer bar index"
+                )
+            exp_series = exposure_series.reindex(range(n_bars))
+            if exp_series.isna().all():
+                raise ValueError("exposure_schedule integer index has no overlap with panel bar indices")
+            exp_arr = exp_series.ffill().bfill().to_numpy(dtype=np.float64)
     elif exposure_series is not None:
         exp_arr = np.array(exposure_series, dtype=np.float64, copy=True)
         if len(exp_arr) != n_bars:
-            exp_arr = np.resize(exp_arr, n_bars)
+            if len(exp_arr) == 1:
+                exp_arr = np.full(n_bars, float(exp_arr[0]), dtype=np.float64)
+            else:
+                raise ValueError(f"exposure_schedule length {len(exp_arr)} does not match panel bars {n_bars}")
     else:
         exp_arr = np.full(n_bars, float(default_exposure), dtype=np.float64)
     w_arr = np.array(wdf.to_numpy(dtype=np.float64), copy=True)
@@ -626,6 +665,39 @@ def _portfolio_actual_weights(ctx: Any) -> dict[str, float]:
     if not math.isfinite(equity) or equity <= 0.0:
         equity = max(total, 1.0)
     return {sym: val / equity for sym, val in positions.items()}
+
+
+def _attribute_actual_leg_weights(
+    actual: dict[str, float],
+    leg_targets: dict[str, dict[str, float]],
+    leg_weights: dict[str, float],
+    leg_names: list[str],
+) -> tuple[dict[str, float], float]:
+    """Attribute current stock holdings back to legs using each leg's target composition shares."""
+    actual_exposure = float(sum(actual.values()))
+    if actual_exposure <= 1e-12:
+        return {name: 0.0 for name in leg_names}, actual_exposure
+    contrib: dict[tuple[str, str], float] = {}
+    for name in leg_names:
+        w_leg = max(float(leg_weights.get(name, 0.0)), 0.0)
+        for sym, inner in (leg_targets.get(name) or {}).items():
+            contrib[(sym, name)] = w_leg * float(inner)
+    total_fallback = sum(max(float(leg_weights.get(name, 0.0)), 0.0) for name in leg_names)
+    if total_fallback > 1e-12:
+        fallback = {name: max(float(leg_weights.get(name, 0.0)), 0.0) / total_fallback for name in leg_names}
+    else:
+        fallback = {name: 1.0 / max(len(leg_names), 1) for name in leg_names}
+    raw = {name: 0.0 for name in leg_names}
+    for sym, actual_w in actual.items():
+        shares = {name: max(float(contrib.get((sym, name), 0.0)), 0.0) for name in leg_names}
+        share_sum = sum(shares.values())
+        if share_sum > 1e-12:
+            for name in leg_names:
+                raw[name] += actual_w * shares[name] / share_sum
+        else:
+            for name in leg_names:
+                raw[name] += actual_w * fallback[name]
+    return {name: raw[name] / actual_exposure for name in leg_names}, actual_exposure
 
 
 class MultiLegPortfolioStrategy:
@@ -731,7 +803,7 @@ class MultiLegPortfolioStrategy:
                     ranked = _rank_scores(scores)
                     prev = set(self._leg_chosen[name])
                     chosen = _fixed_slots(ranked, prev, leg["top_n"], leg["buffer"])
-                    if chosen != self._leg_chosen[name]:
+                    if set(chosen) != prev:
                         any_changed = True
                     self._leg_chosen[name] = chosen
                     self._leg_last_rebalance[name] = t
@@ -751,16 +823,31 @@ class MultiLegPortfolioStrategy:
         drift = 0.0
         exp_change = 0.0
         sched_w, sched_exp = self._schedule_at(t)
-        if self._next_weight_eval is None or t >= self._next_weight_eval:
+        actual = _portfolio_actual_weights(ctx)
+        attribution_w = self._current_leg_weights if self._current_leg_weights is not None else sched_w
+        actual_leg_w, actual_exposure = _attribute_actual_leg_weights(
+            actual, leg_targets, attribution_w, self.leg_names,
+        )
+        if actual_exposure > 1e-12:
+            drift = max(abs(actual_leg_w[name] - sched_w[name]) for name in self.leg_names)
+        elif self._current_leg_weights is not None:
+            drift = max(abs(sched_w[name] - self._current_leg_weights.get(name, 0.0))
+                        for name in self.leg_names)
+        agreed_eval = self._next_weight_eval is None or t >= self._next_weight_eval
+        if agreed_eval:
             self._next_weight_eval = t + self.rebalance_every
             if self._current_leg_weights is None:
                 self._current_leg_weights = dict(sched_w)
                 self._current_exposure = sched_exp
                 weight_trigger = True
             else:
-                drift = max(abs(sched_w[name] - self._current_leg_weights.get(name, 0.0))
-                            for name in self.leg_names)
-                exp_change = abs(sched_exp - float(self._current_exposure or 0.0))
+                if actual_exposure <= 1e-12:
+                    drift = max(abs(sched_w[name] - self._current_leg_weights.get(name, 0.0))
+                                for name in self.leg_names)
+                prev_exp = float(self._current_exposure or 0.0)
+                exp_change = abs(sched_exp - prev_exp)
+                if actual_exposure > 1e-12:
+                    exp_change = max(exp_change, abs(actual_exposure - sched_exp))
                 weight_trigger = (drift > self.weight_drift_threshold
                                   or exp_change > self.exposure_change_threshold)
                 if weight_trigger:
@@ -774,7 +861,6 @@ class MultiLegPortfolioStrategy:
         need = bool((not self._initialized) or leg_changed or weight_trigger)
         submitted: dict[str, float] = {}
         skipped: list[str] = []
-        actual = _portfolio_actual_weights(ctx)
         current_w = {name: float((self._current_leg_weights or {}).get(name, 0.0)) for name in self.leg_names}
         exposure = float(self._current_exposure if self._current_exposure is not None else self.invest)
 
@@ -794,24 +880,30 @@ class MultiLegPortfolioStrategy:
                     skipped.append(sym)
                 else:
                     submitted[sym] = target
-            if submitted or skipped:
+            if submitted:
                 ctx.broker.rebalance_weights(submitted, tag="rebalance", close_missing=False)
                 self.submitted_orders_calls += 1
+                self.rebalance_count += 1
             self.last_targets = dict(aggregate)
-            self.rebalance_count += 1
             self._initialized = True
 
         self.snapshots.append({
             "barIndex": t,
             "barDate": str(getattr(ctx, "bar_date", "")) if hasattr(ctx, "bar_date") else None,
             "legWeights": current_w,
+            "targetLegWeights": dict(sched_w),
+            "actualLegWeights": dict(actual_leg_w),
+            "actualExposure": float(actual_exposure),
             "exposure": exposure,
+            "targetExposure": float(sched_exp),
             "legTargets": leg_targets,
             "legTrigger": bool(leg_changed),
             "weightTrigger": bool(weight_trigger),
+            "weightEvalDue": bool(agreed_eval),
             "drift": float(drift),
             "exposureChange": float(exp_change),
-            "rebalanced": need,
+            "triggered": bool(need),
+            "rebalanced": bool(submitted),
             "submittedTargets": submitted,
             "skippedDeadband": skipped,
             "actualWeights": actual,

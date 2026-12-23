@@ -465,9 +465,13 @@ def _fit_tabular_estimator(
             params["reg_lambda"] = float(hp["reg_lambda"])
         if hp.get("reg_alpha") is not None:
             params["reg_alpha"] = float(hp["reg_alpha"])
+        early_stopping_rounds = int(hp.get("early_stopping_rounds", 15))
         model = lgb.LGBMRegressor(**params)
         if x_val is not None and y_val is not None and len(x_val):
-            model.fit(x_train, y_train, eval_X=x_val, eval_y=y_val, callbacks=[lgb.early_stopping(15, verbose=False)])
+            model.fit(
+                x_train, y_train, eval_X=x_val, eval_y=y_val,
+                callbacks=[lgb.early_stopping(early_stopping_rounds, verbose=False)],
+            )
         else:
             model.fit(x_train, y_train)
         imp = np.asarray(model.feature_importances_, dtype=np.float64)
