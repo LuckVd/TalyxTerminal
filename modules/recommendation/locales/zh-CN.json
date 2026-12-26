@@ -42,6 +42,9 @@
   "CSI 500": "中证500",
   "CSI 500 · Low vol": "中证500·低波",
   "CSI 500 · Low vol low turnover": "中证500·低波低换手",
+  "CSI 800": "中证800",
+  "CSI 800 minimum variance": "中证800最小方差",
+  "CSI 800 · Min variance": "中证800·最小方差",
   "Cancel": "取消",
   "Cancelled": "已取消",
   "Cannot save strategy": "无法保存策略",
@@ -73,6 +76,7 @@
   "Daily bars": "日线行情",
   "Daily picks": "每日选股",
   "Daily picks controls": "每日选股操作栏",
+  "Daily rolling minimum-variance observation list; the original monthly-rebalance backtest (+7.44% / -12.66% / Sharpe 0.733) is a complete 95% weight portfolio and is not directly attributable to this daily list.": "日频滚动最小方差观察榜；原月度回测（+7.44% / -12.66% / Sharpe 0.733）为月末调仓完整 95% 权重组合，不直接归属本日频观察榜。",
   "Daily watch ranking table": "每日观察排名表",
   "Data cutoff": "数据截止",
   "Data gate blocked on {date} — no snapshot published, no exits reported": "{date} 数据门禁阻断：未发布当日快照，不误报退出",
@@ -445,6 +449,7 @@
   "Sync latest version": "同步新版",
   "Tabular ML": "表格 ML",
   "Target date unavailable": "目标日期暂不可用",
+  "Target invested weight {target} · cash {cash} · portfolio holdings {holdings} · Top {top} total weight {topWeight}": "目标仓位 {target} · 现金 {cash} · 组合持仓 {holdings} 只 · Top {top} 合计权重 {topWeight}",
   "Target portfolio ({count})": "目标持仓（{count}）",
   "Target weight": "目标权重",
   "Targets": "目标数",
@@ -525,5 +530,6 @@
   "{days}d turnover": "{days}日换手率",
   "{days}d volatility": "{days}日波动率",
   "{direction}; formula {formula} ({window}d lookback, {extremes}, {scale}, neutralize {neutralize}).": "{direction}；公式 {formula}（{window} 日窗口，{extremes} 截尾，{scale} 标准化，{neutralize} 中性化）。",
-  "{field} is required.": "缺少必填项 {field}。"
+  "{field} is required.": "缺少必填项 {field}。",
+  "{pool} daily rolling minimum-variance observation list · Ledoit-Wolf shrinkage on the trailing {days} trading-day daily returns, minimum-variance optimization with target invested weight 95.0%, single-name cap 5.0% and 5.0% cash; the full non-zero weight portfolio is the defensive basket and the top {top} weights form the selected watch list. The original monthly-rebalance backtest (+7.44% / -12.66% / Sharpe 0.733) is a complete 95% weight portfolio and is not directly attributable to this daily rolling list.": "{pool} 日频滚动最小方差观察榜 · 以近 {days} 个交易日日收益率做 Ledoit-Wolf 收缩与最小方差优化，目标总仓 95.0%、单股上限 5.0%、现金 5.0%；完整非零权重组合为防守底仓，权重最高前 {top} 只构成每日精选观察榜。原月度回测（+7.44% / -12.66% / Sharpe 0.733）为月末调仓完整 95% 权重组合，本日频滚动观察榜不直接归属该回测收益。"
 }

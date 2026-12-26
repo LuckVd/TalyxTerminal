@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 from talyx_sdk.i18n import t
 
 from .domain import DomainError
-from .recipes import DailyWatchRecipe
+from .recipes import DailyWatchRecipe, pool_index_symbols
 
 SH = ZoneInfo("Asia/Shanghai")
 BACKFILL_FIRST_DAY_TIMES = ((2, 0), (4, 0), (7, 0))
@@ -170,12 +170,21 @@ def build_fetch_requests(recipe: DailyWatchRecipe, day: date,
                 group["symbols"].append(symbol)
     requests: list[dict[str, Any]] = []
     quant_symbols = [symbol for symbol in (getattr(recipe, "quant_symbols", ()) or ()) if isinstance(symbol, str) and symbol]
+    index_symbols = pool_index_symbols(recipe.index_symbol)
     for group in groups.values():
         req = {k: v for k, v in group.items() if k != "symbols"}
         if group["symbols"]:
             req["symbols"] = group["symbols"]
-        elif recipe.index_symbol:
-            req["index"] = {"symbol": recipe.index_symbol, "at": day.isoformat()}
+        elif index_symbols:
+            # Composite pools (000906.SH = 000300.SH ∪ 000905.SH) have no fetchable index document in Market:
+            # pull each component index's members instead of emitting an invalid 000906.SH fetch request.
+            for symbol in index_symbols:
+                requests.append({
+                    **req,
+                    "index": {"symbol": symbol, "at": day.isoformat()},
+                    "billing": "free", "environment": "production",
+                })
+            continue
         elif quant_symbols:
             req["symbols"] = list(quant_symbols)
         else:
@@ -186,18 +195,18 @@ def build_fetch_requests(recipe: DailyWatchRecipe, day: date,
     if not requests:
         # No resolvable per-stock fields: fetch the index day (bars + actions) or the fixed symbol pool as the
         # general clue/repair. Never emit a target-less market.fetch request.
-        if not recipe.index_symbol and not quant_symbols:
+        if not index_symbols and not quant_symbols:
             return []
-        req: dict[str, Any] = {
+        base: dict[str, Any] = {
             "data": [{"kind": "bars", "timeframe": "1d"}, {"kind": "actions"}],
             "start": day.isoformat(), "end": day.isoformat(), "billing": "free",
             "environment": "production",
         }
-        if recipe.index_symbol:
-            req["index"] = {"symbol": recipe.index_symbol, "at": day.isoformat()}
+        if index_symbols:
+            for symbol in index_symbols:
+                requests.append({**base, "index": {"symbol": symbol, "at": day.isoformat()}})
         else:
-            req["symbols"] = list(quant_symbols)
-        requests.append(req)
+            requests.append({**base, "symbols": list(quant_symbols)})
     return requests
 
 

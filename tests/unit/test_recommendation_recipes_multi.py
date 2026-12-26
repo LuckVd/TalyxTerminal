@@ -230,6 +230,7 @@ def test_lowvol_daily_v1_digest_locked_and_registered_recipes():
         "lowvol-daily-v1",
         "csi300-low-turnover-v1",
         "csi500-high-250-v1",
+        "csi800-minv-daily-v1",
     }
     assert set(RECIPES.keys()) == expected_ids
     all_specs = (

@@ -23,6 +23,7 @@ SUPPORTED_FACTOR_KINDS = frozenset({
     "quant_signal",
     "high_proximity",     # Close(t) / Max(Close, lookback) - 1  (52-week-high proximity, 2026-12-20 style study)
     "return_skew",        # Skew(daily return, lookback)         (low-skew / anti-lottery, 2026-12-20 style study)
+    "min_variance_weights",  # Daily rolling Ledoit-Wolf minimum-variance target weights (QAC-1352-R5 v1.2.0)
 })
 SUPPORTED_SHARES_KINDS = frozenset({"outstanding", "float"})
 SUPPORTED_RANK_DIRECTIONS = frozenset({"asc", "desc"})
@@ -704,6 +705,75 @@ CSI500_LOW_SKEW_V1 = DailyWatchRecipe(
 )
 
 
+# ── Registered recipe #8: CSI 800 Daily Rolling Minimum Variance (csi800-minv-daily-v1) ──────────────────────────
+# Built-in recipe #4 in the active observable registry (after #8 lowvol, S3 low-turnover, S7 high-250).
+
+CSI800_MINV_DAILY_V1 = DailyWatchRecipe(
+    recipe_id="csi800-minv-daily-v1",
+    recipe_version="1.0.0",
+    strategy_name="中证800最小方差（日频滚动）",
+    display_name="中证800最小方差（日频滚动 · Top 20 / 95%组合）",
+    derived_from={
+        "strategyObjectId": "str_ecd121c451a440",
+        "signalObjectId": "sig_dfb78fb20c0b41",
+        "signalVersionId": "sv_c7e5a56493d64026",
+        "baselineRunId": "run-a3754176a2c348b4",
+        "researchPreregistration": "docs/quant-strategy-round5-preregistration.md",
+        "researchReport": "docs/quant-strategy-round5-report.md",
+        "rolloutDoc": "docs/quant-strategy-round5-rollout.md",
+        "researchOutput": "output/quant-strategy-round5-rev2",
+        "originalStrategyName": "中证800最小方差（月度） QAC-1352-R5 v1.2.0",
+        "originalFormula": "MinVariance(LedoitWolf, Ret(adj_close, 1), 252; sum(w)=0.95, 0<=w<=0.05)",
+        "originalCadence": "monthly",
+        "derivedCadence": "daily",
+    },
+    market="CN",
+    timezone="Asia/Shanghai",
+    calendar_id="XSHG",
+    universe_kind="index",
+    index_symbol="000906.SH",
+    factor_kind="min_variance_weights",
+    formula="MinVariance(LedoitWolf, Ret($close, 1), 252; budget=0.95, cap=0.05)",
+    lookback_window=252,
+    warmup_bars=127,
+    adjustment="split_dividend",
+    adjustment_anchor="session_date",
+    leave_out_halted=True,
+    leave_out_new_listings=True,
+    leave_out_illiquid=False,
+    new_listing_days=60,
+    extremes="none",
+    mad_scale=1.4826,
+    mad_k=3.0,
+    scale="none",
+    zscore_ddof=1,
+    neutralize="none",
+    size_basis="raw_close_x_outstanding_shares",
+    rank_direction="desc",
+    top_n=20,
+    tie_break=("symbol", "instrumentId"),
+    signal_edge="close",
+    reused_from_original=(
+        {"item": "universe", "detail": "复用中证800（000906.SH）时点成分股：由本地 Market 000300.SH ∪ 000905.SH 时点成分按 instrumentId 去重合并（独立预期规模 800 只，任一子指数缺失/截断/分页异常均阻断）"},  # i18n: ignore
+        {"item": "eligibility", "detail": "复用 QAC-1352-R5 v1.2.0 成分资格规则：上市满 60 个交易日、当日非停牌（Baostock confirmed_suspended）、剔除观测日已知 ST（isST=True 且 knownAt <= cutoff），近 252 交易日窗口内至少 127 根有效收盘价（>=126 个有限日收益率）"},  # i18n: ignore
+        {"item": "pointInTimeAdjustment", "detail": "严格复用观测日 D 锚定的 split_dividend 总回报复权（仅 exDate <= D 且 knownAt <= cutoff），满足 G07 防前视与截断因果"},  # i18n: ignore
+        {"item": "optimizer", "detail": "复用最小方差优化数学与数值口径：LedoitWolf 收缩协方差 + cvxpy/OSQP(eps_abs=1e-9, eps_rel=1e-9, max_iter=200000)，目标 sum(w)=0.95、0<=w<=0.05，裁剪并归一化至 95% 总仓"},  # i18n: ignore
+        {"item": "missingDataHandling", "detail": "复用逐步剔除有限样本最少列直至共同有效交易日 >=126；合格股数 <20 或共同行数 <126 或求解/校验失败一律阻断，不回退等权、不发布空成功"},  # i18n: ignore
+    ),
+    derived_changes=(
+        {"item": "dailyRollingCadence", "detail": "由原月度策略改为每日盘后滚动：每个交易日 D 以截至 D 收盘的时点数据重新估计并发布完整非零权重防守组合（合计权重 95.00%，其余 5% 现金），权重最高 Top 20 作为每日精选观察榜；观察榜仅研究展示，不生成交易指令"},  # i18n: ignore
+        {"item": "weightRanking", "detail": "不再对权重排序取等权分位；仅将非零权重股（w > 1e-12）写入 ranking，按权重降序（(-w, symbol ASC, instrumentId ASC)）确定性排序，score/weight/rawValue 均为优化目标权重；优化权重为 0 的合格成分股进入 exclusions（zero_minv_weight）"},  # i18n: ignore
+        {"item": "returnAttributionDisclosure", "detail": "口径披露：原月度回测（2021-01-04~2026-12-21，净 CAGR +7.44%、最大回撤 -12.66%、Sharpe 0.733）为月末调仓、完整 95% 权重组合的收益结果；本日频滚动 Top 20 观察榜不等于该月度组合，不直接归属、复制或暗示该回测收益"},  # i18n: ignore
+    ),
+    original_only_omitted=(
+        {"item": "monthEndCadenceAndMonthlyReturns", "detail": "原策略仅在月末收盘决策、次交易日开盘调仓，原回测 +7.44% / -12.66% / Sharpe 0.733 属于月末调仓完整 95% 权重组合，不适用于本日频滚动 Top 20 观察榜"},  # i18n: ignore
+        {"item": "executionAndBrokerFill", "detail": "原 Quant 策略的 nextOpen 成交、整手/涨跌停拒单、佣金滑点与现金账本仅属于模拟执行通道，本观察榜不生成委托、持仓或收益曲线"},  # i18n: ignore
+        {"item": "quantObjectBinding", "detail": "本配方不执行 Quant 对象代码或历史快照；原注册对象 sig_dfb78fb20c0b41 / str_ecd121c451a440 保留供原月度策略与冻结研究使用"},  # i18n: ignore
+    ),
+    expected_constituent_count=800,
+)
+
+
 RECIPES: dict[str, DailyWatchRecipe] = {
     LOWVOL_DAILY_V1.recipe_id: LOWVOL_DAILY_V1,
     # 2026-12-20 十风格回测（scripts/style_study.py，docs/ten-styles-report.md）通过事先固定晋级门槛的 4 条里，
@@ -713,13 +783,27 @@ RECIPES: dict[str, DailyWatchRecipe] = {
     # 路线 A（scripts/style_study_offensive.py，docs/route-a-report.md）六个非防御候选均未过门槛，未接入。
     CSI300_LOW_TURNOVER_V1.recipe_id: CSI300_LOW_TURNOVER_V1,
     CSI500_HIGH_250_V1.recipe_id: CSI500_HIGH_250_V1,
+    # 2026-12-26 QAC-1470：原生接入 QAC-1352-R5 v1.2.0 验收通过的中证800最小方差（日频滚动）作为第 4 条内置策略。
+    CSI800_MINV_DAILY_V1.recipe_id: CSI800_MINV_DAILY_V1,
 }
 
 
 ALLOWED_POOLS: dict[str, dict[str, Any]] = {
     "000905.SH": {"name": "中证500", "expectedConstituentCount": 500},
     "000300.SH": {"name": "沪深300", "expectedConstituentCount": 300},
+    "000906.SH": {"name": "中证800", "expectedConstituentCount": 800},
 }
+# Composite index universes are read as the deduplicated union of their component member documents.
+COMPOSITE_INDEX_COMPONENTS: dict[str, tuple[str, ...]] = {
+    "000906.SH": ("000300.SH", "000905.SH"),
+}
+
+
+def pool_index_symbols(index_symbol: str | None) -> tuple[str, ...]:
+    """Member-document index symbols to read for a recipe pool (component indices for a composite pool)."""
+    if not index_symbol:
+        return ()
+    return COMPOSITE_INDEX_COMPONENTS.get(index_symbol, (index_symbol,))
 MIN_LOOKBACK_WINDOW = 5
 MAX_LOOKBACK_WINDOW = 500
 MAX_TOP_N = 100
@@ -741,13 +825,15 @@ def template_catalog() -> list[dict[str, Any]]:
     """Available templates for creating/copying a strategy: the five built-in recipes plus editable knobs."""
     catalog: list[dict[str, Any]] = []
     for recipe in RECIPES.values():
+        min_lookback = max(MIN_LOOKBACK_WINDOW, recipe.warmup_bars) \
+            if recipe.factor_kind == "min_variance_weights" else MIN_LOOKBACK_WINDOW
         catalog.append({
             "templateId": recipe.recipe_id,
             "name": recipe.strategy_name,
             **recipe.specification(),
             "editable": {
                 "pools": list(ALLOWED_POOLS),
-                "lookbackWindow": {"min": MIN_LOOKBACK_WINDOW, "max": MAX_LOOKBACK_WINDOW},
+                "lookbackWindow": {"min": min_lookback, "max": MAX_LOOKBACK_WINDOW},
                 "topN": {"min": 1, "max": MAX_TOP_N},
                 "turnoverWindow": ({"min": MIN_TURNOVER_WINDOW, "max": MAX_LOOKBACK_WINDOW}
                                    if recipe.factor_kind in {"mean_turnover", "lowvol_lowturn_composite"} else None),
@@ -772,10 +858,13 @@ def _validate_custom_overrides(template: DailyWatchRecipe, overrides: dict[str, 
     expected_count = int(ALLOWED_POOLS[index_symbol]["expectedConstituentCount"])
 
     raw_lookback = overrides.get("lookbackWindow", template.lookback_window)
+    min_lookback = max(MIN_LOOKBACK_WINDOW, template.warmup_bars) \
+        if template.factor_kind == "min_variance_weights" else MIN_LOOKBACK_WINDOW
     if isinstance(raw_lookback, bool) or not isinstance(raw_lookback, int) \
-            or not (MIN_LOOKBACK_WINDOW <= raw_lookback <= MAX_LOOKBACK_WINDOW):
-        raise DomainError(code="invalid_input", message="lookbackWindow must be an integer between 5 and 500",
-                          details={"lookbackWindow": raw_lookback})
+            or not (min_lookback <= raw_lookback <= MAX_LOOKBACK_WINDOW):
+        raise DomainError(code="invalid_input",
+                          message=f"lookbackWindow must be an integer between {min_lookback} and {MAX_LOOKBACK_WINDOW}",  # i18n: ignore
+                          details={"lookbackWindow": raw_lookback, "min": min_lookback, "max": MAX_LOOKBACK_WINDOW})
     lookback = raw_lookback
 
     raw_top_n = overrides.get("topN", template.top_n)
@@ -833,6 +922,8 @@ def _custom_formula(template: DailyWatchRecipe, *, lookback: int, skip_bars: int
     if template.factor_kind == "lowvol_lowturn_composite":
         return (f"0.5*(-Z(Std($close/Ref($close,1)-1, {lookback}))) + "
                 f"0.5*(-Z(Log(Mean($volume/$shares_out, {turnover_window or 20}))))")
+    if template.factor_kind == "min_variance_weights":
+        return f"MinVariance(LedoitWolf, Ret($close, 1), {lookback}; budget=0.95, cap=0.05)"
     return template.formula
 
 
@@ -885,7 +976,7 @@ def build_custom_recipe(template_id: str, *, recipe_id: str, recipe_version: str
         formula=_custom_formula(template, lookback=lookback, skip_bars=skip_bars,
                                 turnover_window=turnover_window),
         lookback_window=lookback,
-        warmup_bars=lookback,
+        warmup_bars=(template.warmup_bars if template.factor_kind == "min_variance_weights" else lookback),
         adjustment=template.adjustment,
         adjustment_anchor=template.adjustment_anchor,
         leave_out_halted=template.leave_out_halted,

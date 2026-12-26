@@ -67,6 +67,7 @@ class WatchInputBundle:
     coverage_rows: dict[str, dict[str, Any]] = field(default_factory=dict)
     market_downloads: tuple[dict[str, Any], ...] = ()
     suspension_evidence: dict[str, dict[str, Any]] = field(default_factory=dict)
+    st: dict[str, dict[str, Any]] = field(default_factory=dict)
     data_through: str | None = None
     input_revisions: dict[str, Any] = field(default_factory=dict)
 
@@ -913,10 +914,58 @@ def _missing_field_for_code(code: str | None) -> str:
         return "shares"
     if text in {"unmapped_constituent"}:
         return "identity"
+    if text in {"st_excluded"}:
+        return "st"
     if text.startswith("invalid_bar") or text.startswith("duplicate_conflicting") or text in {
             "invalid_bar_values", "invalid_instrument_date", "listed_after_session"}:
         return "bars"
     return text or "data"
+
+
+def _minv_st_session_status(
+    st_doc: dict[str, Any] | None,
+    *,
+    day_iso: str,
+    cutoff_ns: int,
+) -> dict[str, Any]:
+    """Point-in-time ST evidence for one session without guessing missing history.
+
+    A missing ST document (or a document without a row for ``day_iso``) never blocks and is reported as
+    undocumented. Only a row dated ``day_iso`` with ``knownAt <= cutoff_ns`` and ``isST=True`` excludes the stock.
+    """
+    doc = st_doc if isinstance(st_doc, dict) else {}
+    rows = doc.get("rows") if isinstance(doc.get("rows"), (list, tuple)) else []
+    documented = bool(doc) and (
+        doc.get("metaPresent") is True
+        or (isinstance(doc.get("revision"), int) and not isinstance(doc.get("revision"), bool) and doc["revision"] > 0)
+        or bool(rows)
+    )
+    known_st = False
+    session_rows = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("date") or "") != day_iso:
+            continue
+        session_rows += 1
+        raw_known = row.get("knownAt")
+        if raw_known is None:
+            continue
+        try:
+            known_ns = _parse_iso_ns_strict(raw_known, field_name="knownAt")
+        except DomainError:
+            continue
+        if known_ns > cutoff_ns:
+            continue
+        if bool(row.get("isST")):
+            known_st = True
+    return {
+        "documented": documented,
+        "knownSt": known_st,
+        "sessionRows": session_rows,
+        "revision": doc.get("revision"),
+        "problem": doc.get("problem"),
+    }
 
 
 def evaluate_watch_readiness(
@@ -934,6 +983,14 @@ def evaluate_watch_readiness(
     """
     day_iso = bundle.session_date.isoformat()
     cutoff_ns = _parse_iso_ns_strict(bundle.data_cutoff_at, field_name="dataCutoffAt")
+    minv_recipe = recipe.factor_kind == "min_variance_weights"
+    st_stats: dict[str, int] = {
+        "constituentCount": 0,
+        "documentedCount": 0,
+        "undocumentedCount": 0,
+        "sessionRowCount": 0,
+        "knownStExcludedCount": 0,
+    }
     blocking: list[dict[str, Any]] = []
     records: list[InstrumentGateRecord] = []
 
@@ -1209,6 +1266,26 @@ def evaluate_watch_readiness(
             ))
             continue
 
+        if minv_recipe:
+            st_stats["constituentCount"] += 1
+            st_info = _minv_st_session_status(bundle.st.get(iid), day_iso=day_iso, cutoff_ns=cutoff_ns)
+            if st_info["documented"]:
+                st_stats["documentedCount"] += 1
+            else:
+                st_stats["undocumentedCount"] += 1
+            if st_info["sessionRows"]:
+                st_stats["sessionRowCount"] += 1
+            if st_info["knownSt"]:
+                st_stats["knownStExcludedCount"] += 1
+                records.append(InstrumentGateRecord(
+                    instrument_id=iid, symbol=symbol, name=name,
+                    coverage_class=CoverageClass.NOT_APPLICABLE,
+                    exclusion_code="st_excluded",
+                    reason=f"观测日 {day_iso} 已知为 ST（isST=True 且 knownAt <= 数据截止时间），剔除",  # i18n: ignore
+                    evidence={"sessionDate": day_iso, "stRevision": st_info.get("revision")},
+                ))
+                continue
+
         bar_data = bundle.bars.get(iid)
         if not bar_data:
             susp = bundle.suspension_evidence.get(iid)
@@ -1381,7 +1458,27 @@ def evaluate_watch_readiness(
             ))
             continue
 
-        if day_index - first_bar_idx < recipe.warmup_bars:
+        if minv_recipe:
+            # Daily rolling minimum-variance eligibility: >=127 valid closes (>=126 finite daily returns) in the
+            # trailing lookback_window (252) trading sessions, JSON session close already validated above.
+            trailing_dates = window_dates[-recipe.lookback_window:] if len(window_dates) > recipe.lookback_window \
+                else window_dates
+            valid_closes_in_window = sum(
+                1 for d in trailing_dates
+                if d in by_day and math.isfinite(by_day[d][0]) and by_day[d][0] > 0
+            )
+            if valid_closes_in_window < recipe.warmup_bars:
+                records.append(InstrumentGateRecord(
+                    instrument_id=iid, symbol=symbol, name=name,
+                    coverage_class=CoverageClass.INSUFFICIENT_HISTORY,
+                    exclusion_code="insufficient_minv_history",
+                    reason=(f"近 {recipe.lookback_window} 个交易日窗口内有效收盘价 {valid_closes_in_window} 根，"
+                            f"少于所需的 {recipe.warmup_bars} 根（>=126 个有限日收益率）"),  # i18n: ignore
+                    evidence={"validClosesInWindow": valid_closes_in_window, "requiredCloses": recipe.warmup_bars,
+                              "lookbackWindow": recipe.lookback_window},
+                ))
+                continue
+        elif day_index - first_bar_idx < recipe.warmup_bars:
             if listed_within_window or trading_days_since_listing < required_bars:
                 records.append(InstrumentGateRecord(
                     instrument_id=iid, symbol=symbol, name=name,
@@ -1692,6 +1789,8 @@ def evaluate_watch_readiness(
         "windowTradingDays": len(window_dates),
         "blockingCodes": list(blocking_codes),
     }
+    if minv_recipe:
+        data_quality["stCoverage"] = dict(st_stats)
     return ReadinessVerdict(
         ready=ready,
         session_date=bundle.session_date,
@@ -1897,6 +1996,307 @@ def _apply_clip_and_scale(x: np.ndarray, recipe: DailyWatchRecipe) -> tuple[np.n
     return clipped, scaled
 
 
+_MINV_MIN_OBS = 126
+_MINV_MIN_POOL = 20
+_MINV_TARGET_WEIGHT = 0.95
+_MINV_CASH_WEIGHT = 0.05
+_MINV_CAP = 0.05
+_MINV_WEIGHT_EPS = 1e-12
+
+
+def _minv_fail(code: str, message: str, **details: Any) -> DomainError:
+    return DomainError(code=code, message=message, details=details)
+
+
+def _compute_minv_daily_watch(
+    bundle: WatchInputBundle,
+    recipe: DailyWatchRecipe,
+    verdict: ReadinessVerdict,
+) -> WatchComputation:
+    """Daily rolling long-only minimum-variance target weights (QAC-1352-R5 v1.2.0 math, no fallback).
+
+    Only point-in-time adjusted closes anchored at ``session_date`` are used, so perturbing any data after the
+    session cannot change the weights, ranking or exclusions (G07). Failure to qualify >=20 names, >=126 common
+    return rows, or a solver/weight validation failure always blocks instead of falling back to equal weight.
+    """
+    day_iso = bundle.session_date.isoformat()
+    cutoff_ns = _parse_iso_ns_strict(bundle.data_cutoff_at, field_name="dataCutoffAt")
+    window_dates = list(verdict.window_dates)
+    exclusions: list[dict[str, Any]] = []
+    for rec in verdict.records:
+        if rec.coverage_class is not CoverageClass.VALID:
+            exclusions.append({
+                "instrumentId": rec.instrument_id,
+                "symbol": rec.symbol,
+                "name": rec.name,
+                "coverageClass": rec.coverage_class.value,
+                "exclusionCode": rec.exclusion_code,
+                "reason": rec.reason,
+                "evidence": rec.evidence,
+            })
+
+    candidates: list[dict[str, Any]] = []
+    close_dates = window_dates[-(recipe.lookback_window + 1):] \
+        if len(window_dates) > recipe.lookback_window + 1 else list(window_dates)
+    for rec in verdict.records:
+        if rec.coverage_class is not CoverageClass.VALID:
+            continue
+        iid = rec.instrument_id
+        assert iid is not None
+        cached_bars = verdict.validated_window_bars.get(iid)
+        if cached_bars is not None:
+            f_dates = [d for d, _c, _v in cached_bars]
+            f_raw_closes = np.asarray([c for _d, c, _v in cached_bars], dtype=np.float64)
+        else:
+            by_day, bar_invalid = _parse_and_validate_window_bars(
+                bundle.bars[iid], window_start_iso=window_dates[0] if window_dates else day_iso,
+                day_iso=day_iso,
+            )
+            if bar_invalid is not None:
+                inv_code, inv_reason, inv_evidence = bar_invalid
+                raise DomainError(code=inv_code, message=inv_reason,
+                                  details={"instrumentId": iid, **inv_evidence})
+            f_dates = sorted(by_day)
+            f_raw_closes = np.asarray([by_day[d][0] for d in f_dates], dtype=np.float64)
+        if iid in verdict.validated_adjusted_closes:
+            adj_closes = np.asarray(verdict.validated_adjusted_closes[iid], dtype=np.float64)
+        else:
+            factor_rows = (bundle.factors.get(iid) or {}).get("rows") or []
+            adj_closes = adjust_close_pit(
+                f_dates, f_raw_closes, factor_rows,
+                session_date_iso=day_iso, cutoff_ns=cutoff_ns, adjustment=recipe.adjustment,
+            )
+        adjusted_by_day = {d: float(v) for d, v in zip(f_dates, adj_closes, strict=True)}
+        raw_by_day = {d: float(v) for d, v in zip(f_dates, f_raw_closes, strict=True)}
+        closes = np.asarray([adjusted_by_day.get(d, np.nan) for d in close_dates], dtype=np.float64)
+        returns = np.full(max(0, len(closes) - 1), np.nan, dtype=np.float64)
+        if len(closes) > 1:
+            prev = closes[:-1]
+            curr = closes[1:]
+            ok = np.isfinite(prev) & np.isfinite(curr) & (prev > 0) & (curr > 0)
+            returns[ok] = curr[ok] / prev[ok] - 1.0
+        if len(returns) > recipe.lookback_window:
+            returns = returns[-recipe.lookback_window:]
+        if day_iso not in adjusted_by_day or float(adjusted_by_day[day_iso]) <= 0:
+            exclusions.append({
+                "instrumentId": iid, "symbol": rec.symbol, "name": rec.name,
+                "coverageClass": CoverageClass.INVALID.value,
+                "exclusionCode": "invalid_adjusted_close",
+                "reason": "观测日复权收盘价非法，无法参与最小方差估计",
+                "evidence": {"sessionDate": day_iso},
+            })
+            continue
+        candidates.append({
+            "instrumentId": iid,
+            "symbol": rec.symbol,
+            "name": rec.name,
+            "rawClose": raw_by_day.get(day_iso),
+            "adjustedClose": float(adjusted_by_day[day_iso]),
+            "returns": returns,
+        })
+
+    if len(candidates) < _MINV_MIN_POOL:
+        raise _minv_fail(
+            "minv_insufficient_pool",
+            f"中证800最小方差合格股数不足 {_MINV_MIN_POOL} 只（仅 {len(candidates)} 只），阻断发布",  # i18n: ignore
+            qualifiedPoolCount=len(candidates), requiredPool=_MINV_MIN_POOL,
+        )
+    max_rows = max((len(c["returns"]) for c in candidates), default=0)
+    if max_rows < _MINV_MIN_OBS:
+        raise _minv_fail(
+            "minv_insufficient_common_rows",
+            f"中证800最小方差共同有效交易日不足 {_MINV_MIN_OBS} 日（仅 {max_rows} 日），阻断发布",  # i18n: ignore
+            commonReturnDays=max_rows, requiredCommonDays=_MINV_MIN_OBS,
+        )
+    ret_matrix = np.column_stack([
+        np.pad(c["returns"], (max_rows - len(c["returns"]), 0), constant_values=np.nan)
+        for c in candidates
+    ]).astype(np.float64, copy=False)
+    finite_counts = np.isfinite(ret_matrix).sum(axis=0)
+    for idx in np.flatnonzero(finite_counts < _MINV_MIN_OBS):
+        cand = candidates[int(idx)]
+        exclusions.append({
+            "instrumentId": cand["instrumentId"], "symbol": cand["symbol"], "name": cand["name"],
+            "coverageClass": CoverageClass.INSUFFICIENT_HISTORY.value,
+            "exclusionCode": "insufficient_minv_history",
+            "reason": f"近 {recipe.lookback_window} 交易日有效日收益率不足 {_MINV_MIN_OBS} 个（仅 {int(finite_counts[idx])} 个），未进入优化池",  # i18n: ignore
+            "evidence": {"finiteReturnDays": int(finite_counts[idx]), "requiredReturnDays": _MINV_MIN_OBS},
+        })
+    cols = np.flatnonzero(finite_counts >= _MINV_MIN_OBS)
+    if len(cols) < _MINV_MIN_POOL:
+        raise _minv_fail(
+            "minv_insufficient_pool",
+            f"中证800最小方差有效收益率样本合格股数不足 {_MINV_MIN_POOL} 只（仅 {len(cols)} 只），阻断发布",  # i18n: ignore
+            qualifiedPoolCount=int(len(cols)), requiredPool=_MINV_MIN_POOL,
+        )
+    while True:
+        block = ret_matrix[:, cols]
+        ok_rows = np.isfinite(block).all(axis=1)
+        common_days = int(ok_rows.sum())
+        if common_days >= _MINV_MIN_OBS or len(cols) <= 2:
+            break
+        drop_pos = int(np.argmin(np.isfinite(block).sum(axis=0)))
+        dropped_idx = int(cols[drop_pos])
+        cand = candidates[dropped_idx]
+        exclusions.append({
+            "instrumentId": cand["instrumentId"], "symbol": cand["symbol"], "name": cand["name"],
+            "coverageClass": CoverageClass.INSUFFICIENT_HISTORY.value,
+            "exclusionCode": "insufficient_minv_common_window",
+            "reason": (f"因共同有效收益率交易日不足 {_MINV_MIN_OBS} 日，在共同窗口清洗阶段被预剔除，"
+                       f"未进入最小方差优化池（剔除时共同有效交易日 {common_days} 日）"),  # i18n: ignore
+            "evidence": {"finiteReturnDays": int(finite_counts[dropped_idx]),
+                         "commonReturnDaysBeforeDrop": int(common_days),
+                         "requiredCommonDays": _MINV_MIN_OBS},
+        })
+        cols = np.delete(cols, drop_pos)
+    block = ret_matrix[:, cols]
+    ok_rows = np.isfinite(block).all(axis=1)
+    common_days = int(ok_rows.sum())
+    if common_days < _MINV_MIN_OBS:
+        raise _minv_fail(
+            "minv_insufficient_common_rows",
+            f"中证800最小方差共同有效交易日不足 {_MINV_MIN_OBS} 日（仅 {common_days} 日），阻断发布",  # i18n: ignore
+            qualifiedPoolCount=int(len(cols)), commonReturnDays=common_days,
+            requiredCommonDays=_MINV_MIN_OBS,
+        )
+    if len(cols) < _MINV_MIN_POOL:
+        raise _minv_fail(
+            "minv_insufficient_pool",
+            f"中证800最小方差共同交易日清洗后合格股数不足 {_MINV_MIN_POOL} 只（仅 {len(cols)} 只），阻断发布",  # i18n: ignore
+            qualifiedPoolCount=int(len(cols)), commonReturnDays=common_days,
+            requiredPool=_MINV_MIN_POOL,
+        )
+    returns_common = block[ok_rows]
+    try:
+        from sklearn.covariance import LedoitWolf
+        import cvxpy as cp
+        sigma = LedoitWolf().fit(returns_common).covariance_
+        weight_var = cp.Variable(len(cols))
+        problem = cp.Problem(
+            cp.Minimize(cp.quad_form(weight_var, cp.psd_wrap(sigma))),
+            [cp.sum(weight_var) == _MINV_TARGET_WEIGHT, weight_var >= 0, weight_var <= _MINV_CAP],
+        )
+        problem.solve(solver=cp.OSQP, eps_abs=1e-9, eps_rel=1e-9, max_iter=200000)
+        solver_status = str(problem.status or "")
+        if weight_var.value is None or solver_status not in {"optimal", "optimal_inaccurate"}:
+            raise RuntimeError(f"solver status {problem.status}")
+        weights = np.asarray(weight_var.value, dtype=np.float64)
+    except Exception as exc:  # noqa: BLE001
+        raise _minv_fail(
+            "minv_solver_failed",
+            f"中证800最小方差 QP 求解失败：{type(exc).__name__}: {exc}",  # i18n: ignore
+            qualifiedPoolCount=int(len(cols)), commonReturnDays=common_days,
+            solverStatus="failed", error=type(exc).__name__,
+        ) from exc
+    raw_sum = float(np.sum(weights))
+    if not np.all(np.isfinite(weights)):
+        raise _minv_fail("minv_weight_validation_failed", "最小方差权重包含非有限值，阻断发布",
+                         solverStatus=solver_status, rawSum=raw_sum)
+    if float(np.min(weights)) < -1e-9:
+        raise _minv_fail("minv_weight_validation_failed", "最小方差权重最小值低于 -1e-9，阻断发布",
+                         solverStatus=solver_status, minWeight=float(np.min(weights)))
+    if float(np.max(weights)) > _MINV_CAP + 1e-9:
+        raise _minv_fail("minv_weight_validation_failed", "最小方差单股权重超过 5% 上限容差，阻断发布",
+                         solverStatus=solver_status, maxWeight=float(np.max(weights)))
+    if abs(raw_sum - _MINV_TARGET_WEIGHT) > 1e-6:
+        raise _minv_fail("minv_weight_validation_failed", "最小方差权重合计偏离 95% 目标容差，阻断发布",
+                         solverStatus=solver_status, rawSum=raw_sum)
+    weights = np.clip(weights, 0.0, _MINV_CAP)
+    clipped_sum = float(np.sum(weights))
+    if not (math.isfinite(clipped_sum) and clipped_sum > 0):
+        raise _minv_fail("minv_weight_validation_failed", "最小方差权重裁剪后合计非法，阻断发布",
+                         solverStatus=solver_status, clippedSum=clipped_sum)
+    weights = weights / clipped_sum * _MINV_TARGET_WEIGHT
+    final_sum = float(np.sum(weights))
+    if not np.all(np.isfinite(weights)) or abs(final_sum - _MINV_TARGET_WEIGHT) > 1e-6 \
+            or float(np.min(weights)) < -1e-9 or float(np.max(weights)) > _MINV_CAP + 1e-9:
+        raise _minv_fail("minv_weight_validation_failed", "最小方差权重归一化后校验失败，阻断发布",
+                         solverStatus=solver_status, finalSum=final_sum)
+
+    optimization_pool = {int(idx) for idx in cols}
+    full_weights = np.zeros(len(candidates), dtype=np.float64)
+    for pos, col_idx in enumerate(cols):
+        full_weights[int(col_idx)] = float(weights[pos])
+    nonzero = [idx for idx in sorted(optimization_pool) if full_weights[idx] > _MINV_WEIGHT_EPS]
+    nonzero.sort(key=lambda idx: (
+        -full_weights[idx], candidates[idx]["symbol"], candidates[idx]["instrumentId"],
+    ))
+    ranking: list[dict[str, Any]] = []
+    for rank, idx in enumerate(nonzero, start=1):
+        cand = candidates[idx]
+        weight = float(full_weights[idx])
+        ranking.append({
+            "rank": rank,
+            "instrumentId": cand["instrumentId"],
+            "symbol": cand["symbol"],
+            "name": cand["name"],
+            "score": weight,
+            "rawValue": weight,
+            "weight": weight,
+            "rawVolatility": None,
+            "industry": None,
+            "rawClose": cand["rawClose"],
+            "adjustedClose": cand["adjustedClose"],
+            "marketCap": None,
+            "selected": rank <= recipe.top_n,
+            "direction": None,
+            "reasonCodes": [],
+        })
+    nonzero_set = set(nonzero)
+    # Only stocks that actually entered the QP optimization pool can receive zero_minv_weight; stocks
+    # pre-excluded for insufficient return history or common-window trimming keep their own category.
+    for idx in sorted(optimization_pool):
+        if idx in nonzero_set:
+            continue
+        cand = candidates[idx]
+        exclusions.append({
+            "instrumentId": cand["instrumentId"], "symbol": cand["symbol"], "name": cand["name"],
+            "coverageClass": CoverageClass.NOT_APPLICABLE.value,
+            "exclusionCode": "zero_minv_weight",
+            "reason": "最小方差优化分配权重为 0，未入选组合",
+            "evidence": {"weight": float(full_weights[idx])},
+        })
+    top_list = ranking[: recipe.top_n]
+    preprocessing_stats: dict[str, Any] = {
+        "targetWeightSum": _MINV_TARGET_WEIGHT,
+        "cashWeight": _MINV_CASH_WEIGHT,
+        "nonZeroCount": len(nonzero),
+        "top20WeightSum": float(sum(row["weight"] for row in top_list)),
+        "qualifiedPoolCount": int(len(cols)),
+        "commonReturnDays": int(common_days),
+        "solverStatus": solver_status,
+        "candidatesBeforePreprocess": len(candidates),
+        "validAfterPreprocess": len(ranking),
+        "tiePairs": 0,
+    }
+    unique_exclusions: dict[Any, dict[str, Any]] = {}
+    for pos, item in enumerate(exclusions):
+        iid = item.get("instrumentId")
+        key: Any = ("instrumentId", iid) if iid else ("row", pos)
+        unique_exclusions[key] = item
+    exclusions = sorted(unique_exclusions.values(),
+                        key=lambda item: (item["symbol"], item["instrumentId"] or ""))
+    if len(ranking) + len(exclusions) != verdict.universe_count:
+        raise _minv_fail(
+            "minv_exclusion_invariant_failed",
+            f"最小方差观察榜排名数（{len(ranking)}）与剔除数（{len(exclusions)}）之和"
+            f"不等于股票池数（{verdict.universe_count}），阻断发布",  # i18n: ignore
+            rankedCount=len(ranking), excludedCount=len(exclusions), universeCount=verdict.universe_count,
+        )
+    return WatchComputation(
+        readiness=verdict,
+        outcome=Outcome.SELECTED,
+        universe_count=verdict.universe_count,
+        ranked_count=len(ranking),
+        selected_count=len(top_list),
+        excluded_count=len(exclusions),
+        ranking=tuple(ranking),
+        top_list=tuple(top_list),
+        exclusions=tuple(exclusions),
+        preprocessing_stats=preprocessing_stats,
+    )
+
+
 def compute_daily_watch(
     bundle: WatchInputBundle,
     recipe: DailyWatchRecipe,
@@ -1923,6 +2323,8 @@ def compute_daily_watch(
             details={"blockingCodes": list(verdict.blocking_codes),
                      "blockingReasons": list(verdict.blocking_reasons)},
         )
+    if recipe.factor_kind == "min_variance_weights":
+        return _compute_minv_daily_watch(bundle, recipe, verdict)
 
     day_iso = bundle.session_date.isoformat()
     cutoff_ns = _parse_iso_ns_strict(bundle.data_cutoff_at, field_name="dataCutoffAt")
@@ -2445,6 +2847,8 @@ def selection_reason_text(recipe: DailyWatchRecipe, rank: int, top_n: int | None
         return f"行业与市值调整后距离 52 周新高最近，进入前 {limit}（第 {rank} 名）"
     if recipe.factor_kind == "return_skew":
         return f"行业与市值调整后收益偏度较低，进入前 {limit}（第 {rank} 名）"
+    if recipe.factor_kind == "min_variance_weights":
+        return f"最小方差优化目标权重居前，进入前 {limit}（第 {rank} 名）"
     return f"进入前 {limit}（第 {rank} 名）"
 
 
@@ -2525,8 +2929,8 @@ def build_watch_payload(
             ),
             "rawVolatility": row.get("rawVolatility"),
             "industry": row.get("industry"),
-            "weight": None,
-            "direction": None,
+            "weight": row.get("weight"),
+            "direction": row.get("direction"),
             "reasonCodes": [],
             "watchStatus": ("first_observation" if comparison["first"]
                             else (delta["status"] if delta else "selected")),
@@ -2691,6 +3095,30 @@ def sealed_watch_input_fingerprint(bundle: WatchInputBundle, recipe: DailyWatchR
         (str(r.instrument_id or ""), str(r.symbol or ""), r.coverage_class.value, str(r.exclusion_code or ""))
         for r in verdict.records
     )
+    extra: dict[str, Any] = {}
+    if recipe.factor_kind == "min_variance_weights":
+        pit_st_items: list[list[Any]] = []
+        for iid in sorted(bundle.st or {}):
+            rows = (bundle.st.get(iid) or {}).get("rows") or []
+            kept: list[list[Any]] = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                row_date = str(row.get("date") or "")
+                if not row_date or row_date > day_iso:
+                    continue
+                raw_known = row.get("knownAt")
+                if raw_known is None:
+                    continue
+                try:
+                    known_ns = _parse_iso_ns_strict(raw_known, field_name="knownAt")
+                except DomainError:
+                    continue
+                if known_ns > cutoff_ns:
+                    continue
+                kept.append([row_date, bool(row.get("isST"))])
+            pit_st_items.append([iid, sorted(kept)])
+        extra["pitStDigest"] = content_digest(pit_st_items)
     return {
         "sessionDate": day_iso,
         "dataCutoffAt": bundle.data_cutoff_at,
@@ -2703,6 +3131,7 @@ def sealed_watch_input_fingerprint(bundle: WatchInputBundle, recipe: DailyWatchR
         "pitFactorsDigest": pit_factor_digest,
         "pitClassificationDigest": pit_cls_digest,
         "pitSharesDigest": pit_shares_digest,
+        **extra,
         # Note: store raw revisions separately in manifest audit metadata rather than requestKey so a future-only
         # bar appended on D+1 (which bumps Market's series revision without changing <= D rows!) doesn't create a
         # spurious revision for historical day D, whereas any revision to <= D bars/actions/facts changes the

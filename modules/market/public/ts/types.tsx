@@ -430,6 +430,34 @@ failed: number
 waitingFor: (string | null)
 waitingUntil: (string | null)
 interruption: (string | null)
+canRetry?: boolean
+failures?: Failure[]
+}
+export interface Failure {
+target: string
+instrumentId: (string | null)
+kind: string
+problem: Problem
+}
+export interface Problem {
+code: ("not_found" | "no_data" | "unsupported" | "source_unavailable" | "network_unreachable" | "rate_limited" | "unauthorized" | "forbidden" | "fill_too_large" | "disk_full" | "cancelled" | "local_program_off" | "payment_required")
+message: string
+program?: (string | null)
+sourceName?: (string | null)
+sourceId: (string | null)
+/**
+ * Source HTTP status when there was one (e.g. 451).
+ */
+status: (number | null)
+retryAt: (TimestampNs | null)
+remedy?: (Remedy | null)
+}
+export interface Remedy {
+label: string
+action: string
+input?: {
+[k: string]: unknown
+}
 }
 export interface DownloadState {
 state: string
@@ -520,32 +548,6 @@ failures: Failure[]
 estimatedSeconds?: (number | null)
 estimatedCostUsd?: (number | null)
 paidRequired?: boolean
-}
-export interface Failure {
-target: string
-instrumentId: (string | null)
-kind: string
-problem: Problem
-}
-export interface Problem {
-code: ("not_found" | "no_data" | "unsupported" | "source_unavailable" | "network_unreachable" | "rate_limited" | "unauthorized" | "forbidden" | "fill_too_large" | "disk_full" | "cancelled" | "local_program_off" | "payment_required")
-message: string
-program?: (string | null)
-sourceName?: (string | null)
-sourceId: (string | null)
-/**
- * Source HTTP status when there was one (e.g. 451).
- */
-status: (number | null)
-retryAt: (TimestampNs | null)
-remedy?: (Remedy | null)
-}
-export interface Remedy {
-label: string
-action: string
-input?: {
-[k: string]: unknown
-}
 }
 export interface Export {
 /**
@@ -698,7 +700,7 @@ unmappedMembers: number
 failureCounts: {
 [k: string]: FailureCountsAdditionalProperty
 }
-state?: (("completed" | "interrupted" | "cancelled") | null)
+state?: (("completed" | "interrupted" | "cancelled" | "failed") | null)
 }
 export interface Get {
 limit?: number

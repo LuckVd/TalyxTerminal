@@ -257,23 +257,28 @@ def test_market_daily_update_script_daily_is_serial_incremental_and_bounded():
     daily = script.build_requests("daily", today)
     assert [name for name, _ in daily] == [
         "daily[000905.SH] members",
+        "daily[000300.SH] members",
         "daily[510300.SH+159915.SZ] symbols",
     ]
     for _, request in daily:
         assert request["data"] == script.DATA == [{"kind": "bars", "timeframe": "1d"}, {"kind": "actions"}]
         assert request["start"] == "2026-12-02"
     assert daily[0][1]["index"] == {"symbol": "000905.SH", "at": "2026-12-17"}
-    assert daily[1][1]["symbols"] == ["510300.SH", "159915.SZ"]
-    assert script.DAILY_DEADLINE == 3 * 3600
+    assert daily[1][1]["index"] == {"symbol": "000300.SH", "at": "2026-12-17"}
+    assert daily[2][1]["symbols"] == ["510300.SH", "159915.SZ"]
+    assert script.DAILY_DEADLINE == 10 * 3600
+    assert script.MAINTENANCE_DEADLINE == 14 * 3600
 
-    # Weekly/rebalance maintenance owns the full actions review + index shares backfill for the active CSI 500 pool.
+    # Weekly/rebalance maintenance owns the full actions review + index shares backfill for both active pools.
     maintenance = script.build_requests("maintenance", today)
     assert [name for name, _ in maintenance] == [
         "maintenance[000905.SH] actions",
+        "maintenance[000300.SH] actions",
         "maintenance[000905.SH] shares",
+        "maintenance[000300.SH] shares",
     ]
     assert maintenance[0][1]["data"] == [{"kind": "actions"}] and maintenance[0][1]["start"] == "2018-01-01"
-    assert maintenance[1][1]["data"] == [{"kind": "shares"}] and maintenance[1][1]["start"] == "2024-01-01"
+    assert maintenance[2][1]["data"] == [{"kind": "shares"}] and maintenance[2][1]["start"] == "2024-01-01"
     assert all(req["index"]["at"] == "2026-12-17" for _, req in maintenance)
 
     weekly = script.build_requests("weekly", today)

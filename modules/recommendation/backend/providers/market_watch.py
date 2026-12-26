@@ -17,7 +17,7 @@ from modules.market.public.python.client import MarketClient
 from vocabulary.instruments import MarketInstrument, ohlcv_series
 
 from ..domain import DomainError, ReasonCode
-from ..recipes import DailyWatchRecipe
+from ..recipes import DailyWatchRecipe, pool_index_symbols
 from ..watch_engine import WatchInputBundle
 
 _WINDOW_BUFFER_TRADING_DAYS = 25
@@ -49,6 +49,91 @@ class ForwardMarketSource(WatchMarketSource, Protocol):
 def _table_rows(page: dict[str, Any]) -> list[dict[str, Any]]:
     names = [col["name"] for col in (page.get("columns") or [])]
     return [dict(zip(names, row, strict=True)) for row in (page.get("rows") or [])]
+
+
+def _merge_composite_members(
+    member_responses: list[tuple[str, dict[str, Any]]],
+    *,
+    day_iso: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
+    """Merge component member documents by ``instrumentId`` into a complete composite pool metadata block."""
+    member_rows: list[dict[str, Any]] = []
+    seen_instrument_ids: set[str] = set()
+    components_meta: list[dict[str, Any]] = []
+    component_revisions: dict[str, Any] = {}
+    total_unmapped = 0
+    truncated_any = False
+    pagination_errors: list[str] = []
+    notes: list[str] = []
+    problems: list[dict[str, Any]] = []
+    meta_present_all = True
+    total_pages = 0
+    for symbol, res in member_responses:
+        meta = dict(res["meta"][0]) if res["meta"] else {}
+        revision = meta.get("revision")
+        component_revisions[symbol] = revision
+        component_problem = meta.get("problem")
+        component = {
+            "indexSymbol": symbol,
+            "revision": revision,
+            "source": meta.get("source"),
+            "total": res["total"],
+            "received": res["received"],
+            "pages": res["pages"],
+            "truncated": bool(res["truncated"]),
+            "paginationError": res["paginationError"],
+            "metaPresent": bool(res["metaPresent"]),
+            "unmapped": res["unmapped"],
+            "problem": component_problem,
+        }
+        components_meta.append(component)
+        if component_problem:
+            problems.append({"component": symbol, "problem": component_problem})
+        if not res["rows"]:
+            problems.append({
+                "component": symbol,
+                "problem": {"code": "missing_component_members",
+                            "message": f"成分指数 {symbol} 在 {day_iso} 未返回任何成分股"},  # i18n: ignore
+            })
+        if not res["metaPresent"] or not res["meta"]:
+            meta_present_all = False
+        if res["truncated"]:
+            truncated_any = True
+        if res["paginationError"]:
+            pagination_errors.append(f"{symbol}: {res['paginationError']}")
+        if res["note"]:
+            notes.append(str(res["note"]))
+        total_unmapped += int(res["unmapped"] or 0)
+        total_pages += int(res["pages"] or 0)
+        for row in res["rows"]:
+            iid = row.get("instrumentId")
+            if iid:
+                if str(iid) in seen_instrument_ids:
+                    continue
+                seen_instrument_ids.add(str(iid))
+            member_rows.append(row)
+    revisions_valid = all(
+        isinstance(rev, int) and not isinstance(rev, bool) and rev > 0
+        for rev in component_revisions.values()
+    )
+    members_meta: dict[str, Any] = {
+        "revision": sum(int(rev) for rev in component_revisions.values()) if revisions_valid else 0,
+        "componentRevisions": component_revisions,
+        "components": components_meta,
+        "total": len(member_rows),
+        "componentTotalSum": sum(int(c["total"] or 0) for c in components_meta),
+        "received": len(member_rows),
+        "pages": total_pages,
+        "truncated": truncated_any,
+        "paginationError": "; ".join(pagination_errors) or None,
+        "metaPresent": meta_present_all,
+        "unmapped": total_unmapped,
+        "note": " · ".join(notes) if notes else None,
+        "composite": True,
+    }
+    if problems:
+        members_meta["problem"] = problems[0] if len(problems) == 1 else problems
+    return member_rows, members_meta, component_revisions
 
 
 def _local_midnight_ns(day: date, timezone: str) -> int:
@@ -514,8 +599,12 @@ class MarketWatchSource:
                                   tzinfo=ZoneInfo(recipe.timezone)).isoformat()
         cutoff_ns = _iso_to_ns(cutoff_iso)
 
-        # Keep enough trading days for warmup, new-listing filter (60d), and buffer.
-        min_required = max(recipe.warmup_bars + 1, recipe.new_listing_days if recipe.leave_out_new_listings else 0)
+        # Keep enough trading days for lookback, warmup, new-listing filter (60d), and buffer.
+        min_required = max(
+            recipe.lookback_window + 1,
+            recipe.warmup_bars + 1,
+            recipe.new_listing_days if recipe.leave_out_new_listings else 0,
+        )
         needed_sessions = min_required + _WINDOW_BUFFER_TRADING_DAYS
         window_sessions = sessions[-needed_sessions:] if len(sessions) > needed_sessions else sessions
         window_start_day = date.fromisoformat(str(window_sessions[0]["date"])) if window_sessions else cal_start
@@ -533,23 +622,39 @@ class MarketWatchSource:
         if not recipe.index_symbol:
             raise DomainError(code="invalid_recipe", message="index universe recipe requires indexSymbol")
 
-        # Pre-read members snapshot & revision
-        members_req = {
-            "data": "members",
-            "index": {"symbol": recipe.index_symbol, "at": day_iso},
-            "asOf": cutoff_iso,
-        }
-        members_res = await self._read_research_all(members_req)
-        members_meta = dict(members_res["meta"][0]) if members_res["meta"] else {}
-        members_meta["total"] = members_res["total"]
-        members_meta["received"] = members_res["received"]
-        members_meta["pages"] = members_res["pages"]
-        members_meta["truncated"] = members_res["truncated"]
-        members_meta["paginationError"] = members_res["paginationError"]
-        members_meta["metaPresent"] = members_res["metaPresent"]
-        members_meta["unmapped"] = members_res["unmapped"]
-        members_meta["note"] = members_res["note"]
-        pre_members_rev = members_meta.get("revision")
+        # Pre-read members snapshot & revision. Composite pools (e.g. CSI 800 = CSI 300 ∪ CSI 500) read each
+        # component member document point-in-time and merge rows by instrumentId; any missing/truncated/
+        # pagination-abnormal component keeps the G08 completeness gate blocked.
+        index_symbols = pool_index_symbols(recipe.index_symbol)
+        member_requests = [
+            (
+                symbol,
+                {"data": "members", "index": {"symbol": symbol, "at": day_iso}, "asOf": cutoff_iso},
+            )
+            for symbol in index_symbols
+        ]
+        member_responses: list[tuple[str, dict[str, Any]]] = []
+        for symbol, member_req in member_requests:
+            member_responses.append((symbol, await self._read_research_all(member_req)))
+        if len(member_responses) == 1:
+            members_res = member_responses[0][1]
+            members_meta = dict(members_res["meta"][0]) if members_res["meta"] else {}
+            members_meta["total"] = members_res["total"]
+            members_meta["received"] = members_res["received"]
+            members_meta["pages"] = members_res["pages"]
+            members_meta["truncated"] = members_res["truncated"]
+            members_meta["paginationError"] = members_res["paginationError"]
+            members_meta["metaPresent"] = members_res["metaPresent"]
+            members_meta["unmapped"] = members_res["unmapped"]
+            members_meta["note"] = members_res["note"]
+            member_rows = list(members_res["rows"])
+            pre_members_rev = members_meta.get("revision")
+        else:
+            member_rows, members_meta, component_revisions = _merge_composite_members(
+                member_responses, day_iso=day_iso,
+            )
+            pre_members_rev = members_meta.get("revision")
+        members_res = {"rows": member_rows}
 
         mapped_ids = sorted({str(r["instrumentId"]) for r in members_res["rows"] if r.get("instrumentId")})
         instruments = await self._instruments_get_all(mapped_ids, at=day_iso) if mapped_ids else {}
@@ -674,16 +779,35 @@ class MarketWatchSource:
             raise
         await check_cancel()
 
-        # Concurrency guard (v1 §5.2-6): verify members revision did not move mid-collection
-        post_members = await self.client.read_research({**members_req, "fill": "none", "limit": 1},
-                                                       workspace=self.workspace)
-        post_rev = (post_members.get("meta") or [{}])[0].get("revision")
-        if pre_members_rev is not None and post_rev != pre_members_rev:
-            raise DomainError(
-                code=ReasonCode.INPUT_REVISION_CHANGED.value,
-                message="index members revision changed while collecting daily watch inputs",
-                details={"before": pre_members_rev, "after": post_rev},
-            )
+        # Concurrency guard (v1 §5.2-6): verify members revision did not move mid-collection (every component).
+        post_revisions: dict[str, Any] = {}
+        for symbol, member_req in member_requests:
+            post_members = await self.client.read_research(
+                {**member_req, "fill": "none", "limit": 1}, workspace=self.workspace)
+            post_meta = (post_members.get("meta") or [{}])[0] if post_members.get("meta") else {}
+            post_revisions[symbol] = post_meta.get("revision")
+        if len(member_requests) == 1:
+            symbol = member_requests[0][0]
+            post_rev = post_revisions.get(symbol)
+            if pre_members_rev is not None and post_rev != pre_members_rev:
+                raise DomainError(
+                    code=ReasonCode.INPUT_REVISION_CHANGED.value,
+                    message="index members revision changed while collecting daily watch inputs",
+                    details={"before": pre_members_rev, "after": post_rev},
+                )
+        else:
+            changed = {
+                symbol: {"before": (component_revisions or {}).get(symbol), "after": post_rev}
+                for symbol, post_rev in post_revisions.items()
+                if (component_revisions or {}).get(symbol) is not None
+                and post_rev != (component_revisions or {}).get(symbol)
+            }
+            if changed:
+                raise DomainError(
+                    code=ReasonCode.INPUT_REVISION_CHANGED.value,
+                    message="index members revision changed while collecting daily watch inputs",
+                    details={"components": changed},
+                )
 
         suspension_evidence: dict[str, dict[str, Any]] = {}
         try:
@@ -699,6 +823,10 @@ class MarketWatchSource:
         if self._suspension_evidence:
             suspension_evidence = {**suspension_evidence, **self._suspension_evidence}
 
+        st_map: dict[str, dict[str, Any]] = {}
+        if recipe.factor_kind == "min_variance_weights":
+            st_map = await self._read_st_session_docs(mapped_ids, day_iso=day_iso, cutoff_iso=cutoff_iso)
+
         last_dates = [b["lastBarDate"] for b in bars_map.values() if b.get("lastBarDate")]
         data_through = max(last_dates) if last_dates else None
         return WatchInputBundle(
@@ -709,7 +837,7 @@ class MarketWatchSource:
             calendar_covered_until=cal["coveredUntil"],
             calendar_sessions=tuple(window_sessions),
             members_meta=members_meta,
-            members=tuple(members_res["rows"]),
+            members=tuple(member_rows),
             instruments=instruments,
             bars=bars_map,
             factors=factors_map,
@@ -717,12 +845,91 @@ class MarketWatchSource:
             shares=shares_map,
             market_downloads=downloads,
             suspension_evidence=dict(suspension_evidence),
+            st=st_map,
             data_through=data_through,
             input_revisions={
                 "members": pre_members_rev,
+                "componentMemberRevisions": component_revisions if len(member_requests) > 1 else None,
                 "barsCount": len(bars_map),
                 "factorsCount": len(factors_map),
                 "classificationsCount": len(cls_map),
                 "sharesCount": len(shares_map),
+                "stCount": len(st_map),
             },
         )
+
+    async def _read_st_session_docs(
+        self,
+        mapped_ids: list[str],
+        *,
+        day_iso: str,
+        cutoff_iso: str,
+    ) -> dict[str, dict[str, Any]]:
+        """Read point-in-time ST membership for the universe with ``fill="none"`` and keep only session rows.
+
+        ``market.read_research(data="st", ...)`` returns whole stored ST histories; only rows for ``day_iso``
+        (with ``knownAt <= cutoff`` enforced again by readiness) matter for the session, so pages are filtered
+        while streaming instead of retaining every historical row.
+        """
+        docs: dict[str, dict[str, Any]] = {}
+        batch_size = 40
+        for start in range(0, len(mapped_ids), batch_size):
+            batch = mapped_ids[start : start + batch_size]
+            batch_rows: dict[str, list[dict[str, Any]]] = {iid: [] for iid in batch}
+            meta_seen: set[str] = set()
+            revisions: dict[str, Any] = {}
+            problems: dict[str, Any] = {}
+            cursor: str | None = None
+            seen_cursors: set[str] = set()
+            while True:
+                req: dict[str, Any] = {
+                    "data": "st",
+                    "symbols": batch,
+                    "start": day_iso,
+                    "end": day_iso,
+                    "asOf": cutoff_iso,
+                    "fill": "none",
+                    "limit": 10000,
+                }
+                if cursor is not None:
+                    req["cursor"] = cursor
+                page = await self.client.read_research(req, workspace=self.workspace)
+                for meta in page.get("meta") or []:
+                    if not isinstance(meta, dict):
+                        continue
+                    iid = str(meta.get("instrumentId") or "")
+                    if not iid:
+                        continue
+                    meta_seen.add(iid)
+                    if meta.get("revision") is not None:
+                        revisions[iid] = meta.get("revision")
+                    if meta.get("problem"):
+                        problems[iid] = meta.get("problem")
+                names = [col["name"] for col in (page.get("columns") or [])]
+                for values in page.get("rows") or []:
+                    row = dict(zip(names, values, strict=True))
+                    iid = str(row.get("instrumentId") or "")
+                    if not iid or str(row.get("date") or "") != day_iso:
+                        continue
+                    batch_rows.setdefault(iid, []).append({
+                        "date": day_iso,
+                        "isST": bool(row.get("isST")),
+                        "knownAt": row.get("knownAt"),
+                    })
+                cursor = page.get("nextCursor")
+                if cursor is None:
+                    break
+                cursor_text = str(cursor)
+                if not cursor_text or cursor_text in seen_cursors:
+                    raise DomainError(code="market_incomplete", message="incomplete ST research pagination")
+                seen_cursors.add(cursor_text)
+                cursor = cursor_text
+            for iid in batch:
+                if iid in meta_seen or batch_rows.get(iid):
+                    docs[iid] = {
+                        "rows": batch_rows.get(iid, []),
+                        "revision": revisions.get(iid),
+                        "metaPresent": iid in meta_seen,
+                        "problem": problems.get(iid),
+                    }
+        return docs

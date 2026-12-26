@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -35,7 +36,7 @@ from .domain import (
     Validity,
     to_utc_ms,
 )
-from .recipes import DailyWatchRecipe, get_recipe
+from .recipes import DailyWatchRecipe, get_recipe, pool_index_symbols
 from .store import Lease, Store
 from .watch import _LEASE_TTL_MS, _persist_watch_bundle, _record_blocked_attempt
 from .watch_engine import (
@@ -412,7 +413,8 @@ def _active_job_conflicts(job: dict[str, Any], recipe: DailyWatchRecipe) -> bool
         return True
     symbols = _job_target_index_symbols(job, recipe)
     if symbols:
-        return recipe.index_symbol is not None and recipe.index_symbol in symbols
+        wanted = set(pool_index_symbols(recipe.index_symbol))
+        return bool(wanted) and bool(wanted.intersection(symbols))
     # Resolve the market from explicit instrument targets before falling back to the job-level market so a US
     # single-stock fetch cannot be treated as a CN job when ``recipe.index_symbol`` is None.
     venues: set[str] = set()
@@ -596,6 +598,60 @@ async def forward_ready(source, recipe_id: str, *, session_date: date | None = N
     indexed = list(enumerate(jobs))
     indexed.sort(key=lambda pair: (_parse_ns(pair[1].get("createdAt")) if isinstance(pair[1], dict) else -1, -pair[0]),
                  reverse=True)
+    component_symbols = pool_index_symbols(resolved.index_symbol)
+    if len(component_symbols) > 1:
+        # Composite pool (e.g. CSI 800 = CSI 300 ∪ CSI 500) is ready only when completed covering receipts for
+        # BOTH component member downloads exist; one missing/truncated component remains verify.
+        component_recipes = {
+            symbol: replace(resolved, index_symbol=symbol) for symbol in component_symbols
+        }
+        component_receipts: dict[str, dict[str, Any]] = {}
+        last_failure: tuple[str, str] | None = None
+        for _, job in indexed:
+            for symbol in component_symbols:
+                if symbol in component_receipts:
+                    continue
+                receipt, failure = _evaluate_receipt(
+                    job, component_recipes[symbol], zone=zone, session_iso=session_iso, close_ns=close_ns,
+                )
+                if receipt is not None:
+                    component_receipts[symbol] = receipt
+                elif failure is not None and failure[0] != "download_target_mismatch" and last_failure is None:
+                    last_failure = (failure[0], f"{symbol}: {failure[1]}")
+            if len(component_receipts) == len(component_symbols):
+                break
+        if len(component_receipts) == len(component_symbols):
+            receipts = [component_receipts[symbol] for symbol in component_symbols]
+            created_values = [r.get("createdAt") for r in receipts if isinstance(r.get("createdAt"), str)]
+            starts = [r.get("start") for r in receipts if isinstance(r.get("start"), str)]
+            ends = [r.get("end") for r in receipts if isinstance(r.get("end"), str)]
+            combined: dict[str, Any] = {
+                "jobId": "+".join(str(r["jobId"]) for r in receipts),
+                "state": "completed",
+                "createdAt": max(created_values) if created_values else None,
+                "indexSymbol": resolved.index_symbol,
+                "componentIndexSymbols": list(component_symbols),
+                "componentReceipts": receipts,
+                "targetCount": sum(int(r.get("targetCount") or 0) for r in receipts),
+                "kinds": sorted({kind for r in receipts for kind in (r.get("kinds") or [])}),
+                "start": min(starts) if starts else None,
+                "end": max(ends) if ends else None,
+                "done": sum(int(r.get("done") or 0) for r in receipts),
+                "total": sum(int(r.get("total") or 0) for r in receipts),
+                "failed": sum(int(r.get("failed") or 0) for r in receipts),
+                "clueOnly": True,
+            }
+            if all(isinstance(r.get("rows"), int) for r in receipts):
+                combined["rows"] = sum(int(r["rows"]) for r in receipts)
+            if all(isinstance(r.get("bytes"), int) for r in receipts):
+                combined["bytes"] = sum(int(r["bytes"]) for r in receipts)
+            return {"status": "ready", "receipt": combined}
+        code, message = last_failure or (
+            "no_download_receipt",
+            f"no completed download clue for {resolved.index_symbol} "
+            f"({' ∪ '.join(component_symbols)}) on {session_iso}",
+        )
+        return {"status": "verify", "code": code, "message": message}
     last_failure: tuple[str, str] | None = None
     for _, job in indexed:
         receipt, failure = _evaluate_receipt(job, resolved, zone=zone, session_iso=session_iso, close_ns=close_ns)

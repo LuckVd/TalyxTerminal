@@ -9,6 +9,7 @@ export function shortStrategyName(recipe?: Recipe | null): string {
     case "csi300-lowvol-v1": return t("CSI 300 · Low vol");
     case "csi300-low-turnover-v1": return t("CSI 300 · Low turnover");
     case "csi300-momentum-12-1-v1": return t("CSI 300 · Momentum 12-1");
+    case "csi800-minv-daily-v1": return t("CSI 800 · Min variance");
     default: return recipe.strategyName || recipe.displayName || recipe.recipeId;
   }
 }
@@ -251,13 +252,17 @@ export function templateLabel(templateId?: string): string {
     case "csi300-lowvol-v1": return t("Low volatility");
     case "csi300-low-turnover-v1": return t("Low turnover");
     case "csi300-momentum-12-1-v1": return t("12-1 momentum");
+    case "csi800-minv-daily-v1": return t("CSI 800 minimum variance");
     default: return templateId ?? t("Custom");
   }
 }
 
+export const templateName = templateLabel;
+
 export function poolLabel(indexSymbol?: string): string {
   if (indexSymbol === "000905.SH") return t("CSI 500");
   if (indexSymbol === "000300.SH") return t("CSI 300");
+  if (indexSymbol === "000906.SH") return t("CSI 800");
   return indexSymbol ?? "—";
 }
 
@@ -289,6 +294,8 @@ export function metricColumnLabel(recipe?: Recipe): string {
       return t("Period return");
     case "quant_signal":
       return t("Factor score");
+    case "min_variance_weights":
+      return t("Target weight");
     default:
       return t("Actual metric");
   }
@@ -298,10 +305,18 @@ export function strategyRationaleText(recipe?: Recipe): string {
   if (!recipe) return "";
   const pool = recipe.universe.indexSymbol === "000905.SH" ? "中证500"
     : recipe.universe.indexSymbol === "000300.SH" ? "沪深300"
-      : (recipe.universe.indexSymbol ?? recipe.market);
+      : recipe.universe.indexSymbol === "000906.SH" ? "中证800"
+        : (recipe.universe.indexSymbol ?? recipe.market);
   const top = recipe.ranking.topN;
+  const minvPool = recipe.universe.indexSymbol === "000906.SH" ? "中证800（沪深300 ∪ 中证500）" : pool;
   const direction = recipe.ranking.direction === "asc" ? "越低越靠前" : "越高越靠前";
   switch (recipe.factor.kind) {
+    case "min_variance_weights":
+      return t("{pool} daily rolling minimum-variance observation list · Ledoit-Wolf shrinkage on the trailing {days} trading-day daily returns, minimum-variance optimization with target invested weight 95.0%, single-name cap 5.0% and 5.0% cash; the full non-zero weight portfolio is the defensive basket and the top {top} weights form the selected watch list. The original monthly-rebalance backtest (+7.44% / -12.66% / Sharpe 0.733) is a complete 95% weight portfolio and is not directly attributable to this daily rolling list.", {
+        pool: minvPool,
+        days: recipe.factor.lookbackWindow,
+        top,
+      });
     case "rolling_return_std":
       return `${pool} · 按近 ${recipe.factor.lookbackWindow} 日收益波动率计算，并经行业与市值调整后，选取调整后相对最低的 ${top} 只（调整后分值${direction}）`;
     case "mean_turnover":

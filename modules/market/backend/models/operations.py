@@ -107,7 +107,7 @@ class FetchResult(Model):
     """
     Failures by error code.
     """
-    state: Literal["completed", "interrupted", "cancelled"] | None = None
+    state: Literal["completed", "interrupted", "cancelled", "failed"] | None = None
 
 
 class ExportSelection2(Model):

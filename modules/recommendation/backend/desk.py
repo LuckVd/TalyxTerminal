@@ -41,6 +41,7 @@ from .recipes import (
     new_custom_recipe_id,
     new_quant_recipe_id,
     next_custom_version,
+    pool_index_symbols,
     template_catalog,
 )
 from .watch import run_watch_day_async
@@ -887,7 +888,8 @@ class Desk:
                     continue
                 idx = target.get("index")
                 symbol = idx.get("symbol") if isinstance(idx, dict) else (idx if isinstance(idx, str) else None)
-                if recipe.index_symbol is not None and symbol == recipe.index_symbol:
+                pool_symbols = set(pool_index_symbols(recipe.index_symbol))
+                if symbol is not None and symbol in pool_symbols:
                     return True
                 if isinstance(idx, dict):
                     idx_venue = idx.get("venueId") or idx.get("market")
@@ -912,8 +914,7 @@ class Desk:
                         return True
                 target_symbol = target.get("symbol")
                 if isinstance(target_symbol, str) and (
-                        target_symbol in missing_symbols
-                        or (recipe.index_symbol is not None and target_symbol == recipe.index_symbol)):
+                        target_symbol in missing_symbols or target_symbol in pool_symbols):
                     return True
         return False
 

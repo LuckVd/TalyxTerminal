@@ -4,12 +4,14 @@ import { describe, expect, it } from "vitest";
 import type { ModuleContext } from "@talyx/sdk";
 import { at, isPermissionError, RecommendationApiError, route } from "./api";
 import {
+  actualMetrics,
   bestSnapshot, channelBindingId, classifyRankChange, fixed, formatMarketCap, formatRankDeltaNumber,
   isIsoDate, isLiveSnapshot, latestGap, lists, normalizeContinuousReasons, normalizeInstrumentHistory,
   normalizeResonance, percent, recipeHasHistoryBinding, resonanceDefaults, runRequest, searchRank, shiftDate,
   suggestedReplayDate,
   type Binding, type Dashboard, type Job, type Payload, type Recipe, type Snapshot, type Summary,
 } from "./model";
+import { metricColumnLabel, poolLabel, strategyRationaleText, templateName } from "./labels";
 import { ManageView } from "./ManageView";
 import { SnapshotBoard } from "./SnapshotBoard";
 import { TodayView } from "./TodayView";
@@ -379,6 +381,76 @@ describe("recommendation UI markup smoke tests", () => {
     }));
     expect(simHtml).toContain("000001.SZ");
     expect(simHtml).toContain("Simulated execution ledger");
+  });
+
+  it("supports the CSI 800 minimum-variance recipe labels, weights, rationale and summary strip", () => {
+    const minvRecipe: Recipe = {
+      ...sampleRecipe,
+      recipeId: "csi800-minv-daily-v1",
+      recipeVersion: "1.0.0",
+      displayName: "中证800最小方差（日频滚动 · Top 20 / 95%组合）",
+      strategyName: "中证800最小方差（日频滚动）",
+      universe: { indexSymbol: "000906.SH", expectedConstituentCount: 800 },
+      factor: {
+        kind: "min_variance_weights",
+        formula: "MinVariance(LedoitWolf, Ret($close, 1), 252; budget=0.95, cap=0.05)",
+        lookbackWindow: 252,
+        adjustment: "split_dividend",
+      },
+      preprocessing: { neutralize: "none", scale: "none", extremes: "none" },
+      ranking: { topN: 20, direction: "desc" },
+    };
+    expect(poolLabel("000906.SH")).toBe("CSI 800");
+    expect(templateName("csi800-minv-daily-v1")).toBe("CSI 800 minimum variance");
+    expect(metricColumnLabel(minvRecipe)).toBe("Target weight");
+    expect(actualMetrics(minvRecipe, { instrumentId: "CN:000333", rank: 1, weight: 0.05 })).toEqual([
+      { label: "目标权重", value: "5.00%", raw: 0.05 },
+    ]);
+    const rationale = strategyRationaleText(minvRecipe);
+    expect(rationale).toContain("中证800");
+    expect(rationale).toContain("95.0%");
+    expect(rationale).toContain("7.44%");
+    const customPool = strategyRationaleText({
+      ...minvRecipe, universe: { indexSymbol: "000300.SH", expectedConstituentCount: 300 },
+    });
+    expect(customPool).toContain("沪深300");
+    expect(customPool).not.toContain("中证800");
+
+    const minvSnap: Snapshot = {
+      snapshotId: "snap-minv",
+      revisionNo: 1,
+      payload: {
+        sessionDate: "2026-12-10",
+        channel: "watch",
+        mode: "replay",
+        validity: "historical",
+        outcome: "selected",
+        universeCount: 800,
+        rankedCount: 78,
+        selectedCount: 20,
+        excludedCount: 722,
+        preprocessingStats: {
+          targetWeightSum: 0.95,
+          cashWeight: 0.05,
+          nonZeroCount: 78,
+          top20WeightSum: 0.5938824801864181,
+        },
+        dataQuality: { status: "passed", validInputCount: 800 },
+        evidenceStatus: "verified",
+        targets: [{ instrumentId: "CN:000333", symbol: "000333.SZ", name: "Midea", rank: 1, score: 0.05, weight: 0.05, selected: true }],
+        ranking: [{ instrumentId: "CN:000333", symbol: "000333.SZ", name: "Midea", rank: 1, score: 0.05, weight: 0.05, rawValue: 0.05, selected: true }],
+      },
+    };
+    const minvHtml = renderToStaticMarkup(createElement(SnapshotBoard, {
+      snapshot: minvSnap, recipe: minvRecipe, channel: "watch", splitWidth: 360, onSplitWidth: () => {}, narrow: false,
+    }));
+    expect(minvHtml).toContain("Target weight");
+    expect(minvHtml).toContain("5.00%");
+    expect(minvHtml).toContain("Target invested weight 95.0%");
+    expect(minvHtml).toContain("cash 5.0%");
+    expect(minvHtml).toContain("portfolio holdings 78");
+    expect(minvHtml).toContain("Top 20 total weight 59.4%");
+    expect(minvHtml).toContain("not directly attributable to this daily list");
   });
 
   it("TodayView surfaces blocked runs with blockingCodes and missingSymbols and empty guidance when no snapshot exists", () => {

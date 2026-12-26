@@ -896,6 +896,7 @@ export function ManageView({
               <TxSelect value={pool} onChange={event => setPool(event.target.value)}>
                 <option value="000905.SH">{t("CSI 500")}</option>
                 <option value="000300.SH">{t("CSI 300")}</option>
+                <option value="000906.SH">{t("CSI 800")}</option>
               </TxSelect>
             </TxField>
             <TxField label={t("Lookback window (trading days)")}>

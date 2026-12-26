@@ -252,6 +252,8 @@ class Download(DownloadState):
     waitingFor: str | None
     waitingUntil: str | None
     interruption: str | None
+    canRetry: bool = False
+    failures: list[m.Failure] = Field(default_factory=list)
 
 
 class Downloads(Model):

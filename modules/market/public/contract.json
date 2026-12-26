@@ -3712,6 +3712,18 @@
       }
      ],
      "title": "Interruption"
+    },
+    "canRetry": {
+     "default": false,
+     "title": "Canretry",
+     "type": "boolean"
+    },
+    "failures": {
+     "items": {
+      "$ref": "#/$defs/Failure"
+     },
+     "title": "Failures",
+     "type": "array"
     }
    },
    "required": [
@@ -4657,7 +4669,8 @@
        "enum": [
         "completed",
         "interrupted",
-        "cancelled"
+        "cancelled",
+        "failed"
        ],
        "type": "string"
       },

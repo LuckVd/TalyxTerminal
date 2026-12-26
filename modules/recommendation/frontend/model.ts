@@ -302,6 +302,24 @@ export type DataQuality = {
   invalidCount?: number;
   barCoveredCount?: number;
   blockingCodes?: string[];
+  stCoverage?: {
+    constituentCount?: number;
+    documentedCount?: number;
+    undocumentedCount?: number;
+    sessionRowCount?: number;
+    knownStExcludedCount?: number;
+  };
+};
+
+export type PreprocessingStats = {
+  targetWeightSum?: number;
+  cashWeight?: number;
+  nonZeroCount?: number;
+  top20WeightSum?: number;
+  qualifiedPoolCount?: number;
+  commonReturnDays?: number;
+  solverStatus?: string;
+  [key: string]: unknown;
 };
 
 export type Payload = {
@@ -333,6 +351,7 @@ export type Payload = {
   evidenceStatus?: string;
   historyGap?: boolean;
   dataQuality?: DataQuality;
+  preprocessingStats?: PreprocessingStats | null;
   tentative?: boolean;
   completeCount?: number;
   missingStocks?: MissingStock[];
@@ -468,7 +487,7 @@ export function buildDraftRecipe(base: Recipe | Template | undefined, draft: Dra
     universe: {
       ...base.universe,
       indexSymbol: idx,
-      expectedConstituentCount: idx === "000300.SH" ? 300 : idx === "000905.SH" ? 500 : base.universe.expectedConstituentCount,
+      expectedConstituentCount: idx === "000300.SH" ? 300 : idx === "000905.SH" ? 500 : idx === "000906.SH" ? 800 : base.universe.expectedConstituentCount,
     },
     factor: {
       ...base.factor,
@@ -798,6 +817,10 @@ export function actualMetrics(recipe: Recipe | undefined, row: Stock): ActualMet
       { label: `${recipe.factor.turnoverWindow ?? 20}日平均换手率`, value: pct(rawTurn, 2), raw: rawTurn },
     ];
   }
+  if (kind === "min_variance_weights") {
+    const weight = row.weight ?? row.rawValue;
+    return [{ label: "目标权重", value: pct(weight, 2), raw: weight }];
+  }
   if (row.rawValue != null) return [{ label: "因子值", value: fixed(row.rawValue, 4), raw: row.rawValue }];
   return [];
 }
@@ -811,6 +834,7 @@ export function selectionReason(recipe: Recipe | undefined, row: Stock): string 
     case "mean_turnover": return `行业与市值调整后换手相对较低，进入前 ${limit}（第 ${rank} 名）`;
     case "momentum_skip": return `行业与市值调整后 12–1 动量相对居前，进入前 ${limit}（第 ${rank} 名）`;
     case "lowvol_lowturn_composite": return `行业与市值调整后低波与低换手综合居前，进入前 ${limit}（第 ${rank} 名）`;
+    case "min_variance_weights": return `最小方差优化目标权重居前，进入前 ${limit}（第 ${rank} 名）`;
     case "quant_signal": return limit > 0 ? `Quant 信号排名前 ${limit}（第 ${rank} 名）` : `Quant 信号排名第 ${rank}`;
     default: return limit > 0 ? `排名进入前 ${limit}（第 ${rank} 名）` : `排名第 ${rank}`;
   }
@@ -820,10 +844,13 @@ export function strategyRationale(recipe: Recipe | undefined): string {
   if (!recipe) return "";
   const pool = recipe.universe.indexSymbol === "000905.SH" ? "中证500"
     : recipe.universe.indexSymbol === "000300.SH" ? "沪深300"
+    : recipe.universe.indexSymbol === "000906.SH" ? "中证800"
     : (recipe.universe.indexSymbol ?? recipe.market);
   const top = recipe.ranking.topN;
   const direction = recipe.ranking.direction === "asc" ? "越低越靠前" : "越高越靠前";
   switch (recipe.factor.kind) {
+    case "min_variance_weights":
+      return `${pool} · 按近 ${recipe.factor.lookbackWindow} 交易日日收益率协方差做 Ledoit-Wolf 收缩与最小方差优化（目标总仓 95.0%、单股上限 5.0%、现金 5.0%）；完整非零权重组合为防守底仓，权重最高前 ${top} 只构成每日精选观察榜。原月度回测（+7.44% / -12.66% / Sharpe 0.733）为月末调仓完整 95% 权重组合，本日频滚动观察榜不直接归属该回测收益`;
     case "rolling_return_std":
       return `${pool} · 按近 ${recipe.factor.lookbackWindow} 日收益波动率计算，并经行业与市值调整后，选取调整后相对最低的 ${top} 只（调整后分值${direction}）`;
     case "mean_turnover":

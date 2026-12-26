@@ -781,7 +781,7 @@ class Research:
                 else:
                     merged.append({**row})
             rows = merged
-        elif kind in ("shares", "market_cap", "earnings_dates"):
+        elif kind in ("shares", "market_cap", "earnings_dates", "st"):
             if start is not None:
                 rows = [row for row in rows if int(row["date"]) >= start]
             if end is not None:

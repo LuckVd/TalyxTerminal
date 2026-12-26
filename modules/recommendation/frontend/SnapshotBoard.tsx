@@ -82,6 +82,19 @@ export function SnapshotBoard({
     if (metrics.length === 1) return metrics[0]!.value;
     return metrics.map(item => item.value).join(" · ");
   };
+  const isMinVariance = recipe?.factor?.kind === "min_variance_weights";
+  const minvStats = payload.preprocessingStats ?? null;
+  const pct1 = (value?: number | null) =>
+    value == null || !Number.isFinite(value) ? "—" : `${(value * 100).toFixed(1)}%`;
+  const minvSummary = isMinVariance && minvStats
+    ? t("Target invested weight {target} · cash {cash} · portfolio holdings {holdings} · Top {top} total weight {topWeight}", {
+      target: pct1(minvStats.targetWeightSum ?? 0.95),
+      cash: pct1(minvStats.cashWeight ?? 0.05),
+      holdings: minvStats.nonZeroCount ?? grouped.ranking.length,
+      top: recipe?.ranking?.topN ?? 20,
+      topWeight: pct1(minvStats.top20WeightSum),
+    })
+    : null;
 
   const [watchFilter, setWatchFilter] = useState<WatchViewFilter>("selected");
   const [decisionFilter, setDecisionFilter] = useState<DecisionViewFilter>("targets");
@@ -320,6 +333,15 @@ export function SnapshotBoard({
           aria-label={t("Filter stocks")}
         />
       </div>
+
+      {minvSummary && (
+        <div className="rec-revision-note">
+          <span className="rec-sub tx-num">{minvSummary}</span>
+          <span className="rec-sub">
+            {t("Daily rolling minimum-variance observation list; the original monthly-rebalance backtest (+7.44% / -12.66% / Sharpe 0.733) is a complete 95% weight portfolio and is not directly attributable to this daily list.")}
+          </span>
+        </div>
+      )}
 
       {revisionKind === "data_revision" && (
         <div className="rec-revision-note">

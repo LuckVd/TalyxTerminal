@@ -1,11 +1,11 @@
 #!/usr/bin/env python
 """Market data refresh driven by systemd user timers (no LLM involved).
 
-daily       : active pool — CSI500 current members and the ETF list — incremental bars 1d
+daily       : active pool — CSI500 and CSI300 current members, plus the ETF list — incremental bars 1d
               plus actions over the recent 15-day buffer. Market fills only what is missing and its
               jobs skip the duplicate bars-triggered actions fill when an explicit actions item is
               present, so each stock still makes one bars query, strictly serially.
-shares      : active pool — CSI500 current members' missing total shares documents.
+shares      : active pool — CSI500 and CSI300 current members' missing total shares documents.
 maintenance : weekly / index-rebalance maintenance — active pool full actions review (from
               2018-01-01) plus missing total shares for index members.
 weekly      : whole A-share universe (ALL.SH members) bars 1d + actions from 2018-01-01.
@@ -34,16 +34,17 @@ LOG = os.path.join(ROOT, "output", "logs", "market-update.log")
 LOCK = os.path.join(ROOT, "output", "logs", "market-update.lock")
 SERIES = os.path.join(ROOT, "data", "store", "modules", "market", "series")
 
-DAILY_INDEX = ["000905.SH"]
+DAILY_INDEX = ["000905.SH", "000300.SH"]
 DAILY_SYMBOLS = ["510300.SH", "159915.SZ"]
 WEEKLY_INDEX = "ALL.SH"
 DATA = [{"kind": "bars", "timeframe": "1d"}, {"kind": "actions"}]
 FULL_ACTIONS_START = "2018-01-01"
 POLL_SECONDS = 20
-# Nightly active-pool update (CSI 500 + 2 ETFs, strictly serial on Baostock).
-# Real-world Baostock latency + adjust_factor/dividend queries take ~2-2.7h; leave margin for slow responses and ETF updates.
-DAILY_DEADLINE = 7 * 3600
-MAINTENANCE_DEADLINE = 10 * 3600
+# Nightly active-pool update (CSI 500 + CSI 300 + 2 ETFs, strictly serial on Baostock).
+# Real-world Baostock latency + adjust_factor/dividend queries take ~2-2.7h per broad index; adding CSI 300
+# keeps margin for slow responses and ETF updates within the 11h systemd TimeoutStartSec recommendation.
+DAILY_DEADLINE = 10 * 3600
+MAINTENANCE_DEADLINE = 14 * 3600
 WEEKLY_DEADLINE = 16 * 3600
 US_DEADLINE = 4 * 3600
 TAIL_RETRY_MAX_ROUNDS = 2
